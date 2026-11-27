@@ -119,9 +119,27 @@ fn draft_round_trips_and_discard_hides_it() {
     assert_eq!(s.pending_compare_draft().unwrap(), Some((id, draft.clone())));
 
     let mut edited = draft;
-    edited
-        .edits
-        .insert(10, RowEdit { choice: Some(Choice::Both), name: Some("Ice hockey".into()), ..Default::default() });
+    edited.edits.insert(
+        10,
+        RowEdit {
+            choice: Some(Choice::Both),
+            name: Some("Ice hockey".into()),
+            group: GroupEdit::Set(None),
+            pairing: Pairing::With(7),
+        },
+    );
+    edited.edits.insert(
+        11,
+        RowEdit { group: GroupEdit::Set(Some(GroupRef::New(1))), pairing: Pairing::None, ..Default::default() },
+    );
+    edited.edits.insert(
+        12,
+        RowEdit {
+            group: GroupEdit::Set(Some(GroupRef::Existing(4))),
+            choice: Some(Choice::Skip),
+            ..Default::default()
+        },
+    );
     s.update_compare_draft(id, &edited).unwrap();
     assert_eq!(s.pending_compare_draft().unwrap(), Some((id, edited.clone())));
 

@@ -72,11 +72,19 @@ pub enum Pairing {
     None,
 }
 
+/// Keep: use the AI category's group. Set(None): Ungrouped. Set(Some(g)): that group.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GroupEdit {
+    #[default]
+    Keep,
+    Set(Option<GroupRef>),
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct RowEdit {
     pub choice: Option<Choice>,
     pub name: Option<String>,
-    pub group: Option<Option<GroupRef>>,
+    pub group: GroupEdit,
     pub pairing: Pairing,
 }
 
