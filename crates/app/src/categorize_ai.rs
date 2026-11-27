@@ -17,7 +17,7 @@ use juttusihti_core::store::ListFilter;
 
 use crate::category_sidebar::Msg;
 use crate::db::Db;
-use crate::organise_draft::{limit_line, over_limit, run_limits};
+use crate::organise_compare::{limit_line, over_limit, run_limits};
 use crate::research::{cost_text, thousands};
 use crate::style::{self, SIZE_SMALL, SPACE};
 use crate::{ai_setup, research};

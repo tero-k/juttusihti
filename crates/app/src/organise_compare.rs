@@ -1,0 +1,943 @@
+//! "Compare with AI" in the Organise screen: the consent panel (what is sent, the estimate and
+//! the per-run limit) and the comparison of the AI's own categories with yours, row by row.
+//! Nothing is sent before the panel's Send, and nothing changes the categories before Apply.
+
+use std::collections::{BTreeSet, HashMap};
+
+use chrono::Local;
+use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text, text_input, tooltip};
+use iced::{Center, Element, Fill, Length};
+use juttusihti_ai::categorize::{self, MAX_TERMS};
+use juttusihti_ai::{Client, RetryPolicy};
+use juttusihti_core::ai_defaults::AiDefaults;
+use juttusihti_core::budget::Limits;
+use juttusihti_core::categories::{CategoryId, Group, TermId, TermRow};
+use juttusihti_core::category_compare::{
+    AiProposal, Choice, CompareDraft, CompareInput, GroupEdit, GroupRef, MAX_HEADLINES, Mine, Move, Pairing, Row, Rows,
+    Stay, Target, ai_name, moves, rows,
+};
+use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
+
+use crate::db::Db;
+use crate::icons::{Icon, icon};
+use crate::organise::{Msg, NAME_ID};
+use crate::research::{cost_text, thousands};
+use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
+use crate::{ai_setup, research};
+
+// ---- consent -------------------------------------------------------------
+
+/// What a compare run would send and cost, worked out when the panel opens.
+#[derive(Debug, Clone)]
+pub struct ComparePlan {
+    pub provider: Provider,
+    pub billing: Billing,
+    pub model: String,
+    /// Exactly what is sent.
+    pub input: CompareInput,
+    /// Worst-case tokens (input and output) and their cost.
+    pub tokens: u64,
+    pub cost: Option<Micros>,
+    pub price: Option<Price>,
+    pub limits: Limits,
+    pub ready: Result<(), String>,
+}
+
+impl ComparePlan {
+    pub fn build(d: &AiDefaults, input: CompareInput, price: Option<Price>, ready: Result<(), String>) -> Self {
+        let (worst_in, worst_out) = categorize::estimate_tokens(&input);
+        let worst = Usage { input: worst_in, output: worst_out, ..Default::default() };
+        let cost = price.as_ref().and_then(|p| p.cost(&worst, false));
+        Self {
+            provider: d.provider,
+            billing: d.billing(),
+            model: d.model(),
+            input,
+            tokens: worst.total(),
+            cost,
+            price,
+            limits: run_limits(d),
+            ready,
+        }
+    }
+
+    /// Why Send is disabled, if it is.
+    pub fn blocker(&self) -> Option<String> {
+        if self.input.terms.is_empty() {
+            return Some("No publisher terms to compare yet.".into());
+        }
+        if let Err(e) = &self.ready {
+            return Some(e.clone());
+        }
+        over_limit(&self.limits, self.tokens, self.cost, &self.model)
+    }
+
+    /// What is sent, and to whom.
+    pub fn sends_line(&self) -> String {
+        let terms = match self.input.terms.len() {
+            1 => "1 publisher term with its feed name".to_string(),
+            n => format!("{n} publisher terms with their feed names"),
+        };
+        let headlines = match self.input.headlines.len() {
+            0 => String::new(),
+            1 => ", 1 headline".into(),
+            n => format!(", {n} headlines"),
+        };
+        format!("Sends {terms}{headlines} and your group names to {}. Not your category names.", self.provider)
+    }
+
+    pub fn estimate_line(&self) -> String {
+        format!("Estimate: at most {} tokens, {}", thousands(self.tokens), cost_text(Some(self.billing), self.cost))
+    }
+
+    pub fn limit_line(&self) -> String {
+        limit_line(self.billing, &self.limits)
+    }
+}
+
+/// The per-run limits of a category run, as the quick analysis: the user's
+/// token and cost limits, and a known price.
+pub(crate) fn run_limits(d: &AiDefaults) -> Limits {
+    Limits { max_tokens: d.max_tokens, max_cost: d.max_cost, max_calls: None, allow_unknown_cost: false }
+}
+
+/// Why a run of at most `tokens` costing `cost` may not be sent under `limits`.
+pub(crate) fn over_limit(limits: &Limits, tokens: u64, cost: Option<Micros>, model: &str) -> Option<String> {
+    if limits.max_tokens.is_some_and(|max| tokens > max) {
+        return Some(format!("This could use up to {} tokens, more than the per-run limit.", thousands(tokens)));
+    }
+    match (limits.max_cost, cost) {
+        (Some(_), None) => Some(format!("The price of {model} is unknown, so its cost cannot be limited.")),
+        (Some(max), Some(c)) if c > max => {
+            Some(format!("This could cost up to {}, more than the per-run limit.", format_usd(c)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn limit_line(billing: Billing, limits: &Limits) -> String {
+    let mut parts = Vec::new();
+    if billing == Billing::ApiKey
+        && let Some(c) = limits.max_cost
+    {
+        parts.push(format_usd(c));
+    }
+    if let Some(t) = limits.max_tokens {
+        parts.push(format!("{} tokens", thousands(t)));
+    }
+    let limit = if parts.is_empty() {
+        "No per-run limit.".to_string()
+    } else {
+        format!("Limit {} per run.", parts.join(" and "))
+    };
+    match billing {
+        Billing::ChatGptPlan => format!("{limit} Your ChatGPT plan's usage limits apply."),
+        Billing::ApiKey => limit,
+    }
+}
+
+/// The consent panel's state.
+#[derive(Debug)]
+pub enum Panel {
+    Planning,
+    Ready(Box<ComparePlan>),
+    /// Sent; waiting for the answer.
+    Running(Box<ComparePlan>),
+    Failed(String),
+}
+
+/// Works out what a run would send and cost. Sends nothing.
+pub async fn plan(db: Db, catalog: Catalog) -> Result<Box<ComparePlan>, String> {
+    let mut d = ai_setup::defaults(&db).await?;
+    // The clickbait check plays no part here, so its key is not needed.
+    d.clickbait.enabled = false;
+    let ready = ai_setup::readiness(&d).await;
+    let input = db.call(|s| s.compare_input(MAX_TERMS, MAX_HEADLINES)).await?;
+    let price = catalog.price_for(d.provider, &d.model(), d.billing(), Local::now().date_naive());
+    Ok(Box::new(ComparePlan::build(&d, input, price, ready)))
+}
+
+/// Shown instead of an empty comparison when the AI proposed nothing.
+pub(crate) const NO_CATEGORIES: &str = "The AI suggested no categories. Nothing was saved.";
+
+/// The proposal, or why nothing is saved for it.
+pub(crate) fn nonempty(p: AiProposal) -> Result<AiProposal, String> {
+    if p.is_empty() { Err(NO_CATEGORIES.into()) } else { Ok(p) }
+}
+
+/// Sends the consented request and saves the validated answer as the pending draft.
+pub async fn run(db: Db, plan: ComparePlan) -> Result<(i64, Box<CompareDraft>), String> {
+    let endpoint = research::endpoint(plan.provider, plan.billing).await?;
+    let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| e.to_string())?;
+    let proposal =
+        categorize::propose(&client, &plan.model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
+            .await
+            .map_err(|e| e.to_string())?;
+    let draft = CompareDraft { proposal: nonempty(proposal)?, edits: Default::default() };
+    let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
+    let id = db.call(move |s| s.save_compare_draft(&saved, provider, &model)).await?;
+    Ok((id, Box::new(draft)))
+}
+
+/// The panel under the header: estimating, consent, progress or the error.
+pub fn view_panel(panel: &Panel) -> Element<'_, Msg> {
+    let close = || style::quiet_button(None, "Close", style::quiet, Some(Msg::CloseSuggest));
+    let content: Element<'_, Msg> = match panel {
+        Panel::Planning => style::note("Estimating…").into(),
+        Panel::Running(p) => style::note(format!("Asking {} for its categories…", p.provider)).into(),
+        Panel::Failed(e) => row![text(e).size(SIZE_SMALL).style(style::danger).width(Fill), close()]
+            .spacing(SPACE[1])
+            .align_y(Center)
+            .into(),
+        Panel::Ready(p) => {
+            let small = |line: String| text(line).size(SIZE_SMALL).style(style::body);
+            let plan = if p.billing == Billing::ChatGptPlan { " on your ChatGPT plan" } else { "" };
+            let mut col = column![
+                style::heading("Compare with AI"),
+                style::note(format!("{} · {}{plan}", p.provider, p.model)),
+                small(p.sends_line()),
+                small(p.estimate_line()),
+                style::note(p.limit_line()),
+            ]
+            .spacing(SPACE[1]);
+            let blocker = p.blocker();
+            if let Some(why) = &blocker {
+                col = col.push(text(why.clone()).size(SIZE_SMALL).style(style::danger));
+            }
+            col.push(
+                row![
+                    style::main_button("Send", blocker.is_none().then_some(Msg::SendSuggest)),
+                    style::quiet_button(None, "Cancel", style::quiet, Some(Msg::CloseSuggest)),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            )
+            .into()
+        }
+    };
+    container(content).padding(SPACE[3]).width(Fill).style(style::card).into()
+}
+
+// ---- comparison ----------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum CompareMsg {
+    Choose(u32, Choice),
+    /// Every pair takes the AI's category.
+    AllAi,
+    /// Every pair keeps yours.
+    AllMine,
+    StartRename(u32),
+    EditName(String),
+    SaveName,
+    Escape,
+    SetGroup(u32, Option<GroupRef>),
+    PairWith(u32, Pairing),
+    ToggleTerms(u32),
+    Apply,
+    Cancel,
+}
+
+/// What a comparison message asks of the screen.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    None,
+    /// The draft changed: store it.
+    Changed,
+    Focus,
+    /// The draft changed (a name typed in the field that closed) and a new name field opened:
+    /// store it and focus the field.
+    ChangedAndFocus,
+    Approve,
+    Discard,
+}
+
+pub struct Compare {
+    pub id: i64,
+    pub draft: CompareDraft,
+    /// Terms left for a later run (known right after a run only).
+    pub more_terms: usize,
+    /// The AI category whose name is being edited, with what is typed.
+    editing: Option<(u32, String)>,
+    expanded: BTreeSet<u32>,
+    /// Apply or Cancel was pressed: the draft takes no more edits.
+    closing: bool,
+    /// A save is in flight; only one runs at a time.
+    saving: bool,
+    /// The draft changed while a save was in flight.
+    dirty: bool,
+}
+
+/// Whether Apply must wait: a new category would repeat a name.
+fn apply_blocked(r: &Rows) -> bool {
+    !r.name_taken.is_empty() || !r.name_clash.is_empty()
+}
+
+impl Compare {
+    pub fn new(id: i64, draft: CompareDraft, more_terms: usize) -> Self {
+        Self {
+            id,
+            draft,
+            more_terms,
+            editing: None,
+            expanded: BTreeSet::new(),
+            closing: false,
+            saving: false,
+            dirty: false,
+        }
+    }
+
+    /// Whether Apply or Cancel is running.
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Apply or Cancel failed: the draft can be edited again.
+    pub fn reopen(&mut self) {
+        self.closing = false;
+    }
+
+    /// Whether a name field is open (Esc closes it).
+    pub fn editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// A save returned. True when the draft changed meanwhile and must be
+    /// saved again (the caller sends the current draft).
+    pub fn saved(&mut self) -> bool {
+        self.saving = false;
+        if self.dirty && !self.closing {
+            self.dirty = false;
+            self.saving = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn update(&mut self, msg: CompareMsg, mine: &[Mine]) -> Outcome {
+        if self.closing {
+            return Outcome::None;
+        }
+        match self.apply(msg, mine) {
+            Outcome::Changed if self.saving => {
+                self.dirty = true;
+                Outcome::None
+            }
+            Outcome::Changed => {
+                self.saving = true;
+                Outcome::Changed
+            }
+            Outcome::ChangedAndFocus if self.saving => {
+                self.dirty = true;
+                Outcome::Focus
+            }
+            Outcome::ChangedAndFocus => {
+                self.saving = true;
+                Outcome::ChangedAndFocus
+            }
+            o @ (Outcome::Approve | Outcome::Discard) => {
+                self.closing = true;
+                self.editing = None;
+                o
+            }
+            o => o,
+        }
+    }
+
+    fn apply(&mut self, msg: CompareMsg, mine: &[Mine]) -> Outcome {
+        let changed = |c: bool| if c { Outcome::Changed } else { Outcome::None };
+        match msg {
+            CompareMsg::Choose(temp, c) => {
+                if !self.known(temp) {
+                    return Outcome::None;
+                }
+                let e = self.draft.edits.entry(temp).or_default();
+                changed(e.choice.replace(c) != Some(c))
+            }
+            CompareMsg::AllAi => changed(self.choose_pairs(Choice::Ai, mine)),
+            CompareMsg::AllMine => changed(self.choose_pairs(Choice::Yours, mine)),
+            CompareMsg::StartRename(temp) => {
+                let saved = self.save_typed();
+                self.editing = self.known(temp).then(|| (temp, ai_name(&self.draft, temp).to_string()));
+                match (saved, self.editing.is_some()) {
+                    (true, true) => Outcome::ChangedAndFocus,
+                    (false, true) => Outcome::Focus,
+                    (saved, false) => changed(saved),
+                }
+            }
+            CompareMsg::EditName(s) => {
+                if let Some((_, typed)) = &mut self.editing {
+                    *typed = s;
+                }
+                Outcome::None
+            }
+            CompareMsg::SaveName => changed(self.save_typed()),
+            CompareMsg::Escape => {
+                self.editing = None;
+                Outcome::None
+            }
+            CompareMsg::SetGroup(temp, g) => {
+                if !self.known(temp) {
+                    return Outcome::None;
+                }
+                let e = self.draft.edits.entry(temp).or_default();
+                changed(std::mem::replace(&mut e.group, GroupEdit::Set(g)) != GroupEdit::Set(g))
+            }
+            CompareMsg::PairWith(temp, p) => {
+                if !self.known(temp) {
+                    return Outcome::None;
+                }
+                let e = self.draft.edits.entry(temp).or_default();
+                if e.pairing == p {
+                    return Outcome::None;
+                }
+                // A new pairing starts from that row kind's default choice.
+                e.pairing = p;
+                e.choice = None;
+                Outcome::Changed
+            }
+            CompareMsg::ToggleTerms(temp) => {
+                if !self.expanded.remove(&temp) {
+                    self.expanded.insert(temp);
+                }
+                Outcome::None
+            }
+            CompareMsg::Apply => {
+                // A name still being typed is part of what is applied.
+                let saved = self.save_typed();
+                if apply_blocked(&rows(&self.draft, mine)) {
+                    return changed(saved);
+                }
+                Outcome::Approve
+            }
+            CompareMsg::Cancel => Outcome::Discard,
+        }
+    }
+
+    fn known(&self, temp: u32) -> bool {
+        self.draft.proposal.categories.iter().any(|c| c.temp == temp)
+    }
+
+    /// Sets every pair row to `choice`; true when any changed.
+    fn choose_pairs(&mut self, choice: Choice, mine: &[Mine]) -> bool {
+        let mut any = false;
+        for r in rows(&self.draft, mine).rows {
+            if let Row::Pair { ai, choice: now, .. } = r
+                && now != choice
+            {
+                self.draft.edits.entry(ai).or_default().choice = Some(choice);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Closes the name field and keeps what it holds; true when the draft changed.
+    fn save_typed(&mut self) -> bool {
+        let Some((temp, typed)) = self.editing.take() else { return false };
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return false;
+        }
+        let original = self.draft.proposal.categories.iter().find(|c| c.temp == temp).map(|c| c.name.as_str());
+        let name = (Some(typed) != original).then(|| typed.to_string());
+        let e = self.draft.edits.entry(temp).or_default();
+        std::mem::replace(&mut e.name, name.clone()) != name
+    }
+
+    /// The group a row lands in: the edited one, else the AI category's own.
+    fn row_group(&self, temp: u32) -> Option<GroupRef> {
+        match self.draft.edits.get(&temp).map(|e| e.group).unwrap_or_default() {
+            GroupEdit::Set(g) => g,
+            GroupEdit::Keep => self.draft.proposal.categories.iter().find(|c| c.temp == temp).and_then(|c| c.group),
+        }
+    }
+
+    // ---- view ----------------------------------------------------------
+
+    pub fn view<'a>(
+        &'a self,
+        mine: &'a [Mine],
+        groups: &[Group],
+        terms: &'a HashMap<TermId, TermRow>,
+        message: Option<&'a Result<String, String>>,
+    ) -> Element<'a, CompareMsg> {
+        let r = rows(&self.draft, mine);
+        let (to_move, stays) = moves(&self.draft, mine, &r);
+        let has_pairs = r.rows.iter().any(|x| matches!(x, Row::Pair { .. }));
+        let ctx = Ctx { mine, terms, rows: &r, to_move: &to_move, stays: &stays, groups: self.group_picks(groups) };
+        let open = !self.closing;
+
+        let mut header = column![
+            row![icon(Icon::Sparkles).size(SIZE_BODY).style(style::accent), style::title("AI suggestions")]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            style::note("Nothing is saved until you apply."),
+        ]
+        .spacing(SPACE[0]);
+        if self.more_terms > 0 {
+            header = header.push(style::note(more_terms_line(self.more_terms)));
+        }
+        let mut bulk = row![].spacing(SPACE[1]).align_y(Center);
+        if has_pairs {
+            bulk = bulk
+                .push(style::quiet_button(None, "Use all AI", style::quiet, open.then_some(CompareMsg::AllAi)))
+                .push(style::quiet_button(None, "Keep all mine", style::quiet, open.then_some(CompareMsg::AllMine)));
+        }
+        bulk = bulk.push(Space::new().width(Fill));
+        if let Some(line) = vague_line(self.draft.proposal.vague.len()) {
+            bulk = bulk.push(style::note(line));
+        }
+
+        let mut body = column![].spacing(SPACE[2]);
+        if r.matches_yours {
+            body = body.push(text("The AI's categories match yours.").size(SIZE_BODY).style(style::success));
+        }
+        body = body.push(columns(style::note("Yours").into(), style::note("AI").into(), style::note("Choice").into()));
+        for line in &r.rows {
+            body = body.push(self.view_row(line, &ctx));
+        }
+
+        let footer = row![
+            Space::new().width(Fill),
+            style::quiet_button(None, "Cancel", style::quiet, open.then_some(CompareMsg::Cancel)),
+            style::main_button("Apply", (open && !apply_blocked(&r)).then_some(CompareMsg::Apply)),
+        ]
+        .spacing(SPACE[1])
+        .align_y(Center);
+        let mut page = column![header, bulk].spacing(SPACE[3]).max_width(900.0);
+        if let Some(m) = message {
+            page = page.push(style::message(m));
+        }
+        page = page.push(scrollable(container(body).padding(iced::padding::right(SPACE[3]))).height(Fill)).push(footer);
+        container(page).padding(SPACE[4]).width(Fill).height(Fill).into()
+    }
+
+    /// The group choices: Ungrouped, your groups, then the AI's new ones.
+    fn group_picks(&self, groups: &[Group]) -> Vec<GroupPick> {
+        let mut out = vec![GroupPick(None, "Ungrouped".into())];
+        out.extend(groups.iter().map(|g| GroupPick(Some(GroupRef::Existing(g.id)), g.name.clone())));
+        let new = self.draft.proposal.groups.iter();
+        out.extend(new.map(|g| GroupPick(Some(GroupRef::New(g.temp)), format!("{} (new)", g.name))));
+        out
+    }
+
+    fn view_row<'a>(&'a self, r: &Row, ctx: &Ctx<'a, '_>) -> Element<'a, CompareMsg> {
+        let open = !self.closing;
+        let dash = || -> Element<'a, CompareMsg> { text("—").size(SIZE_BODY).style(style::faint).into() };
+        match *r {
+            Row::Kept { mine } => columns(yours_cell(ctx.mine_of(mine)), dash(), style::note("kept").into()),
+            Row::Pair { ai, mine, shared, choice } => {
+                let m = ctx.mine_of(mine);
+                let pick = choice_pick(
+                    ai,
+                    choice,
+                    &[(Choice::Yours, "Yours"), (Choice::Ai, "AI"), (Choice::Both, "Both")],
+                    open,
+                );
+                let shared = format!("{shared} shared {}", if shared == 1 { "term" } else { "terms" });
+                // An ungrouped category of yours takes the row's group.
+                let ungrouped = m.is_some_and(|m| m.group_id.is_none());
+                let target = if choice == Choice::Both { Target::NewFrom(ai) } else { Target::Mine(mine) };
+                columns(yours_cell(m), self.ai_cell(ai, Some(shared), ungrouped, target, ctx), pick)
+            }
+            Row::New { ai, choice } => {
+                let pick = choice_pick(ai, choice, &[(Choice::Add, "Add"), (Choice::Skip, "Skip")], open);
+                columns(dash(), self.ai_cell(ai, None, true, Target::NewFrom(ai), ctx), pick)
+            }
+        }
+    }
+
+    /// The AI side of a row: its name (click to edit), its terms, the pairing and, where it
+    /// applies, the group.
+    fn ai_cell<'a>(
+        &'a self,
+        temp: u32,
+        shared: Option<String>,
+        with_group: bool,
+        target: Target,
+        ctx: &Ctx<'a, '_>,
+    ) -> Element<'a, CompareMsg> {
+        let open = !self.closing;
+        let Some(cat) = self.draft.proposal.categories.iter().find(|c| c.temp == temp) else {
+            return Space::new().into();
+        };
+        let mut seen = BTreeSet::new();
+        let unique: Vec<TermId> = cat.terms.iter().copied().filter(|t| seen.insert(*t)).collect();
+        let name: Element<'_, CompareMsg> = match &self.editing {
+            Some((t, typed)) if *t == temp => name_field(typed),
+            _ => button(text(ai_name(&self.draft, temp)).size(SIZE_BODY))
+                .padding([0.0, SPACE[0]])
+                .style(style::row)
+                .on_press_maybe(open.then_some(CompareMsg::StartRename(temp)))
+                .into(),
+        };
+        let expanded = self.expanded.contains(&temp);
+        let count = unique.len();
+        let terms_toggle: Element<'_, CompareMsg> = if count == 0 {
+            text("No terms").size(SIZE_SMALL).style(style::faint).into()
+        } else {
+            button(
+                row![
+                    text(format!("{count} {}", if count == 1 { "term" } else { "terms" }))
+                        .size(SIZE_SMALL)
+                        .style(style::muted),
+                    icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight })
+                        .size(SIZE_SMALL)
+                        .style(style::muted),
+                ]
+                .spacing(SPACE[0])
+                .align_y(Center),
+            )
+            .padding([0.0, SPACE[0]])
+            .style(style::row)
+            .on_press(CompareMsg::ToggleTerms(temp))
+            .into()
+        };
+        let mut col = column![row![name, terms_toggle].spacing(SPACE[1]).align_y(Center)].spacing(2.0);
+
+        let mut pairing = row![].spacing(SPACE[1]).align_y(Center);
+        if let Some(s) = shared {
+            pairing = pairing.push(style::note(format!("{s} ·")));
+        }
+        if open && !ctx.mine.is_empty() {
+            let mut picks = vec![PairPick(Pairing::None, "None (a new category)".into())];
+            picks.extend(ctx.mine.iter().map(|m| PairPick(Pairing::With(m.id), m.name.clone())));
+            pairing = pairing.push(
+                pick_list(picks, None::<PairPick>, move |p| CompareMsg::PairWith(temp, p.0))
+                    .placeholder("Pair with…")
+                    .text_size(SIZE_SMALL)
+                    .padding([2.0, SPACE[1]])
+                    .style(style::pick_list)
+                    .menu_style(style::menu),
+            );
+        }
+        col = col.push(pairing);
+        if with_group {
+            let selected = self.row_group(temp);
+            let current = ctx.groups.iter().find(|g| g.0 == selected).cloned();
+            let group: Element<'_, CompareMsg> = if open {
+                pick_list(ctx.groups.clone(), current, move |g| CompareMsg::SetGroup(temp, g.0))
+                    .placeholder("Ungrouped")
+                    .text_size(SIZE_SMALL)
+                    .padding([2.0, SPACE[1]])
+                    .style(style::pick_list)
+                    .menu_style(style::menu)
+                    .into()
+            } else {
+                style::note(current.map_or_else(|| "Ungrouped".to_string(), |g| g.1)).into()
+            };
+            col = col.push(row![style::note("→ group:"), group].spacing(SPACE[1]).align_y(Center));
+        }
+        if let Some(id) = ctx.rows.name_taken.get(&temp) {
+            let name = ctx.mine_of(*id).map_or("", |m| m.name.as_str());
+            col = col.push(text(format!("Same name as your {name}")).size(SIZE_SMALL).style(style::danger));
+        } else if ctx.rows.name_clash.contains(&temp) {
+            col = col.push(text("Same name as another new category").size(SIZE_SMALL).style(style::danger));
+        }
+        if expanded {
+            for t in unique {
+                let (term, feed) =
+                    ctx.terms.get(&t).map_or(("(no longer listed)", ""), |r| (r.name.as_str(), r.feed_title.as_str()));
+                col = col.push(
+                    container(
+                        row![
+                            text(term).size(SIZE_SMALL).style(style::body),
+                            text(feed).size(SIZE_SMALL).style(style::faint),
+                            Space::new().width(Fill),
+                            text(ctx.fate(t, temp, target)).size(SIZE_SMALL).style(style::muted),
+                        ]
+                        .spacing(SPACE[1])
+                        .align_y(Center),
+                    )
+                    .padding(iced::padding::left(SPACE[2])),
+                );
+            }
+        }
+        col.into()
+    }
+}
+
+/// What a row view needs besides the draft.
+struct Ctx<'a, 'r> {
+    mine: &'a [Mine],
+    terms: &'a HashMap<TermId, TermRow>,
+    rows: &'r Rows,
+    to_move: &'r [Move],
+    stays: &'r [Stay],
+    groups: Vec<GroupPick>,
+}
+
+impl<'a> Ctx<'a, '_> {
+    fn mine_of(&self, id: CategoryId) -> Option<&'a Mine> {
+        self.mine.iter().find(|m| m.id == id)
+    }
+
+    fn name_of(&self, id: CategoryId) -> &'a str {
+        self.mine_of(id).map_or("", |m| m.name.as_str())
+    }
+
+    /// What Apply does with one of an AI category's terms: "moves in", "from Y" or "stays in X".
+    fn fate(&self, term: TermId, temp: u32, target: Target) -> String {
+        if let Some(m) = self.to_move.iter().find(|m| m.term == term && m.to == target) {
+            return match m.from {
+                None => "moves in".into(),
+                Some(c) => format!("from {}", self.name_of(c)),
+            };
+        }
+        if let Some(s) = self.stays.iter().find(|s| s.term == term && s.ai == temp) {
+            return format!("stays in {}", self.name_of(s.kept_in));
+        }
+        match self.mine.iter().find(|m| m.terms.contains(&term)) {
+            Some(m) => format!("stays in {}", m.name),
+            None => "stays unsorted".into(),
+        }
+    }
+}
+
+/// A "Pair with…" entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairPick(pub Pairing, pub String);
+
+impl std::fmt::Display for PairPick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+/// A group entry; `None`: Ungrouped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupPick(pub Option<GroupRef>, pub String);
+
+impl std::fmt::Display for GroupPick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+/// The row's choice: a segmented control, or just the chosen word once Apply or Cancel runs.
+fn choice_pick<'a>(
+    temp: u32,
+    choice: Choice,
+    options: &[(Choice, &'static str)],
+    open: bool,
+) -> Element<'a, CompareMsg> {
+    if open {
+        style::segmented(options.iter().copied(), choice, move |c| CompareMsg::Choose(temp, c))
+    } else {
+        style::note(options.iter().find(|o| o.0 == choice).map_or("", |o| o.1)).into()
+    }
+}
+
+/// The three columns of a comparison line.
+fn columns<'a>(
+    yours: Element<'a, CompareMsg>,
+    ai: Element<'a, CompareMsg>,
+    choice: Element<'a, CompareMsg>,
+) -> Element<'a, CompareMsg> {
+    row![
+        container(yours).width(Length::FillPortion(3)),
+        container(ai).width(Length::FillPortion(4)),
+        container(choice).width(Length::FillPortion(3)),
+    ]
+    .spacing(SPACE[2])
+    .into()
+}
+
+/// Your side of a row: the name (faint, with the crossed eye, when hidden) and its term count.
+fn yours_cell(m: Option<&Mine>) -> Element<'_, CompareMsg> {
+    let Some(m) = m else { return Space::new().into() };
+    let name = text(&m.name).size(SIZE_BODY).style(if m.hidden { style::faint } else { style::body });
+    let mut line = row![name].spacing(SPACE[1]).align_y(Center);
+    if m.hidden {
+        line = line.push(tooltip(
+            icon(Icon::EyeOff).size(SIZE_SMALL).style(style::accent),
+            style::tip("Hidden from feed"),
+            tooltip::Position::Top,
+        ));
+    }
+    let n = m.terms.len();
+    line.push(style::note(format!("({n} {})", if n == 1 { "term" } else { "terms" }))).into()
+}
+
+fn vague_line(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 term too vague".into()),
+        n => Some(format!("{n} terms too vague")),
+    }
+}
+
+fn more_terms_line(n: usize) -> String {
+    format!("{n} more {} will be offered next time.", if n == 1 { "term" } else { "terms" })
+}
+
+/// The inline name field with its Save button: Enter or Save saves, Esc cancels.
+fn name_field(value: &str) -> Element<'_, CompareMsg> {
+    let save = button(text("Save").size(SIZE_SMALL).style(style::accent))
+        .padding([0.0, SPACE[0]])
+        .style(style::row)
+        .on_press_maybe((!value.trim().is_empty()).then_some(CompareMsg::SaveName));
+    let input = text_input("Name", value)
+        .id(NAME_ID)
+        .style(style::text_input)
+        .on_input(CompareMsg::EditName)
+        .on_submit(CompareMsg::SaveName)
+        .size(SIZE_BODY)
+        .padding(SPACE[0])
+        .width(220);
+    row![input, save].spacing(SPACE[0]).align_y(Center).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use juttusihti_core::category_compare::{AiCategory, AiProposal, RowEdit, rows};
+    use juttusihti_core::pricing::Billing;
+
+    fn input(terms: usize, headlines: usize) -> CompareInput {
+        CompareInput {
+            groups: vec![],
+            terms: (0..terms as i64)
+                .map(|i| TermRow { id: i + 1, name: format!("t{i}"), feed_title: "Feed".into() })
+                .collect(),
+            headlines: (0..headlines).map(|i| format!("h{i}")).collect(),
+            more_terms: 0,
+        }
+    }
+
+    fn plan(input: CompareInput) -> ComparePlan {
+        let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
+        let price = Some(juttusihti_core::pricing::Price::chatgpt_plan(&d.model()));
+        ComparePlan::build(&d, input, price, Ok(()))
+    }
+
+    #[test]
+    fn consent_line_names_terms_headlines_and_groups_not_categories() {
+        assert_eq!(
+            plan(input(12, 30)).sends_line(),
+            "Sends 12 publisher terms with their feed names, 30 headlines and your group names to OpenAI. \
+             Not your category names."
+        );
+        assert_eq!(
+            plan(input(1, 0)).sends_line(),
+            "Sends 1 publisher term with its feed name and your group names to OpenAI. Not your category names."
+        );
+    }
+
+    #[test]
+    fn blocker_when_no_terms() {
+        assert_eq!(plan(input(0, 5)).blocker().as_deref(), Some("No publisher terms to compare yet."));
+        assert_eq!(plan(input(3, 0)).blocker(), None);
+    }
+
+    #[test]
+    fn empty_proposal_saves_nothing() {
+        assert_eq!(nonempty(AiProposal::default()), Err(NO_CATEGORIES.to_string()));
+        assert_eq!(NO_CATEGORIES, "The AI suggested no categories. Nothing was saved.");
+        let p = AiProposal {
+            categories: vec![AiCategory { temp: 1, name: "A".into(), group: None, terms: vec![] }],
+            ..Default::default()
+        };
+        assert_eq!(nonempty(p.clone()), Ok(p));
+    }
+
+    fn ai(temp: u32, name: &str, terms: &[i64]) -> AiCategory {
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
+    }
+
+    fn mine(id: i64, name: &str, terms: &[i64]) -> Mine {
+        Mine { id, name: name.into(), group_id: None, hidden: false, terms: terms.to_vec() }
+    }
+
+    /// AI 1 pairs with your 10, AI 2 with your 11, AI 3 is new.
+    fn compare() -> (Compare, Vec<Mine>) {
+        let draft = CompareDraft {
+            proposal: AiProposal {
+                groups: vec![],
+                categories: vec![ai(1, "Climate", &[1, 2]), ai(2, "Tech", &[3, 4]), ai(3, "Games", &[5])],
+                vague: vec![],
+            },
+            edits: Default::default(),
+        };
+        (Compare::new(7, draft, 0), vec![mine(10, "Environment", &[1, 2]), mine(11, "Technology", &[3, 4])])
+    }
+
+    #[test]
+    fn choose_marks_the_draft_changed_and_saves_once() {
+        let (mut c, m) = compare();
+        assert_eq!(c.update(CompareMsg::Choose(1, Choice::Ai), &m), Outcome::Changed);
+        assert_eq!(c.update(CompareMsg::Choose(2, Choice::Both), &m), Outcome::None, "a save is in flight");
+        assert_eq!(c.draft.edits[&2].choice, Some(Choice::Both), "the edit is kept");
+        assert!(c.saved(), "the second change is saved next");
+        assert!(!c.saved(), "and then nothing is left");
+    }
+
+    #[test]
+    fn all_ai_and_all_mine_flip_only_pairs() {
+        let (mut c, m) = compare();
+        let choices = |c: &Compare| {
+            rows(&c.draft, &m)
+                .rows
+                .iter()
+                .filter_map(|r| match r {
+                    Row::Pair { choice, .. } | Row::New { choice, .. } => Some(*choice),
+                    Row::Kept { .. } => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(c.update(CompareMsg::AllAi, &m), Outcome::Changed);
+        assert_eq!(choices(&c), [Choice::Ai, Choice::Ai, Choice::Add]);
+        assert!(!c.draft.edits.contains_key(&3), "the new row is untouched");
+        c.saved();
+        assert_eq!(c.update(CompareMsg::AllAi, &m), Outcome::None, "nothing left to flip");
+        assert_eq!(c.update(CompareMsg::AllMine, &m), Outcome::Changed);
+        assert_eq!(choices(&c), [Choice::Yours, Choice::Yours, Choice::Add]);
+    }
+
+    #[test]
+    fn apply_is_blocked_while_a_name_is_taken() {
+        let (mut c, m) = compare();
+        // Both under the name of your other category.
+        c.draft
+            .edits
+            .insert(1, RowEdit { choice: Some(Choice::Both), name: Some("technology".into()), ..RowEdit::default() });
+        assert!(!rows(&c.draft, &m).name_taken.is_empty());
+        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
+        assert!(!c.closing());
+        // Renamed, it applies.
+        c.update(CompareMsg::StartRename(1), &m);
+        c.update(CompareMsg::EditName("Climate".into()), &m);
+        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::Approve, "the typed name is part of Apply");
+        assert_eq!(c.draft.edits[&1].name, None, "the AI's own name needs no edit");
+        assert!(c.closing());
+    }
+
+    #[test]
+    fn apply_is_blocked_while_two_new_names_clash() {
+        let (mut c, m) = compare();
+        c.draft.edits.insert(3, RowEdit { name: Some("Climate".into()), ..RowEdit::default() });
+        c.draft.edits.insert(1, RowEdit { pairing: Pairing::None, ..RowEdit::default() });
+        assert!(!rows(&c.draft, &m).name_clash.is_empty());
+        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
+        assert_eq!(c.update(CompareMsg::Choose(3, Choice::Skip), &m), Outcome::Changed);
+        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::Approve);
+    }
+
+    #[test]
+    fn pairing_and_group_edits() {
+        let (mut c, m) = compare();
+        c.update(CompareMsg::Choose(1, Choice::Ai), &m);
+        c.saved();
+        assert_eq!(c.update(CompareMsg::PairWith(1, Pairing::None), &m), Outcome::Changed);
+        assert_eq!(c.draft.edits[&1].choice, None, "a new pairing starts from the default choice");
+        c.saved();
+        assert_eq!(c.update(CompareMsg::PairWith(1, Pairing::None), &m), Outcome::None);
+        assert_eq!(c.update(CompareMsg::SetGroup(3, None), &m), Outcome::Changed);
+        assert_eq!(c.draft.edits[&3].group, GroupEdit::Set(None));
+        c.saved();
+        assert_eq!(c.update(CompareMsg::SetGroup(3, None), &m), Outcome::None);
+        assert_eq!(c.update(CompareMsg::ToggleTerms(3), &m), Outcome::None);
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+    }
+}

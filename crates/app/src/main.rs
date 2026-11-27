@@ -22,7 +22,7 @@ mod icons;
 mod labels;
 mod map_view;
 mod organise;
-mod organise_draft;
+mod organise_compare;
 mod plan;
 mod providers;
 mod quick;

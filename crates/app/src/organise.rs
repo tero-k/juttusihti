@@ -8,16 +8,17 @@ use std::collections::{BTreeSet, HashMap};
 use iced::keyboard::{self, key};
 use iced::widget::{Space, button, column, container, operation, pick_list, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Point, Subscription, Task as Cmd, event};
+use juttusihti_ai::categorize::MAX_TERMS;
 use juttusihti_core::FeedId;
-use juttusihti_core::categories::{CategoryId, CategoryNode, GroupFeed, GroupId, GroupNode, TermId, TermRow};
-use juttusihti_core::category_draft::CategoryDraft;
+use juttusihti_core::categories::{CategoryId, CategoryNode, Group, GroupFeed, GroupId, GroupNode, TermId, TermRow};
+use juttusihti_core::category_compare::{CompareDraft, Mine, report_text};
 use juttusihti_core::pricing::Catalog;
 use juttusihti_core::store::Store;
 
 use crate::db::Db;
 use crate::drag::{self, DragMsg, DragState};
 use crate::icons::{Icon, icon};
-use crate::organise_draft::{self as ai, Draft, DraftMsg, Outcome, Panel, SuggestPlan};
+use crate::organise_compare::{self as ai, Compare, CompareMsg, ComparePlan, Outcome, Panel};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
 /// Something that can be dragged or moved.
@@ -133,11 +134,13 @@ pub struct Snapshot {
     terms: HashMap<CategoryId, Vec<TermRow>>,
     /// The most frequent first.
     pub(crate) unsorted: Vec<TermRow>,
-    /// Where each unsorted term is in `unsorted`.
-    pub(crate) unsorted_at: HashMap<TermId, usize>,
     ignored: Vec<TermRow>,
-    /// The AI draft waiting for Approve or Cancel.
-    pending: Option<Box<(i64, CategoryDraft)>>,
+    /// Your categories with their terms, as the comparison sees them.
+    pub(crate) mine: Vec<Mine>,
+    /// The AI comparison waiting for Apply or Cancel.
+    pending: Option<Box<(i64, CompareDraft)>>,
+    /// Names of the terms the comparison may show (loaded only while one is pending).
+    compare_terms: HashMap<TermId, TermRow>,
 }
 
 fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Result<Box<Snapshot>> {
@@ -148,7 +151,11 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
         terms.insert(id, s.category_terms(id)?);
     }
     let unsorted = s.unsorted_terms()?;
-    let unsorted_at = unsorted.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let pending = s.pending_compare_draft()?;
+    let compare_terms = match pending {
+        Some(_) => s.compare_input(MAX_TERMS, 0)?.terms.into_iter().map(|t| (t.id, t)).collect(),
+        None => HashMap::new(),
+    };
     Ok(Box::new(Snapshot {
         groups: tree.groups,
         ungrouped: tree.ungrouped,
@@ -156,9 +163,10 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
         counts,
         terms,
         unsorted,
-        unsorted_at,
         ignored: s.ignored_terms()?,
-        pending: s.pending_category_draft()?.map(Box::new),
+        mine: s.compare_mine()?,
+        pending: pending.map(Box::new),
+        compare_terms,
     }))
 }
 
@@ -177,7 +185,7 @@ pub enum Op {
     DeleteCategory(CategoryId),
     MapTerm(TermId, Option<CategoryId>),
     Ignore(TermId, bool),
-    ApproveDraft(i64, Box<CategoryDraft>),
+    ApproveDraft(i64, Box<CompareDraft>),
     DiscardDraft(i64),
 }
 
@@ -211,8 +219,8 @@ impl Op {
             }
             Op::MapTerm(id, category) => s.map_term(id, category).map(|_| String::new()),
             Op::Ignore(id, ignored) => s.set_term_ignored(id, ignored).map(|_| String::new()),
-            Op::ApproveDraft(id, draft) => s.apply_category_draft(id, &draft).map(ai::applied_text),
-            Op::DiscardDraft(id) => s.discard_category_draft(id).map(|_| String::new()),
+            Op::ApproveDraft(id, draft) => s.apply_compare_draft(id, &draft).map(|r| report_text(&r)),
+            Op::DiscardDraft(id) => s.discard_compare_draft(id).map(|_| String::new()),
         }
     }
 }
@@ -231,10 +239,10 @@ enum Effect {
     Plan(u64),
     /// Send the consented AI request.
     Suggest,
-    /// Store the edited draft (one save at a time; see [`Draft::saved`]).
-    SaveDraft(i64, Box<CategoryDraft>),
+    /// Store the edited draft (one save at a time; see [`Compare::saved`]).
+    SaveDraft(i64, Box<CompareDraft>),
     /// Store the edited draft and focus the name field that just opened.
-    SaveDraftAndFocus(i64, Box<CategoryDraft>),
+    SaveDraftAndFocus(i64, Box<CompareDraft>),
 }
 
 #[derive(Debug, Clone)]
@@ -266,19 +274,15 @@ pub enum Msg {
     MergeTarget(Target),
     Merge,
     Ignore(TermId, bool),
-    /// "Suggest categories": opens the consent panel.
+    /// "Compare with AI": opens the consent panel.
     Suggest,
-    Planned(u64, Result<Box<SuggestPlan>, String>),
+    Planned(u64, Result<Box<ComparePlan>, String>),
     /// The consent: sends the request.
-    /// Ticks or unticks an ungrouped category for the AI to put into a group.
-    ToggleGrouping(CategoryId),
-    /// Ticks (true) or unticks every ungrouped category.
-    GroupAll(bool),
     SendSuggest,
     CloseSuggest,
-    /// The saved draft's id, the draft and the terms left for later.
-    Suggested(Result<(i64, Box<CategoryDraft>, usize), String>),
-    Draft(DraftMsg),
+    /// The saved draft's id and the draft.
+    Suggested(Result<(i64, Box<CompareDraft>), String>),
+    Compare(CompareMsg),
     /// A draft save returned.
     DraftSaved(Result<(), String>),
 }
@@ -306,8 +310,8 @@ pub struct State {
     suggest: Option<Panel>,
     /// Drops estimates of a panel that was closed meanwhile.
     generation: u64,
-    /// The AI draft; while open it replaces the normal organising controls.
-    draft: Option<Draft>,
+    /// The AI comparison; while open it replaces the normal organising controls.
+    compare: Option<Compare>,
     /// Terms left for a later run, for the draft of this id.
     more_terms: Option<(i64, usize)>,
 }
@@ -330,7 +334,7 @@ impl State {
             catalog: Catalog::builtin(),
             suggest: None,
             generation: 0,
-            draft: None,
+            compare: None,
             more_terms: None,
         }
     }
@@ -362,16 +366,13 @@ impl State {
             }
             Effect::SaveDraft(id, draft) => {
                 let db = self.db.clone();
-                Cmd::perform(
-                    async move { db.call(move |s| s.update_category_draft(id, &draft)).await },
-                    Msg::DraftSaved,
-                )
+                Cmd::perform(async move { db.call(move |s| s.update_compare_draft(id, &draft)).await }, Msg::DraftSaved)
             }
             Effect::SaveDraftAndFocus(id, draft) => {
                 let db = self.db.clone();
                 Cmd::batch([
                     Cmd::perform(
-                        async move { db.call(move |s| s.update_category_draft(id, &draft)).await },
+                        async move { db.call(move |s| s.update_compare_draft(id, &draft)).await },
                         Msg::DraftSaved,
                     ),
                     operation::focus(NAME_ID).chain(operation::select_all(NAME_ID)),
@@ -389,19 +390,13 @@ impl State {
     /// is open.
     pub fn subscription(&self) -> Subscription<Msg> {
         let dragging = self.drag.dragging().is_some();
-        let draft_dragging = self.draft.as_ref().is_some_and(Draft::dragging);
-        let pointer = if draft_dragging {
-            drag::subscription(
-                |p| Msg::Draft(DraftMsg::Drag(DragMsg::Move(p))),
-                || Msg::Draft(DraftMsg::Drag(DragMsg::Release)),
-            )
-        } else if dragging {
+        let pointer = if dragging {
             drag::subscription(|p| Msg::Drag(DragMsg::Move(p)), || Msg::Drag(DragMsg::Release))
         } else {
             Subscription::none()
         };
-        let draft_busy = self.draft.as_ref().is_some_and(Draft::busy);
-        let escape = if draft_busy || dragging || self.editing.is_some() || self.confirm.is_some() {
+        let naming = self.compare.as_ref().is_some_and(Compare::editing);
+        let escape = if naming || dragging || self.editing.is_some() || self.confirm.is_some() {
             event::listen_with(|e, _status, _window| match e {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(key::Named::Escape),
@@ -415,24 +410,21 @@ impl State {
         Subscription::batch([pointer, escape])
     }
 
-    /// Drops a pressed or dragged row (also in the draft), e.g. when the screen is left mid-drag.
+    /// Drops a pressed or dragged row, e.g. when the screen is left mid-drag.
     pub fn cancel_drag(&mut self) {
         self.drag.update(DragMsg::Cancel);
-        if let Some(d) = self.draft.as_mut() {
-            d.cancel_drag();
-        }
     }
 
     /// Whether a row is pressed or being dragged (the pointer is tracked).
     #[cfg(test)]
     pub(crate) fn armed(&self) -> bool {
-        self.drag.dragging().is_some() || self.draft.as_ref().is_some_and(Draft::dragging)
+        self.drag.dragging().is_some()
     }
 
     /// The label and cursor position of the chip to draw at the pointer, while dragging.
     pub fn ghost(&self) -> Option<(&str, Point)> {
-        if let Some(d) = &self.draft {
-            return d.ghost();
+        if self.compare.is_some() {
+            return None;
         }
         self.drag.dragging().filter(|d| d.active).map(|d| (d.label.as_str(), d.cursor))
     }
@@ -456,7 +448,7 @@ impl State {
             Msg::Done(r) => {
                 // A failed Approve or Cancel leaves the draft open for another try.
                 if r.is_err()
-                    && let Some(d) = self.draft.as_mut()
+                    && let Some(d) = self.compare.as_mut()
                 {
                     d.reopen();
                 }
@@ -504,8 +496,8 @@ impl State {
             }
             Msg::SaveName => return self.take_typed().map_or(Effect::None, Effect::Run),
             Msg::Escape => {
-                if let Some(d) = self.draft.as_mut() {
-                    d.update(DraftMsg::Escape, &self.snap);
+                if let Some(d) = self.compare.as_mut() {
+                    d.update(CompareMsg::Escape, &self.snap.mine);
                 }
                 self.drag.update(DragMsg::Cancel);
                 self.editing = None;
@@ -542,22 +534,20 @@ impl State {
             Msg::Ignore(id, ignored) => return Effect::Run(Op::Ignore(id, ignored)),
             Msg::Suggest
             | Msg::Planned(..)
-            | Msg::ToggleGrouping(_)
-            | Msg::GroupAll(_)
             | Msg::SendSuggest
             | Msg::CloseSuggest
             | Msg::Suggested(_)
-            | Msg::Draft(_)
+            | Msg::Compare(_)
             | Msg::DraftSaved(_) => return self.handle_ai(msg),
         }
         Effect::None
     }
 
-    /// The AI suggestion messages: consent panel, run and draft.
+    /// The AI comparison messages: consent panel, run and comparison.
     fn handle_ai(&mut self, msg: Msg) -> Effect {
         match msg {
             Msg::Suggest => {
-                if self.draft.is_some() || matches!(self.suggest, Some(Panel::Planning | Panel::Running(_))) {
+                if self.compare.is_some() || matches!(self.suggest, Some(Panel::Planning | Panel::Running(_))) {
                     return Effect::None;
                 }
                 self.generation += 1;
@@ -570,16 +560,6 @@ impl State {
                         Ok(p) => Panel::Ready(p),
                         Err(e) => Panel::Failed(e),
                     });
-                }
-            }
-            Msg::ToggleGrouping(id) => {
-                if let Some(Panel::Ready(p)) = &mut self.suggest {
-                    p.toggle_grouping(id);
-                }
-            }
-            Msg::GroupAll(on) => {
-                if let Some(Panel::Ready(p)) = &mut self.suggest {
-                    p.group_all(on);
                 }
             }
             Msg::SendSuggest => {
@@ -595,35 +575,40 @@ impl State {
                     self.suggest = None;
                 }
             }
-            Msg::Suggested(Ok((id, draft, more))) => {
+            Msg::Suggested(Ok((id, draft))) => {
+                // The terms beyond the sent limit wait for a later run.
+                let more = match &self.suggest {
+                    Some(Panel::Running(p)) => p.input.more_terms,
+                    _ => 0,
+                };
                 self.suggest = None;
                 self.more_terms = Some((id, more));
-                self.draft = Some(Draft::new(id, *draft, more));
+                self.compare = Some(Compare::new(id, *draft, more));
                 return Effect::Load;
             }
             Msg::Suggested(Err(e)) => self.suggest = Some(Panel::Failed(e)),
-            Msg::Draft(m) => {
-                let Some(d) = self.draft.as_mut() else { return Effect::None };
-                return match d.update(m, &self.snap) {
+            Msg::Compare(m) => {
+                let Some(d) = self.compare.as_mut() else { return Effect::None };
+                return match d.update(m, &self.snap.mine) {
                     Outcome::None => Effect::None,
                     Outcome::Focus => Effect::Focus,
-                    Outcome::Changed => Effect::SaveDraft(d.id, Box::new(d.plan.clone())),
-                    Outcome::ChangedAndFocus => Effect::SaveDraftAndFocus(d.id, Box::new(d.plan.clone())),
-                    Outcome::Approve => Effect::Run(Op::ApproveDraft(d.id, Box::new(d.plan.clone()))),
+                    Outcome::Changed => Effect::SaveDraft(d.id, Box::new(d.draft.clone())),
+                    Outcome::ChangedAndFocus => Effect::SaveDraftAndFocus(d.id, Box::new(d.draft.clone())),
+                    Outcome::Approve => Effect::Run(Op::ApproveDraft(d.id, Box::new(d.draft.clone()))),
                     Outcome::Discard => Effect::Run(Op::DiscardDraft(d.id)),
                 };
             }
             Msg::DraftSaved(r) => {
                 // Once the draft is approved or cancelled (or gone), a save
                 // that lost the race to it is expected to find nothing.
-                let Some(d) = self.draft.as_mut() else { return Effect::None };
+                let Some(d) = self.compare.as_mut() else { return Effect::None };
                 if let Err(e) = r
                     && !d.closing()
                 {
                     self.message = Some(Err(e));
                 }
                 if d.saved() {
-                    return Effect::SaveDraft(d.id, Box::new(d.plan.clone()));
+                    return Effect::SaveDraft(d.id, Box::new(d.draft.clone()));
                 }
             }
             _ => {}
@@ -634,15 +619,15 @@ impl State {
     /// Opens the stored draft, or closes the shown one once it is approved or
     /// discarded. The in-memory draft wins over the stored one, which may lag
     /// behind an edit still being saved.
-    fn sync_draft(&mut self, pending: Option<(i64, CategoryDraft)>) {
-        match (&self.draft, pending) {
+    fn sync_draft(&mut self, pending: Option<(i64, CompareDraft)>) {
+        match (&self.compare, pending) {
             (Some(d), Some((id, _))) if d.id == id => {}
-            (_, Some((id, plan))) => {
+            (_, Some((id, draft))) => {
                 let more = self.more_terms.filter(|(m, _)| *m == id).map_or(0, |(_, n)| n);
-                self.draft = Some(Draft::new(id, plan, more));
+                self.compare = Some(Compare::new(id, draft, more));
                 self.suggest = None;
             }
-            (_, None) => self.draft = None,
+            (_, None) => self.compare = None,
         }
     }
 
@@ -813,8 +798,10 @@ impl State {
     // ---- view ----------------------------------------------------------
 
     pub fn view(&self) -> Element<'_, Msg> {
-        if let Some(d) = &self.draft {
-            return d.view(&self.snap, self.message.as_ref()).map(Msg::Draft);
+        if let Some(d) = &self.compare {
+            let groups: Vec<Group> = self.snap.groups.iter().map(|g| g.group.clone()).collect();
+            let snap = &self.snap;
+            return d.view(&snap.mine, &groups, &snap.compare_terms, self.message.as_ref()).map(Msg::Compare);
         }
         // While a drag is armed, rows become the drop zones that fit what is dragged.
         let kind = self.drag.dragging().map(|d| d.item);
@@ -840,7 +827,7 @@ impl State {
             Space::new().width(Fill),
             style::quiet_button(
                 Some(Icon::Sparkles),
-                "Suggest categories",
+                "Compare with AI",
                 style::quiet,
                 (self.suggest.is_none() && self.loaded).then_some(Msg::Suggest),
             ),
@@ -1276,7 +1263,7 @@ mod tests {
             }
             Effect::Load => reload(st),
             Effect::SaveDraft(id, draft) | Effect::SaveDraftAndFocus(id, draft) => {
-                let r = with(st, |s| s.update_category_draft(id, &draft)).map_err(|e| e.to_string());
+                let r = with(st, |s| s.update_compare_draft(id, &draft)).map_err(|e| e.to_string());
                 send(st, Msg::DraftSaved(r));
             }
             Effect::None | Effect::Focus | Effect::Plan(_) | Effect::Suggest => {}
@@ -1712,99 +1699,69 @@ mod tests {
         assert_eq!(with(&st, |s| s.category_tree()).unwrap().groups[0].categories.len(), 1);
     }
 
-    // ---- AI suggestions ------------------------------------------------
+    // ---- Compare with AI -----------------------------------------------
 
-    use juttusihti_ai::categorize::MAX_TERMS;
     use juttusihti_core::ai_defaults::AiDefaults;
-    use juttusihti_core::category_draft::{CategoryRef, GroupRef, Mapping, NewCategoryDraft, NewGroupDraft, Placement};
+    use juttusihti_core::category_compare::{AiCategory, AiProposal, Choice, MAX_HEADLINES, Pairing, RowEdit};
     use juttusihti_core::pricing::{Billing, Price, Provider};
 
-    use crate::organise_draft::{DItem, DTarget, Name};
-
     /// A plan on a ChatGPT plan (a known, zero price) for what the store would send now.
-    fn suggest_plan(st: &State, ready: Result<(), String>) -> Box<SuggestPlan> {
+    fn compare_plan(st: &State, ready: Result<(), String>) -> Box<ComparePlan> {
         let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
-        let input = with(st, |s| s.category_plan_input(MAX_TERMS)).unwrap();
-        Box::new(SuggestPlan::build(&d, input, Some(Price::chatgpt_plan(&d.model())), ready))
+        let input = with(st, |s| s.compare_input(MAX_TERMS, MAX_HEADLINES)).unwrap();
+        Box::new(ComparePlan::build(&d, input, Some(Price::chatgpt_plan(&d.model())), ready))
     }
 
-    fn pending(st: &State) -> Option<(i64, CategoryDraft)> {
-        with(st, |s| s.pending_category_draft()).unwrap()
+    fn pending(st: &State) -> Option<(i64, CompareDraft)> {
+        with(st, |s| s.pending_compare_draft()).unwrap()
     }
 
-    /// Stores `draft` as the pending AI draft and reloads the screen.
-    fn open_draft(st: &mut State, draft: &CategoryDraft) -> i64 {
-        let id = with(st, |s| s.save_category_draft(draft, Provider::Openai, "m")).unwrap();
+    /// Stores `draft` as the pending comparison and reloads the screen.
+    fn open_compare(st: &mut State, draft: &CompareDraft) -> i64 {
+        let id = with(st, |s| s.save_compare_draft(draft, Provider::Openai, "m")).unwrap();
         reload(st);
         id
     }
 
-    fn draft_msg(st: &mut State, m: DraftMsg) {
-        send(st, Msg::Draft(m));
+    fn compare_msg(st: &mut State, m: CompareMsg) {
+        send(st, Msg::Compare(m));
     }
 
-    fn draft_drag(st: &mut State, item: DItem, target: DTarget) {
-        let nan = Point::new(f32::NAN, f32::NAN);
-        for m in [
-            DragMsg::Press(item, "x".into(), nan),
-            DragMsg::Move(Point::new(0.0, 0.0)),
-            DragMsg::Move(Point::new(40.0, 0.0)),
-            DragMsg::Enter(target),
-            DragMsg::Release,
-        ] {
-            draft_msg(st, DraftMsg::Drag(m));
-        }
+    fn ai_cat(temp: u32, name: &str, terms: &[TermId]) -> AiCategory {
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
     }
 
-    #[test]
-    fn the_user_picks_which_ungrouped_categories_the_ai_groups() {
-        let mut st = state();
-        let (ai, space) = with(&st, |s| (s.create_category("AI").unwrap(), s.create_category("Space").unwrap()));
-        reload(&mut st);
-        let _ = st.handle(Msg::Suggest);
-        let _ = st.handle(Msg::Planned(st.generation, Ok(suggest_plan(&st, Ok(())))));
-        let plan = |st: &State| match &st.suggest {
-            Some(Panel::Ready(p)) => p.clone(),
-            _ => panic!("the panel is ready"),
-        };
-        let p = plan(&st);
-        assert!(p.chosen_for_grouping(ai) && p.chosen_for_grouping(space), "all are chosen at first");
-        assert_eq!(p.grouping_line().as_deref(), Some("Put 2 of 2 ungrouped categories into groups:"));
-        let all_tokens = p.tokens;
+    fn proposal(categories: Vec<AiCategory>) -> CompareDraft {
+        CompareDraft { proposal: AiProposal { categories, ..Default::default() }, edits: Default::default() }
+    }
 
-        assert_eq!(st.handle(Msg::ToggleGrouping(space)), Effect::None);
-        let p = plan(&st);
-        assert!(p.chosen_for_grouping(ai) && !p.chosen_for_grouping(space));
-        assert_eq!(p.input.leave_ungrouped, [space]);
-        assert!(p.tokens < all_tokens, "the estimate follows the choice");
-        let _ = st.view();
-
-        // None: nothing to group and no terms, so nothing to send.
-        let _ = st.handle(Msg::GroupAll(false));
-        let p = plan(&st);
-        assert_eq!(p.input.leave_ungrouped, [ai, space]);
-        assert_eq!(p.blocker().as_deref(), Some("Pick the categories to put into groups."));
-        assert_eq!(st.handle(Msg::SendSuggest), Effect::None);
-
-        // All again, then Send carries the choice.
-        let _ = st.handle(Msg::GroupAll(true));
-        let _ = st.handle(Msg::ToggleGrouping(ai));
-        assert_eq!(st.handle(Msg::SendSuggest), Effect::Suggest);
-        assert!(matches!(&st.suggest, Some(Panel::Running(p)) if p.input.leave_ungrouped == [ai]));
+    /// Terms "Tekoäly" and "Robotit" filed in your "Tech", "Avaruus" unsorted; the AI pairs
+    /// "Technology" with Tech and proposes a new "Space".
+    fn tech_and_space(st: &mut State) -> (CompareDraft, CategoryId, [TermId; 3]) {
+        add_terms(st, &["Tekoäly", "Robotit", "Avaruus"]);
+        reload(st);
+        let ids = [term_id(st, "Tekoäly"), term_id(st, "Robotit"), term_id(st, "Avaruus")];
+        let tech = with(st, |s| s.create_category("Tech")).unwrap();
+        with(st, |s| {
+            s.map_term(ids[0], Some(tech)).unwrap();
+            s.map_term(ids[1], Some(tech)).unwrap();
+        });
+        let draft = proposal(vec![ai_cat(1, "Technology", &ids[..2]), ai_cat(2, "Space", &ids[2..])]);
+        (draft, tech, ids)
     }
 
     #[test]
-    fn consent_sends_nothing_until_send() {
+    fn the_button_opens_the_consent_panel_and_sends_nothing_until_send() {
         let mut st = state();
         add_terms(&st, &["Tekoäly", "Avaruus"]);
         reload(&mut st);
 
         assert_eq!(st.handle(Msg::Suggest), Effect::Plan(st.generation), "opening only estimates");
         assert!(matches!(st.suggest, Some(Panel::Planning)));
-        let plan = suggest_plan(&st, Ok(()));
+        let plan = compare_plan(&st, Ok(()));
         assert_eq!(
             plan.sends_line(),
-            "Sends 2 publisher terms with their feed names, and your category and group names, to OpenAI. No article text."
+            "Sends 2 publisher terms with their feed names and your group names to OpenAI. Not your category names."
         );
         assert_eq!(plan.blocker(), None);
         assert_eq!(st.handle(Msg::Planned(st.generation, Ok(plan.clone()))), Effect::None);
@@ -1821,348 +1778,132 @@ mod tests {
         assert!(matches!(st.suggest, Some(Panel::Planning)));
 
         // Not ready: Send does nothing.
-        let not_ready = suggest_plan(&st, Err("Add an API key under AI setup.".into()));
+        let not_ready = compare_plan(&st, Err("Add an API key under AI setup.".into()));
         assert_eq!(not_ready.blocker().as_deref(), Some("Add an API key under AI setup."));
         let _ = st.handle(Msg::Planned(st.generation, Ok(not_ready)));
         assert_eq!(st.handle(Msg::SendSuggest), Effect::None);
-        assert!(matches!(st.suggest, Some(Panel::Ready(_))));
 
         // Ready: Send is the one thing that sends.
         let _ = st.handle(Msg::Planned(st.generation, Ok(plan)));
-        assert!(matches!(st.suggest, Some(Panel::Ready(_))), "a newer estimate replaces the shown one");
         assert_eq!(st.handle(Msg::SendSuggest), Effect::Suggest);
         assert!(matches!(st.suggest, Some(Panel::Running(_))));
         assert_eq!(st.handle(Msg::Suggest), Effect::None, "no second run while one is going");
+        let _ = st.view();
 
         // A failure shows in the panel and saves nothing.
         let _ = st.handle(Msg::Suggested(Err("the provider declined".into())));
         assert!(matches!(&st.suggest, Some(Panel::Failed(e)) if e == "the provider declined"));
-        assert!(st.draft.is_none() && pending(&st).is_none());
+        assert!(st.compare.is_none() && pending(&st).is_none());
     }
 
     #[test]
-    fn nothing_to_sort_disables_send() {
+    fn no_terms_or_a_tight_limit_disables_send() {
         let st = state();
-        let plan = suggest_plan(&st, Ok(()));
-        assert_eq!(plan.blocker().as_deref(), Some("Nothing is unsorted or ungrouped."));
-        let input = with(&st, |s| {
-            s.create_category("AI").unwrap();
-            s.category_plan_input(MAX_TERMS)
-        })
-        .unwrap();
-        // The worst case follows the input: nothing to send costs nothing.
-        let (worst_in, worst_out) = juttusihti_ai::categorize::estimate_tokens(&input);
-        let tight = SuggestPlan {
-            limits: juttusihti_core::budget::Limits { max_tokens: Some(10), ..plan.limits },
-            tokens: worst_in + worst_out,
-            input,
-            ..(*plan).clone()
-        };
+        let plan = compare_plan(&st, Ok(()));
+        assert_eq!(plan.blocker().as_deref(), Some("No publisher terms to compare yet."));
+        add_terms(&st, &["Tekoäly"]);
+        let plan = compare_plan(&st, Ok(()));
+        let tight =
+            ComparePlan { limits: juttusihti_core::budget::Limits { max_tokens: Some(10), ..plan.limits }, ..*plan };
         assert!(tight.blocker().unwrap().contains("more than the per-run limit"));
         assert_eq!(tight.limit_line(), "Limit 10 tokens per run. Your ChatGPT plan's usage limits apply.");
     }
 
     #[test]
-    fn pending_draft_reopens_in_draft_mode() {
+    fn a_pending_compare_draft_opens_the_view() {
         let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        reload(&mut st);
-        assert!(st.draft.is_none());
-        let t = term_id(&st, "Tekoäly");
-        let draft = CategoryDraft { vague: vec![t], ..Default::default() };
-        let id = open_draft(&mut st, &draft);
-        let d = st.draft.as_ref().expect("the pending draft opens on load");
-        assert_eq!((d.id, &d.plan), (id, &draft));
+        let (draft, _, _) = tech_and_space(&mut st);
+        assert!(st.compare.is_none());
+        let id = open_compare(&mut st, &draft);
+        let c = st.compare.as_ref().expect("the pending draft opens on load");
+        assert_eq!((c.id, &c.draft), (id, &draft));
+        assert_eq!(st.snap.compare_terms.len(), 3, "term names for the expanded rows");
+        compare_msg(&mut st, CompareMsg::ToggleTerms(1));
+        compare_msg(&mut st, CompareMsg::ToggleTerms(2));
         let _ = st.view();
 
         // A run's answer opens too, with the terms left for later.
         let mut st = state();
-        let id = with(&st, |s| s.save_category_draft(&draft, Provider::Openai, "m")).unwrap();
-        st.suggest = Some(Panel::Failed(String::new()));
-        assert_eq!(st.handle(Msg::Suggested(Ok((id, Box::new(draft.clone()), 3)))), Effect::Load);
+        let id = with(&st, |s| s.save_compare_draft(&draft, Provider::Openai, "m")).unwrap();
+        let mut plan = compare_plan(&st, Ok(()));
+        plan.input.more_terms = 3;
+        st.suggest = Some(Panel::Running(plan));
+        assert_eq!(st.handle(Msg::Suggested(Ok((id, Box::new(draft.clone()))))), Effect::Load);
         assert!(st.suggest.is_none());
         reload(&mut st);
-        assert_eq!(st.draft.as_ref().map(|d| (d.id, d.more_terms)), Some((id, 3)));
+        assert_eq!(st.compare.as_ref().map(|c| (c.id, c.more_terms)), Some((id, 3)));
+        let _ = st.view();
 
         // Cancel discards it and normal organising returns.
-        draft_msg(&mut st, DraftMsg::Cancel);
-        assert!(st.draft.is_none() && pending(&st).is_none());
+        compare_msg(&mut st, CompareMsg::Cancel);
+        assert!(st.compare.is_none() && pending(&st).is_none());
     }
 
-    /// A draft with AI group 1 holding new category 1 (with a term) and a placement.
-    fn ai_draft(st: &State) -> (CategoryDraft, CategoryId, TermId) {
-        let space = with(st, |s| s.create_category("Space")).unwrap();
-        let t = term_id(st, "Tekoäly");
-        let draft = CategoryDraft {
-            new_groups: vec![NewGroupDraft { temp: 1, name: "Tech".into(), by_user: false, ticked: true }],
-            new_categories: vec![NewCategoryDraft {
-                temp: 1,
-                name: "AI".into(),
-                group: Some(GroupRef::New(1)),
-                ticked: true,
-            }],
-            placements: vec![Placement { category: space, rename: None, group: GroupRef::New(1), ticked: true }],
-            mappings: vec![Mapping { term: t, category: CategoryRef::New(1), ticked: true }],
-            vague: vec![],
-            grouping_skipped: false,
+    #[test]
+    fn apply_runs_approve_draft_and_reports() {
+        let mut st = state();
+        let (draft, tech, ids) = tech_and_space(&mut st);
+        let id = open_compare(&mut st, &draft);
+        compare_msg(&mut st, CompareMsg::Choose(1, Choice::Ai));
+        assert_eq!(pending(&st).unwrap().1.edits[&1].choice, Some(Choice::Ai), "every edit is stored");
+
+        let Effect::Run(Op::ApproveDraft(i, applied)) = st.handle(Msg::Compare(CompareMsg::Apply)) else {
+            panic!("Apply applies the draft")
         };
-        (draft, space, t)
-    }
-
-    #[test]
-    fn unticking_group_unticks_contents() {
-        let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
+        assert_eq!(i, id);
+        assert_eq!(st.handle(Msg::Compare(CompareMsg::Apply)), Effect::None, "a second press does nothing");
+        assert_eq!(st.handle(Msg::Compare(CompareMsg::Choose(1, Choice::Both))), Effect::None, "no edits after it");
+        let r = with(&st, |s| Op::ApproveDraft(i, applied).apply(s)).map_err(|e| e.to_string());
+        let _ = st.handle(Msg::Done(r));
         reload(&mut st);
-        let (draft, space, _) = ai_draft(&st);
-        open_draft(&mut st, &draft);
-
-        draft_msg(&mut st, DraftMsg::Tick(Name::Group(1)));
-        let plan = &st.draft.as_ref().unwrap().plan;
-        assert!(!plan.new_groups[0].ticked);
-        assert!(!plan.new_categories[0].ticked && !plan.placements[0].ticked, "its contents are unticked");
-        assert_eq!(pending(&st).unwrap().1, *plan, "every edit is stored");
-
-        // Ticking a category in an unticked group ticks the group again.
-        draft_msg(&mut st, DraftMsg::Tick(Name::Category(CategoryRef::Existing(space))));
-        let plan = &st.draft.as_ref().unwrap().plan;
-        assert!(plan.new_groups[0].ticked && plan.placements[0].ticked);
-        assert!(!plan.new_categories[0].ticked);
-        assert_eq!(pending(&st).unwrap().1, *plan);
-    }
-
-    #[test]
-    fn unticking_a_term_keeps_it_unsorted_on_approve() {
-        let mut st = state();
-        add_terms(&st, &["Tekoäly", "Avaruus"]);
-        reload(&mut st);
-        let ai = with(&st, |s| s.create_category("AI")).unwrap();
-        let (a, b) = (term_id(&st, "Tekoäly"), term_id(&st, "Avaruus"));
-        let draft = CategoryDraft {
-            mappings: vec![
-                Mapping { term: a, category: CategoryRef::Existing(ai), ticked: true },
-                Mapping { term: b, category: CategoryRef::Existing(ai), ticked: true },
-            ],
-            ..Default::default()
-        };
-        open_draft(&mut st, &draft);
-        draft_msg(&mut st, DraftMsg::TickTerm(b));
-        let plan = &st.draft.as_ref().unwrap().plan;
-        assert!(plan.mappings[0].ticked && !plan.mappings[1].ticked);
-        assert_eq!(pending(&st).unwrap().1, *plan, "every edit is stored");
-        draft_msg(&mut st, DraftMsg::ToggleTerms(CategoryRef::Existing(ai)));
-        let _ = st.view();
-        draft_msg(&mut st, DraftMsg::Approve);
-        assert_eq!(with(&st, |s| s.category_terms(ai)).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [a]);
-        assert!(st.snap.unsorted.iter().any(|t| t.id == b), "the unticked term stays unsorted");
-    }
-
-    #[test]
-    fn leaving_the_screen_drops_a_pressed_row() {
-        let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        let ai = with(&st, |s| s.create_category("AI")).unwrap();
-        reload(&mut st);
-        let nan = Point::new(f32::NAN, f32::NAN);
-        send(&mut st, Msg::Drag(DragMsg::Press(OrgItem::Category(ai), "AI".into(), nan)));
-        assert!(st.armed());
-        st.cancel_drag();
-        assert!(!st.armed());
-        let (draft, _, t) = ai_draft(&st);
-        open_draft(&mut st, &draft);
-        draft_msg(&mut st, DraftMsg::Drag(DragMsg::Press(DItem::Term(t), "t".into(), nan)));
-        assert!(st.armed(), "a draft row");
-        st.cancel_drag();
-        assert!(!st.armed());
-    }
-
-    #[test]
-    fn a_name_typed_in_the_draft_is_saved_when_another_name_field_opens() {
-        let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        reload(&mut st);
-        let (draft, _, _) = ai_draft(&st);
-        open_draft(&mut st, &draft);
-
-        // A new group's name, then a click on a name to rename it.
-        draft_msg(&mut st, DraftMsg::NewGroup);
-        draft_msg(&mut st, DraftMsg::EditName("Mine".into()));
-        let Effect::SaveDraftAndFocus(id, plan) = st.handle(Msg::Draft(DraftMsg::StartRename(Name::Group(1)))) else {
-            panic!("the typed group is saved and the rename field focused");
-        };
-        let r = with(&st, |s| s.update_category_draft(id, &plan)).map_err(|e| e.to_string());
-        send(&mut st, Msg::DraftSaved(r));
-        let plan = st.draft.as_ref().unwrap().plan.clone();
-        assert!(plan.new_groups.iter().any(|g| g.by_user && g.name == "Mine"), "the typed group is kept");
-
-        // A rename, then + New group.
-        draft_msg(&mut st, DraftMsg::EditName("Teknologia".into()));
-        draft_msg(&mut st, DraftMsg::NewGroup);
-        let plan = &st.draft.as_ref().unwrap().plan;
-        assert_eq!(plan.new_groups[0].name, "Teknologia", "the typed rename is kept");
-        assert_eq!(pending(&st).unwrap().1, *plan, "and stored");
-    }
-
-    #[test]
-    fn a_new_category_without_a_group_can_be_ticked_filed_and_approved() {
-        let mut st = state();
-        add_terms(&st, &["Viihde"]);
-        let work = with(&st, |s| s.create_group("Work")).unwrap();
-        reload(&mut st);
-        let t = term_id(&st, "Viihde");
-        let draft = CategoryDraft {
-            new_categories: vec![NewCategoryDraft { temp: 1, name: "Viihde".into(), group: None, ticked: true }],
-            mappings: vec![Mapping { term: t, category: CategoryRef::New(1), ticked: true }],
-            ..Default::default()
-        };
-        open_draft(&mut st, &draft);
-
-        // Unticking and ticking it again leaves it ungrouped.
-        draft_msg(&mut st, DraftMsg::Tick(Name::Category(CategoryRef::New(1))));
-        assert!(!st.draft.as_ref().unwrap().plan.new_categories[0].ticked);
-        draft_msg(&mut st, DraftMsg::Tick(Name::Category(CategoryRef::New(1))));
-        let plan = &st.draft.as_ref().unwrap().plan;
-        assert!(plan.new_categories[0].ticked && plan.new_categories[0].group.is_none());
-
-        // Dropped on a group, it is filed there.
-        draft_drag(&mut st, DItem::Category(CategoryRef::New(1)), DTarget::Group(GroupRef::Existing(work)));
-        assert_eq!(st.draft.as_ref().unwrap().plan.new_categories[0].group, Some(GroupRef::Existing(work)));
-
-        // Back to ungrouped and approved: it is created in Ungrouped and takes its term.
-        st.draft.as_mut().unwrap().plan.new_categories[0].group = None;
-        let plan = st.draft.as_ref().unwrap().plan.clone();
-        let id = pending(&st).unwrap().0;
-        with(&st, |s| s.apply_category_draft(id, &plan)).unwrap();
-        reload(&mut st);
-        assert_eq!(st.snap.ungrouped.iter().map(|c| c.category.name.as_str()).collect::<Vec<_>>(), ["Viihde"]);
-        assert!(st.snap.unsorted.is_empty());
-    }
-
-    #[test]
-    fn dragging_category_into_user_group_updates_draft() {
-        let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        let work = with(&st, |s| s.create_group("Work")).unwrap();
-        reload(&mut st);
-        let (draft, space, t) = ai_draft(&st);
-        open_draft(&mut st, &draft);
-
-        // + New group adds the user's own group.
-        draft_msg(&mut st, DraftMsg::NewGroup);
-        draft_msg(&mut st, DraftMsg::EditName("  Mine ".into()));
-        draft_msg(&mut st, DraftMsg::SaveName);
-        let plan = &st.draft.as_ref().unwrap().plan;
-        let mine = plan.new_groups.iter().find(|g| g.by_user).expect("a user group");
-        assert_eq!((mine.name.as_str(), mine.ticked), ("Mine", true));
-        let mine = mine.temp;
-        assert_ne!(mine, 1);
-
-        draft_drag(&mut st, DItem::Category(CategoryRef::New(1)), DTarget::Group(GroupRef::New(mine)));
-        draft_drag(&mut st, DItem::Category(CategoryRef::Existing(space)), DTarget::Group(GroupRef::Existing(work)));
-        let plan = &st.draft.as_ref().unwrap().plan;
-        assert_eq!(plan.new_categories[0].group, Some(GroupRef::New(mine)));
-        assert_eq!(plan.placements[0].group, GroupRef::Existing(work));
-
-        // Terms move between categories; placements are renamed by clicking.
-        draft_drag(&mut st, DItem::Term(t), DTarget::Category(CategoryRef::Existing(space)));
-        draft_msg(&mut st, DraftMsg::StartRename(Name::Category(CategoryRef::Existing(space))));
-        draft_msg(&mut st, DraftMsg::EditName("Space travel".into()));
-        draft_msg(&mut st, DraftMsg::SaveName);
-        let plan = st.draft.as_ref().unwrap().plan.clone();
-        assert_eq!(plan.mappings[0].category, CategoryRef::Existing(space));
-        assert_eq!(plan.placements[0].rename.as_deref(), Some("Space travel"));
-        assert_eq!(pending(&st).unwrap().1, plan, "every edit is stored");
-        let _ = st.view();
-
-        // Renaming back to the original name drops the rename.
-        draft_msg(&mut st, DraftMsg::StartRename(Name::Category(CategoryRef::Existing(space))));
-        draft_msg(&mut st, DraftMsg::EditName("Space".into()));
-        draft_msg(&mut st, DraftMsg::SaveName);
-        assert_eq!(st.draft.as_ref().unwrap().plan.placements[0].rename, None);
-    }
-
-    #[test]
-    fn approve_keeps_a_rename_still_being_typed() {
-        let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        reload(&mut st);
-        let (draft, _, _) = ai_draft(&st);
-        open_draft(&mut st, &draft);
-        draft_msg(&mut st, DraftMsg::StartRename(Name::Group(1)));
-        draft_msg(&mut st, DraftMsg::EditName("Teknologia".into()));
-        let Effect::Run(Op::ApproveDraft(_, plan)) = st.handle(Msg::Draft(DraftMsg::Approve)) else {
-            panic!("Approve applies the draft")
-        };
-        assert_eq!(plan.new_groups[0].name, "Teknologia", "the open rename is part of what is approved");
-    }
-
-    #[test]
-    fn approve_reports_skipped() {
-        let mut st = state();
-        add_terms(&st, &["Tekoäly", "Avaruus"]);
-        reload(&mut st);
-        let ai = with(&st, |s| s.create_category("AI")).unwrap();
-        let (a, b) = (term_id(&st, "Tekoäly"), term_id(&st, "Avaruus"));
-        let draft = CategoryDraft {
-            mappings: vec![
-                Mapping { term: a, category: CategoryRef::Existing(ai), ticked: true },
-                Mapping { term: b, category: CategoryRef::Existing(ai), ticked: true },
-            ],
-            vague: vec![],
-            ..Default::default()
-        };
-        open_draft(&mut st, &draft);
-        // The user ignores one term meanwhile.
-        with(&st, |s| s.set_term_ignored(b, true)).unwrap();
-
-        draft_msg(&mut st, DraftMsg::Approve);
-        assert_eq!(st.message, Some(Ok("Applied 1 change, skipped 1 that changed meanwhile.".to_string())));
-        assert!(st.draft.is_none(), "normal organising returns");
+        assert_eq!(st.message, Some(Ok("Renamed 1, added 1 category, moved 1 term.".to_string())));
+        assert!(st.compare.is_none(), "normal organising returns");
         assert!(pending(&st).is_none());
-        assert_eq!(with(&st, |s| s.category_terms(ai)).unwrap()[0].id, a);
-
-        use juttusihti_core::category_draft::ApplyReport;
-        assert_eq!(ai::applied_text(ApplyReport { applied: 3, skipped: 0 }), "Applied 3 changes.");
+        let names: Vec<&str> = st.snap.ungrouped.iter().map(|c| c.category.name.as_str()).collect();
+        assert_eq!(names, ["Technology", "Space"]);
+        assert_eq!(st.snap.ungrouped[0].category.id, tech, "yours was renamed, not replaced");
+        assert!(st.snap.unsorted.iter().all(|t| t.id != ids[2]));
     }
 
     #[test]
-    fn double_approve_applies_once_and_later_edits_are_ignored() {
+    fn a_failed_apply_reopens_the_comparison() {
         let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        reload(&mut st);
-        let (draft, _, _) = ai_draft(&st);
-        let id = open_draft(&mut st, &draft);
-
-        let first = st.handle(Msg::Draft(DraftMsg::Approve));
-        assert!(matches!(first, Effect::Run(Op::ApproveDraft(i, _)) if i == id));
-        assert_eq!(st.handle(Msg::Draft(DraftMsg::Approve)), Effect::None, "a second press does nothing");
-        assert_eq!(st.handle(Msg::Draft(DraftMsg::Cancel)), Effect::None, "nor does Cancel after it");
-        let before = st.draft.as_ref().unwrap().plan.clone();
-        assert_eq!(st.handle(Msg::Draft(DraftMsg::Tick(Name::Group(1)))), Effect::None);
-        assert_eq!(st.draft.as_ref().unwrap().plan, before, "edits after Approve are ignored");
+        let (draft, _, _) = tech_and_space(&mut st);
+        open_compare(&mut st, &draft);
+        assert!(matches!(st.handle(Msg::Compare(CompareMsg::Apply)), Effect::Run(Op::ApproveDraft(..))));
         let _ = st.view();
-
-        // A failed Approve reopens the draft for another try.
         let _ = st.handle(Msg::Done(Err("database is busy".into())));
-        assert!(matches!(st.handle(Msg::Draft(DraftMsg::Approve)), Effect::Run(Op::ApproveDraft(..))));
+        assert!(matches!(st.handle(Msg::Compare(CompareMsg::Apply)), Effect::Run(Op::ApproveDraft(..))));
     }
 
     #[test]
-    fn a_save_that_loses_the_race_to_approve_keeps_the_message() {
+    fn apply_waits_while_a_name_is_taken() {
         let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        reload(&mut st);
-        let (draft, _, _) = ai_draft(&st);
-        open_draft(&mut st, &draft);
+        let (mut draft, _, _) = tech_and_space(&mut st);
+        draft.proposal.categories[1].name = "tech".into();
+        draft.edits.insert(2, RowEdit { pairing: Pairing::None, ..RowEdit::default() });
+        open_compare(&mut st, &draft);
+        let _ = st.view();
+        assert_eq!(st.handle(Msg::Compare(CompareMsg::Apply)), Effect::None);
+        // Skipping the row frees Apply.
+        compare_msg(&mut st, CompareMsg::Choose(2, Choice::Skip));
+        assert!(matches!(st.handle(Msg::Compare(CompareMsg::Apply)), Effect::Run(Op::ApproveDraft(..))));
+    }
 
-        // An edit's save is still in flight when Approve runs.
-        let Effect::SaveDraft(id, edited) = st.handle(Msg::Draft(DraftMsg::Tick(Name::Group(1)))) else {
+    #[test]
+    fn a_save_that_loses_the_race_to_apply_keeps_the_message() {
+        let mut st = state();
+        let (draft, _, _) = tech_and_space(&mut st);
+        open_compare(&mut st, &draft);
+
+        // An edit's save is still in flight when Apply runs.
+        let Effect::SaveDraft(id, edited) = st.handle(Msg::Compare(CompareMsg::Choose(2, Choice::Skip))) else {
             panic!("an edit saves")
         };
-        send(&mut st, Msg::Draft(DraftMsg::Approve));
+        send(&mut st, Msg::Compare(CompareMsg::Apply));
         let applied = st.message.clone();
-        assert!(matches!(&applied, Some(Ok(m)) if m.starts_with("Applied")));
-        let late = with(&st, |s| s.update_category_draft(id, &edited)).map_err(|e| e.to_string());
+        assert!(matches!(&applied, Some(Ok(_))));
+        let late = with(&st, |s| s.update_compare_draft(id, &edited)).map_err(|e| e.to_string());
         assert!(late.is_err(), "the draft is no longer pending");
         assert_eq!(st.handle(Msg::DraftSaved(late)), Effect::None);
         assert_eq!(st.message, applied, "the late save does not replace the success message");
@@ -2171,54 +1912,65 @@ mod tests {
     #[test]
     fn saves_run_one_at_a_time_and_send_the_latest_draft() {
         let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        reload(&mut st);
-        let (draft, space, _) = ai_draft(&st);
-        open_draft(&mut st, &draft);
+        let (draft, _, _) = tech_and_space(&mut st);
+        open_compare(&mut st, &draft);
 
-        let first = st.handle(Msg::Draft(DraftMsg::Tick(Name::Group(1))));
+        let first = st.handle(Msg::Compare(CompareMsg::Choose(1, Choice::Ai)));
         assert!(matches!(first, Effect::SaveDraft(..)));
-        let second = st.handle(Msg::Draft(DraftMsg::Tick(Name::Category(CategoryRef::Existing(space)))));
+        let second = st.handle(Msg::Compare(CompareMsg::Choose(2, Choice::Skip)));
         assert_eq!(second, Effect::None, "waits for the save in flight");
-        let latest = st.draft.as_ref().unwrap().plan.clone();
+        let latest = st.compare.as_ref().unwrap().draft.clone();
         let Effect::SaveDraft(_, again) = st.handle(Msg::DraftSaved(Ok(()))) else { panic!("saves again") };
         assert_eq!(*again, latest, "the follow-up save carries the latest draft");
         assert_eq!(st.handle(Msg::DraftSaved(Ok(()))), Effect::None, "nothing more to save");
 
         // A real save failure while the draft is open is shown; the draft stays.
-        let _ = st.handle(Msg::Draft(DraftMsg::Tick(Name::Group(1))));
+        let _ = st.handle(Msg::Compare(CompareMsg::Choose(1, Choice::Both)));
         let _ = st.handle(Msg::DraftSaved(Err("disk full".into())));
         assert_eq!(st.message, Some(Err("disk full".to_string())));
-        assert!(st.draft.is_some());
+        assert!(st.compare.is_some());
     }
 
     #[test]
-    fn own_ungrouped_categories_take_terms_in_the_draft() {
+    fn a_name_typed_in_the_comparison_is_saved_and_esc_cancels() {
         let mut st = state();
-        add_terms(&st, &["Tekoäly"]);
-        let mine = with(&st, |s| s.create_category("Mine")).unwrap();
-        reload(&mut st);
-        let (draft, _, t) = ai_draft(&st);
-        open_draft(&mut st, &draft);
+        let (draft, _, _) = tech_and_space(&mut st);
+        open_compare(&mut st, &draft);
+        assert_eq!(st.handle(Msg::Compare(CompareMsg::StartRename(2))), Effect::Focus);
+        compare_msg(&mut st, CompareMsg::EditName("Avaruus".into()));
         let _ = st.view();
-
-        draft_drag(&mut st, DItem::Term(t), DTarget::Category(CategoryRef::Existing(mine)));
-        let plan = &st.draft.as_ref().unwrap().plan;
-        assert_eq!(plan.mappings[0].category, CategoryRef::Existing(mine));
-        assert_eq!(pending(&st).unwrap().1, *plan);
+        // Opening another name field keeps what was typed.
+        assert!(matches!(st.handle(Msg::Compare(CompareMsg::StartRename(1))), Effect::SaveDraftAndFocus(..)));
+        assert_eq!(st.compare.as_ref().unwrap().draft.edits[&2].name.as_deref(), Some("Avaruus"));
+        compare_msg(&mut st, CompareMsg::EditName("Nope".into()));
+        send(&mut st, Msg::Escape);
+        assert!(!st.compare.as_ref().unwrap().editing());
+        assert_eq!(st.compare.as_ref().unwrap().draft.edits.get(&1).and_then(|e| e.name.clone()), None);
     }
 
     #[test]
-    fn draft_copy() {
+    fn leaving_the_screen_drops_a_pressed_row() {
         let mut st = state();
-        add_terms(&st, &["Sää"]);
+        let ai = with(&st, |s| s.create_category("AI")).unwrap();
         reload(&mut st);
-        let t = term_id(&st, "Sää");
-        open_draft(&mut st, &CategoryDraft { vague: vec![t], ..Default::default() });
-        assert_eq!(
-            crate::organise_draft::vague_line(3).as_deref(),
-            Some("3 terms were too vague to sort and stay unsorted.")
-        );
-        assert_eq!(crate::organise_draft::vague_line(0), None);
+        let nan = Point::new(f32::NAN, f32::NAN);
+        send(&mut st, Msg::Drag(DragMsg::Press(OrgItem::Category(ai), "AI".into(), nan)));
+        assert!(st.armed());
+        st.cancel_drag();
+        assert!(!st.armed());
+    }
+
+    #[test]
+    fn hidden_and_grouped_categories_render() {
+        let mut st = state();
+        let (mut draft, tech, _) = tech_and_space(&mut st);
+        let g = with(&st, |s| s.create_group("Tiede")).unwrap();
+        with(&st, |s| s.set_category_hidden(tech, true)).unwrap();
+        draft.proposal.categories[1].group = Some(juttusihti_core::category_compare::GroupRef::Existing(g));
+        draft.proposal.vague = vec![99];
+        open_compare(&mut st, &draft);
+        assert!(st.snap.mine.iter().any(|m| m.id == tech && m.hidden));
+        compare_msg(&mut st, CompareMsg::ToggleTerms(1));
+        let _ = st.view();
     }
 }
