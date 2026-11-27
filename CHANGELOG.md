@@ -9,6 +9,13 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+### Changed
+
+- **✨ Compare with AI replaces Suggest categories.** The AI proposes its own set of categories,
+  shown next to yours; for each pair you pick Yours, AI or Both, and new categories are added or
+  skipped. Choosing AI renames your category and keeps it, so categories you set by hand on
+  articles stay. Nothing is saved until Apply.
+
 ## [0.7.8] - 2026-11-16
 
 ### Changed
