@@ -82,6 +82,7 @@ pub enum GroupEdit {
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
 pub struct RowEdit {
     pub choice: Option<Choice>,
     pub name: Option<String>,
@@ -89,11 +90,12 @@ pub struct RowEdit {
     pub pairing: Pairing,
 }
 
+/// Every field has a default, so a draft saved before a field was added still reads.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
 pub struct CompareDraft {
     pub proposal: AiProposal,
     /// The user's edits, keyed by `AiCategory::temp`.
-    #[serde(default)]
     pub edits: BTreeMap<u32, RowEdit>,
 }
 
@@ -663,9 +665,9 @@ impl Store {
                 report.skipped += 1;
                 continue;
             }
-            // Never merge into an existing category: two new ones with one name refuse Apply.
+            // Never merge into an existing category: a name already taken refuses Apply.
             if name_holder(&tx, &normalized, None)?.is_some() {
-                return Err(Error::Invalid(format!("name taken: two new categories are called \"{name}\"")));
+                return Err(Error::Invalid(format!("name taken: \"{name}\" is already taken")));
             }
             let group = match beside {
                 Some(cat) => group_of.get(&cat).copied().flatten(),
@@ -900,6 +902,22 @@ mod tests {
         let yours = RowEdit { choice: Some(Choice::Yours), ..both };
         let r = rows(&draft(vec![ai(1, "Science", &[50]), ai(2, "Games", &[1, 2])], &[(2, yours)]), &m);
         assert!(r.name_clash.is_empty());
+    }
+
+    #[test]
+    fn a_draft_missing_fields_still_reads() {
+        let d: CompareDraft = serde_json::from_str(
+            r#"{"proposal":{"groups":[],"categories":[{"temp":1,"name":"A","group":null,"terms":[1]}],"vague":[]}}"#,
+        )
+        .unwrap();
+        assert!(d.edits.is_empty());
+        let d: CompareDraft = serde_json::from_str(
+            r#"{"proposal":{"groups":[],"categories":[],"vague":[]},"edits":{"1":{"choice":"Ai","name":null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(d.edits[&1], RowEdit { choice: Some(Choice::Ai), ..RowEdit::default() });
+        let d: CompareDraft = serde_json::from_str("{}").unwrap();
+        assert_eq!(d, CompareDraft::default());
     }
 
     #[test]

@@ -165,8 +165,16 @@ pub(crate) fn nonempty(p: AiProposal) -> Result<AiProposal, String> {
     if p.is_empty() { Err(NO_CATEGORIES.into()) } else { Ok(p) }
 }
 
+/// A run's saved draft, with your categories as they were when it was saved.
+#[derive(Debug, Clone)]
+pub struct Proposed {
+    pub id: i64,
+    pub draft: Box<CompareDraft>,
+    pub mine: Vec<Mine>,
+}
+
 /// Sends the consented request and saves the validated answer as the pending draft.
-pub async fn run(db: Db, plan: ComparePlan) -> Result<(i64, Box<CompareDraft>), String> {
+pub async fn run(db: Db, plan: ComparePlan) -> Result<Proposed, String> {
     let endpoint = research::endpoint(plan.provider, plan.billing).await?;
     let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| e.to_string())?;
     let proposal =
@@ -175,8 +183,12 @@ pub async fn run(db: Db, plan: ComparePlan) -> Result<(i64, Box<CompareDraft>), 
             .map_err(|e| e.to_string())?;
     let draft = CompareDraft { proposal: nonempty(proposal)?, edits: Default::default() };
     let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
-    let id = db.call(move |s| s.save_compare_draft(&saved, provider, &model)).await?;
-    Ok((id, Box::new(draft)))
+    let (id, mine) = db
+        .call(move |s| {
+            juttusihti_core::Result::Ok((s.save_compare_draft(&saved, provider, &model)?, s.compare_mine()?))
+        })
+        .await?;
+    Ok(Proposed { id, draft: Box::new(draft), mine })
 }
 
 /// The panel under the header: estimating, consent, progress or the error.
@@ -248,7 +260,8 @@ pub enum Outcome {
     /// The draft changed (a name typed in the field that closed) and a new name field opened:
     /// store it and focus the field.
     ChangedAndFocus,
-    Approve,
+    /// Apply this draft: the shown one, with each row's pairing and choice fixed as shown.
+    Approve(Box<CompareDraft>),
     Discard,
 }
 
@@ -266,6 +279,32 @@ pub struct Compare {
     saving: bool,
     /// The draft changed while a save was in flight.
     dirty: bool,
+}
+
+/// The pairing a row shows: `With` its category, or `None` for a new one.
+fn shown_pairing(r: &Rows, temp: u32) -> Option<Pairing> {
+    r.rows.iter().find_map(|row| match *row {
+        Row::Pair { ai, mine, .. } if ai == temp => Some(Pairing::With(mine)),
+        Row::New { ai, .. } if ai == temp => Some(Pairing::None),
+        _ => None,
+    })
+}
+
+/// The draft with every row's pairing and choice fixed as `shown`, so Apply does what was
+/// shown even if the categories changed meanwhile (pairing falls back only for one that is gone).
+fn frozen(draft: &CompareDraft, shown: &Rows) -> CompareDraft {
+    let mut out = draft.clone();
+    for row in &shown.rows {
+        let (temp, pairing, choice) = match *row {
+            Row::Pair { ai, mine, choice, .. } => (ai, Pairing::With(mine), choice),
+            Row::New { ai, choice } => (ai, Pairing::None, choice),
+            Row::Kept { .. } => continue,
+        };
+        let e = out.edits.entry(temp).or_default();
+        e.pairing = pairing;
+        e.choice = Some(choice);
+    }
+    out
 }
 
 /// Whether Apply must wait: a new category would repeat a name.
@@ -335,7 +374,7 @@ impl Compare {
                 self.saving = true;
                 Outcome::ChangedAndFocus
             }
-            o @ (Outcome::Approve | Outcome::Discard) => {
+            o @ (Outcome::Approve(_) | Outcome::Discard) => {
                 self.closing = true;
                 self.editing = None;
                 o
@@ -387,6 +426,10 @@ impl Compare {
                 if !self.known(temp) {
                     return Outcome::None;
                 }
+                // Picking what the row already shows changes nothing (and keeps its choice).
+                if shown_pairing(&rows(&self.draft, mine), temp) == Some(p) {
+                    return Outcome::None;
+                }
                 let e = self.draft.edits.entry(temp).or_default();
                 if e.pairing == p {
                     return Outcome::None;
@@ -405,10 +448,11 @@ impl Compare {
             CompareMsg::Apply => {
                 // A name still being typed is part of what is applied.
                 let saved = self.save_typed();
-                if apply_blocked(&rows(&self.draft, mine)) {
+                let shown = rows(&self.draft, mine);
+                if apply_blocked(&shown) {
                     return changed(saved);
                 }
-                Outcome::Approve
+                Outcome::Approve(Box::new(frozen(&self.draft, &shown)))
             }
             CompareMsg::Cancel => Outcome::Discard,
         }
@@ -605,8 +649,10 @@ impl Compare {
         if open && !ctx.mine.is_empty() {
             let mut picks = vec![PairPick(Pairing::None, "None (a new category)".into())];
             picks.extend(ctx.mine.iter().map(|m| PairPick(Pairing::With(m.id), m.name.clone())));
+            let now = shown_pairing(ctx.rows, temp);
+            let selected = picks.iter().find(|p| Some(p.0) == now).cloned();
             pairing = pairing.push(
-                pick_list(picks, None::<PairPick>, move |p| CompareMsg::PairWith(temp, p.0))
+                pick_list(picks, selected, move |p| CompareMsg::PairWith(temp, p.0))
                     .placeholder("Pair with…")
                     .text_size(SIZE_SMALL)
                     .padding([2.0, SPACE[1]])
@@ -916,7 +962,7 @@ mod tests {
         // Renamed, it applies.
         c.update(CompareMsg::StartRename(1), &m);
         c.update(CompareMsg::EditName("Climate".into()), &m);
-        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::Approve, "the typed name is part of Apply");
+        assert!(matches!(c.update(CompareMsg::Apply, &m), Outcome::Approve(_)), "the typed name is part of Apply");
         assert_eq!(c.draft.edits[&1].name, None, "the AI's own name needs no edit");
         assert!(c.closing());
     }
@@ -929,7 +975,7 @@ mod tests {
         assert!(!rows(&c.draft, &m).name_clash.is_empty());
         assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
         assert_eq!(c.update(CompareMsg::Choose(3, Choice::Skip), &m), Outcome::Changed);
-        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::Approve);
+        assert!(matches!(c.update(CompareMsg::Apply, &m), Outcome::Approve(_)));
     }
 
     #[test]
@@ -940,6 +986,21 @@ mod tests {
         assert!(!shows_yours(&[]));
         assert!(rows(&c.draft, &[]).rows.iter().all(|r| matches!(r, Row::New { .. })), "all rows are new");
         let _ = c.view(&[], &[], &HashMap::new(), None);
+    }
+
+    #[test]
+    fn pairing_with_the_shown_category_changes_nothing() {
+        let (mut c, m) = compare();
+        c.update(CompareMsg::Choose(1, Choice::Ai), &m);
+        c.saved();
+        assert_eq!(c.update(CompareMsg::PairWith(1, Pairing::With(10)), &m), Outcome::None);
+        assert_eq!(c.draft.edits[&1].choice, Some(Choice::Ai), "the choice is kept");
+        assert_eq!(c.draft.edits[&1].pairing, Pairing::Auto);
+        c.update(CompareMsg::Choose(3, Choice::Skip), &m);
+        c.saved();
+        assert_eq!(c.update(CompareMsg::PairWith(3, Pairing::None), &m), Outcome::None, "already new");
+        assert_eq!(c.draft.edits[&3].choice, Some(Choice::Skip));
+        assert_eq!(c.update(CompareMsg::PairWith(1, Pairing::With(11)), &m), Outcome::Changed);
     }
 
     #[test]

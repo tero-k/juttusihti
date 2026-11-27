@@ -278,17 +278,19 @@ tokenizer, or AI-assisted query expansion.
 - **Categories**: done. Groups and categories apart from labels; publisher terms are collected per
   feed and filed under categories; membership is worked out in SQL (your choice, then publisher
   terms, then the feed's default category, then AI), by the list filter and by one counts
-  statement that a test compares under every scope and view. ✨ Compare with AI (unreleased) replaced Suggest
-  categories: one blind request (publisher terms with feed names, up to 150 headlines from feeds without
-  terms, group names; never category names), then pairing is local, by shared terms with a name
-  fallback (`crates/core/src/category_compare.rs`, UI in `crates/app/src/organise_compare.rs`). The
-  draft is stored as kind `category_compare` (the validated answer plus the user's edits; pairing is
-  recomputed on open) and Apply is one transaction. It is covered by tests against fake servers
-  only, not yet tried against a real provider. The ✨ on Uncategorized, feed defaults and feeds in
-  groups are covered by tests. Released in 0.6.0. In 0.7.0 publisher terms are filed automatically
-  (under the category with the same name, or a new one once the name is on two articles; never for
-  a feed with a default category). The database is
-  copied before every schema upgrade.
+  statement that a test compares under every scope and view. The ✨ on Uncategorized, feed defaults
+  and feeds in groups are covered by tests. Categories were released in 0.6.0. In 0.7.0 publisher
+  terms are filed automatically (under the category with the same name, or a new one once the name
+  is on two articles; never for a feed with a default category). The database is copied before
+  every schema upgrade.
+- **✨ Compare with AI**: not released yet. It replaces Suggest categories: one blind request
+  (publisher terms with feed names, up to 150 headlines from feeds without terms, group names;
+  never category names), then pairing is local, by shared terms with a name fallback
+  (`crates/core/src/category_compare.rs`, UI in `crates/app/src/organise_compare.rs`). The draft
+  is stored as kind `category_compare` (the validated answer plus the user's edits; pairing is
+  recomputed on open, and Apply fixes each row's pairing and choice as shown) and Apply is one
+  transaction. It is covered by tests against fake servers only, not yet tried against a real
+  provider.
 - **M8 Distribution**: done, except checks on real Linux desktops.
   - GitHub Actions: CI on every push and pull request; a `v*` tag builds the Linux packages
     onto a draft release, and the signed Windows installer is added locally (RELEASING.md).

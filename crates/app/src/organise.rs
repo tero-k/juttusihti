@@ -134,7 +134,8 @@ pub struct Snapshot {
     /// The most frequent first.
     pub(crate) unsorted: Vec<TermRow>,
     ignored: Vec<TermRow>,
-    /// Your categories with their terms, as the comparison sees them.
+    /// Your categories with their terms, as the comparison sees them (loaded only while one
+    /// is pending).
     pub(crate) mine: Vec<Mine>,
     /// The AI comparison waiting for Apply or Cancel.
     pending: Option<Box<(i64, CompareDraft)>>,
@@ -151,13 +152,13 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
     }
     let unsorted = s.unsorted_terms()?;
     let pending = s.pending_compare_draft()?;
-    // Names for exactly the terms the pending draft holds.
-    let compare_terms = match &pending {
+    // Names for exactly the terms the pending draft holds, and yours to compare them with.
+    let (compare_terms, mine) = match &pending {
         Some((_, d)) => {
             let ids: Vec<TermId> = d.proposal.categories.iter().flat_map(|c| c.terms.iter().copied()).collect();
-            s.term_rows(&ids)?.into_iter().map(|t| (t.id, t)).collect()
+            (s.term_rows(&ids)?.into_iter().map(|t| (t.id, t)).collect(), s.compare_mine()?)
         }
-        None => HashMap::new(),
+        None => (HashMap::new(), Vec::new()),
     };
     Ok(Box::new(Snapshot {
         groups: tree.groups,
@@ -167,7 +168,7 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
         terms,
         unsorted,
         ignored: s.ignored_terms()?,
-        mine: s.compare_mine()?,
+        mine,
         pending: pending.map(Box::new),
         compare_terms,
     }))
@@ -283,8 +284,8 @@ pub enum Msg {
     /// The consent: sends the request.
     SendSuggest,
     CloseSuggest,
-    /// The saved draft's id and the draft.
-    Suggested(Result<(i64, Box<CompareDraft>), String>),
+    /// The saved draft, with your categories to compare it with.
+    Suggested(Result<ai::Proposed, String>),
     Compare(CompareMsg),
     /// A draft save returned.
     DraftSaved(Result<(), String>),
@@ -578,7 +579,7 @@ impl State {
                     self.suggest = None;
                 }
             }
-            Msg::Suggested(Ok((id, draft))) => {
+            Msg::Suggested(Ok(ai::Proposed { id, draft, mine })) => {
                 // The terms beyond the sent limit wait for a later run.
                 let more = match &self.suggest {
                     Some(Panel::Running(p)) => p.input.more_terms,
@@ -586,6 +587,8 @@ impl State {
                 };
                 self.suggest = None;
                 self.more_terms = Some((id, more));
+                // Yours as they were at the save, until the load below refreshes them.
+                self.snap.mine = mine;
                 self.compare = Some(Compare::new(id, *draft, more));
                 return Effect::Load;
             }
@@ -597,7 +600,8 @@ impl State {
                     Outcome::Focus => Effect::Focus,
                     Outcome::Changed => Effect::SaveDraft(d.id, Box::new(d.draft.clone())),
                     Outcome::ChangedAndFocus => Effect::SaveDraftAndFocus(d.id, Box::new(d.draft.clone())),
-                    Outcome::Approve => Effect::Run(Op::ApproveDraft(d.id, Box::new(d.draft.clone()))),
+                    // The shown pairing, frozen; the stored draft keeps the edits as made.
+                    Outcome::Approve(frozen) => Effect::Run(Op::ApproveDraft(d.id, frozen)),
                     Outcome::Discard => Effect::Run(Op::DiscardDraft(d.id)),
                 };
             }
@@ -1837,7 +1841,8 @@ mod tests {
         let mut plan = compare_plan(&st, Ok(()));
         plan.input.more_terms = 3;
         st.suggest = Some(Panel::Running(plan));
-        assert_eq!(st.handle(Msg::Suggested(Ok((id, Box::new(draft.clone()))))), Effect::Load);
+        let proposed = ai::Proposed { id, draft: Box::new(draft.clone()), mine: vec![] };
+        assert_eq!(st.handle(Msg::Suggested(Ok(proposed))), Effect::Load);
         assert!(st.suggest.is_none());
         reload(&mut st);
         assert_eq!(st.compare.as_ref().map(|c| (c.id, c.more_terms)), Some((id, 3)));
@@ -1847,6 +1852,7 @@ mod tests {
         compare_msg(&mut st, CompareMsg::Cancel);
         assert!(st.compare.is_none() && pending(&st).is_none());
         assert!(st.snap.compare_terms.is_empty());
+        assert!(st.snap.mine.is_empty(), "nor your categories");
     }
 
     #[test]
@@ -1873,6 +1879,33 @@ mod tests {
         assert_eq!(names, ["Technology", "Space"]);
         assert_eq!(st.snap.ungrouped[0].category.id, tech, "yours was renamed, not replaced");
         assert!(st.snap.unsorted.iter().all(|t| t.id != ids[2]));
+    }
+
+    #[test]
+    fn apply_keeps_the_pairing_that_was_shown() {
+        let mut st = state();
+        let (draft, tech, ids) = tech_and_space(&mut st);
+        open_compare(&mut st, &draft);
+        compare_msg(&mut st, CompareMsg::Choose(1, Choice::Ai));
+        // Meanwhile (e.g. a background refresh) Tech's terms are filed elsewhere, so pairing
+        // now would pick Gadgets; the screen still shows Technology paired with Tech.
+        let gadgets = with(&st, |s| s.create_category("Gadgets")).unwrap();
+        with(&st, |s| {
+            s.map_term(ids[0], Some(gadgets)).unwrap();
+            s.map_term(ids[1], Some(gadgets)).unwrap();
+        });
+        let Effect::Run(Op::ApproveDraft(i, applied)) = st.handle(Msg::Compare(CompareMsg::Apply)) else {
+            panic!("Apply applies the draft")
+        };
+        assert_eq!(applied.edits[&1].pairing, Pairing::With(tech), "the shown pair is frozen");
+        assert_eq!(applied.edits[&1].choice, Some(Choice::Ai));
+        assert_eq!(applied.edits[&2].pairing, Pairing::None, "the shown new row stays new");
+        assert_eq!(applied.edits[&2].choice, Some(Choice::Add));
+        with(&st, |s| Op::ApproveDraft(i, applied).apply(s)).unwrap();
+        let names: HashMap<CategoryId, String> =
+            with(&st, |s| s.compare_mine()).unwrap().into_iter().map(|m| (m.id, m.name)).collect();
+        assert_eq!(names[&tech], "Technology", "the category shown is the one renamed");
+        assert_eq!(names[&gadgets], "Gadgets");
     }
 
     #[test]

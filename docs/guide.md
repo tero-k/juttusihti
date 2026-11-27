@@ -107,6 +107,8 @@ sides next to each other:
 - For each new AI category, choose **Add** or **Skip**.
 - Your categories the AI has no match for are kept.
 - **Use all AI** and **Keep all mine** set every pair at once.
+- Your ungrouped categories that pair with one of the AI's go into its group, whichever you
+  choose; you can change that on the row.
 
 Choosing **AI** renames and reshapes your category but keeps it the same category, so categories
 you set by hand on articles stay. A publisher term only moves out of a category you also handed to
