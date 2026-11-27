@@ -7,6 +7,7 @@ pub mod ai_defaults;
 pub mod analysis;
 pub mod budget;
 pub mod categories;
+pub mod category_compare;
 pub mod category_draft;
 pub mod db;
 pub mod discovery;
