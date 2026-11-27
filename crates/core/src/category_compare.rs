@@ -240,6 +240,8 @@ pub struct Rows {
     pub matches_yours: bool,
     /// AI temp -> existing category whose name the AI category would duplicate (Both/Add rows).
     pub name_taken: BTreeMap<u32, CategoryId>,
+    /// Both/Add rows (AI temps) whose name an earlier Both/Add row already has.
+    pub name_clash: BTreeSet<u32>,
 }
 
 fn shared_terms(a: &AiCategory, m: &Mine) -> usize {
@@ -349,6 +351,8 @@ pub fn rows(draft: &CompareDraft, mine: &[Mine]) -> Rows {
     out.extend(kept.into_iter().map(|m| Row::Kept { mine: m.id }));
 
     let mut name_taken = BTreeMap::new();
+    let mut name_clash = BTreeSet::new();
+    let mut new_names = BTreeSet::new();
     for row in &out {
         let (temp, choice) = match row {
             Row::Pair { ai, choice, .. } | Row::New { ai, choice } => (*ai, *choice),
@@ -359,9 +363,12 @@ pub fn rows(draft: &CompareDraft, mine: &[Mine]) -> Rows {
             if let Some(m) = mine.iter().find(|m| normalize_text(&m.name) == name) {
                 name_taken.insert(temp, m.id);
             }
+            if !new_names.insert(name) {
+                name_clash.insert(temp);
+            }
         }
     }
-    Rows { rows: out, matches_yours, name_taken }
+    Rows { rows: out, matches_yours, name_taken, name_clash }
 }
 
 /// Where a moved term goes: one of yours, or the category made from an AI category.
@@ -598,6 +605,12 @@ impl Store {
         if let Some((&temp, _)) = rows.name_taken.iter().next() {
             return Err(Error::Invalid(format!(
                 "name taken: \"{}\" is already one of your categories",
+                ai_name(draft, temp).trim()
+            )));
+        }
+        if let Some(&temp) = rows.name_clash.iter().next() {
+            return Err(Error::Invalid(format!(
+                "name taken: two new categories are called \"{}\"",
                 ai_name(draft, temp).trim()
             )));
         }
@@ -851,5 +864,33 @@ mod tests {
         assert_eq!(r.name_taken, BTreeMap::from([(1, 10)]));
         let d = draft(vec![ai(1, "Tech", &[50])], &[(1, edit(Pairing::None, Some(Choice::Skip)))]);
         assert!(rows(&d, &m).name_taken.is_empty());
+    }
+
+    #[test]
+    fn two_new_categories_with_one_name_flag_the_later() {
+        let m = [mine(10, "Sport", &[1, 2])];
+        let cats =
+            vec![ai(1, "Science", &[50]), ai(2, "Games", &[1, 2]), ai(3, "science ", &[51]), ai(4, "Science", &[52])];
+        // 2 pairs with Sport and is set to Both under a name that clashes with 1 once edited.
+        let both = RowEdit { choice: Some(Choice::Both), name: Some("SCIENCE".into()), ..RowEdit::default() };
+        let r = rows(&draft(cats.clone(), &[(2, both.clone())]), &m);
+        assert_eq!(r.name_clash, BTreeSet::from([2, 3, 4]), "every later row of the name, in row order");
+        assert!(r.name_taken.is_empty());
+        // A skipped row and a Yours row do not count.
+        let skip = edit(Pairing::Auto, Some(Choice::Skip));
+        let r = rows(&draft(cats.clone(), &[(1, skip.clone()), (2, both.clone()), (3, skip)]), &m);
+        assert_eq!(r.name_clash, BTreeSet::from([4]));
+        let yours = RowEdit { choice: Some(Choice::Yours), ..both };
+        let r = rows(&draft(vec![ai(1, "Science", &[50]), ai(2, "Games", &[1, 2])], &[(2, yours)]), &m);
+        assert!(r.name_clash.is_empty());
+    }
+
+    #[test]
+    fn apply_refuses_a_name_clash() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = draft(vec![ai(1, "Science", &[]), ai(2, "science", &[])], &[]);
+        let id = s.save_compare_draft(&d, Provider::Openai, "m").unwrap();
+        assert!(matches!(s.apply_compare_draft(id, &d), Err(Error::Invalid(_))));
+        assert_eq!(s.compare_mine().unwrap(), vec![], "nothing was made");
     }
 }
