@@ -550,3 +550,18 @@ fn report_text_reads_naturally() {
         "Added 1 category, placed 3 in groups, moved 1 term. 2 changes were skipped because things changed meanwhile."
     );
 }
+
+#[test]
+fn term_rows_names_exactly_the_given_terms() {
+    let s = store_with(&["Tekoäly", "Avaruus", "Sää"]);
+    let (a, b, c) = (term_id(&s, "Tekoäly"), term_id(&s, "Avaruus"), term_id(&s, "Sää"));
+    // An ignored term is still named: the draft may hold it.
+    s.set_term_ignored(c, true).unwrap();
+    let rows = s.term_rows(&[c, a, 9_999, a]).unwrap();
+    let names: Vec<(i64, &str, &str)> = rows.iter().map(|t| (t.id, t.name.as_str(), t.feed_title.as_str())).collect();
+    assert_eq!(names.len(), 2, "known ids only, each once");
+    let f = "https://a.example/rss";
+    assert!(names.contains(&(a, "Tekoäly", f)) && names.contains(&(c, "Sää", f)));
+    assert!(!rows.iter().any(|t| t.id == b));
+    assert!(s.term_rows(&[]).unwrap().is_empty());
+}

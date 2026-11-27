@@ -469,10 +469,9 @@ impl Compare {
         let open = !self.closing;
 
         let mut header = column![
-            row![icon(Icon::Sparkles).size(SIZE_BODY).style(style::accent), style::title("AI suggestions")]
+            row![icon(Icon::Sparkles).size(SIZE_BODY).style(style::accent), style::title(HEADING)]
                 .spacing(SPACE[1])
                 .align_y(Center),
-            style::note("Nothing is saved until you apply."),
         ]
         .spacing(SPACE[0]);
         if self.more_terms > 0 {
@@ -493,7 +492,8 @@ impl Compare {
         if r.matches_yours {
             body = body.push(text("The AI's categories match yours.").size(SIZE_BODY).style(style::success));
         }
-        body = body.push(columns(style::note("Yours").into(), style::note("AI").into(), style::note("Choice").into()));
+        let yours = shows_yours(mine).then(|| style::note("Yours").into());
+        body = body.push(columns(yours, style::note("AI").into(), style::note("Choice").into()));
         for line in &r.rows {
             body = body.push(self.view_row(line, &ctx));
         }
@@ -526,7 +526,7 @@ impl Compare {
         let open = !self.closing;
         let dash = || -> Element<'a, CompareMsg> { text("—").size(SIZE_BODY).style(style::faint).into() };
         match *r {
-            Row::Kept { mine } => columns(yours_cell(ctx.mine_of(mine)), dash(), style::note("kept").into()),
+            Row::Kept { mine } => columns(Some(yours_cell(ctx.mine_of(mine))), dash(), style::note("kept").into()),
             Row::Pair { ai, mine, shared, choice } => {
                 let m = ctx.mine_of(mine);
                 let pick = choice_pick(
@@ -539,11 +539,13 @@ impl Compare {
                 // An ungrouped category of yours takes the row's group.
                 let ungrouped = m.is_some_and(|m| m.group_id.is_none());
                 let target = if choice == Choice::Both { Target::NewFrom(ai) } else { Target::Mine(mine) };
-                columns(yours_cell(m), self.ai_cell(ai, Some(shared), ungrouped, target, ctx), pick)
+                columns(Some(yours_cell(m)), self.ai_cell(ai, Some(shared), ungrouped, target, ctx), pick)
             }
             Row::New { ai, choice } => {
                 let pick = choice_pick(ai, choice, &[(Choice::Add, "Add"), (Choice::Skip, "Skip")], open);
-                columns(dash(), self.ai_cell(ai, None, true, Target::NewFrom(ai), ctx), pick)
+                // First-time setup (none of yours) shows only the AI and choice columns.
+                let yours = shows_yours(ctx.mine).then(dash);
+                columns(yours, self.ai_cell(ai, None, true, Target::NewFrom(ai), ctx), pick)
             }
         }
     }
@@ -729,19 +731,25 @@ fn choice_pick<'a>(
     }
 }
 
-/// The three columns of a comparison line.
+/// The view's one heading line, after the ✨ icon.
+pub(crate) const HEADING: &str = "AI suggestions — nothing is saved until you apply";
+
+/// Whether the Yours column shows: not in first-time setup, when you have no categories.
+fn shows_yours(mine: &[Mine]) -> bool {
+    !mine.is_empty()
+}
+
+/// The columns of a comparison line; `yours: None` leaves out the Yours column.
 fn columns<'a>(
-    yours: Element<'a, CompareMsg>,
+    yours: Option<Element<'a, CompareMsg>>,
     ai: Element<'a, CompareMsg>,
     choice: Element<'a, CompareMsg>,
 ) -> Element<'a, CompareMsg> {
-    row![
-        container(yours).width(Length::FillPortion(3)),
-        container(ai).width(Length::FillPortion(4)),
-        container(choice).width(Length::FillPortion(3)),
-    ]
-    .spacing(SPACE[2])
-    .into()
+    let mut line = row![].spacing(SPACE[2]);
+    if let Some(yours) = yours {
+        line = line.push(container(yours).width(Length::FillPortion(3)));
+    }
+    line.push(container(ai).width(Length::FillPortion(4))).push(container(choice).width(Length::FillPortion(3))).into()
 }
 
 /// Your side of a row: the name (faint, with the crossed eye, when hidden) and its term count.
@@ -922,6 +930,16 @@ mod tests {
         assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
         assert_eq!(c.update(CompareMsg::Choose(3, Choice::Skip), &m), Outcome::Changed);
         assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::Approve);
+    }
+
+    #[test]
+    fn heading_is_one_line_and_first_time_setup_has_no_yours_column() {
+        assert_eq!(HEADING, "AI suggestions — nothing is saved until you apply");
+        let (c, m) = compare();
+        assert!(shows_yours(&m));
+        assert!(!shows_yours(&[]));
+        assert!(rows(&c.draft, &[]).rows.iter().all(|r| matches!(r, Row::New { .. })), "all rows are new");
+        let _ = c.view(&[], &[], &HashMap::new(), None);
     }
 
     #[test]

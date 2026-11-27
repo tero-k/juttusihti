@@ -168,6 +168,23 @@ impl Store {
         mine_of(self.conn())
     }
 
+    /// The name and feed of each of these terms (ignored ones too), each once; ids that are gone
+    /// are left out.
+    pub fn term_rows(&self, ids: &[TermId]) -> Result<Vec<TermRow>> {
+        let ids: BTreeSet<TermId> = ids.iter().copied().collect();
+        let mut out = Vec::with_capacity(ids.len());
+        let mut stmt = self.conn().prepare(
+            "SELECT t.id, t.name, f.title FROM feed_terms t JOIN feeds f ON f.id = t.feed_id WHERE t.id = ?1",
+        )?;
+        for id in ids {
+            let row = stmt
+                .query_row([id], |r| Ok(TermRow { id: r.get(0)?, name: r.get(1)?, feed_title: r.get(2)? }))
+                .optional()?;
+            out.extend(row);
+        }
+        Ok(out)
+    }
+
     pub fn save_compare_draft(&self, draft: &CompareDraft, provider: Provider, model: &str) -> Result<i64> {
         let provider = serde_json::to_value(provider)?;
         self.record_suggestion(&NewSuggestion {

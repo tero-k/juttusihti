@@ -8,7 +8,6 @@ use std::collections::{BTreeSet, HashMap};
 use iced::keyboard::{self, key};
 use iced::widget::{Space, button, column, container, operation, pick_list, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Point, Subscription, Task as Cmd, event};
-use juttusihti_ai::categorize::MAX_TERMS;
 use juttusihti_core::FeedId;
 use juttusihti_core::categories::{CategoryId, CategoryNode, Group, GroupFeed, GroupId, GroupNode, TermId, TermRow};
 use juttusihti_core::category_compare::{CompareDraft, Mine, report_text};
@@ -152,8 +151,12 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
     }
     let unsorted = s.unsorted_terms()?;
     let pending = s.pending_compare_draft()?;
-    let compare_terms = match pending {
-        Some(_) => s.compare_input(MAX_TERMS, 0)?.terms.into_iter().map(|t| (t.id, t)).collect(),
+    // Names for exactly the terms the pending draft holds.
+    let compare_terms = match &pending {
+        Some((_, d)) => {
+            let ids: Vec<TermId> = d.proposal.categories.iter().flat_map(|c| c.terms.iter().copied()).collect();
+            s.term_rows(&ids)?.into_iter().map(|t| (t.id, t)).collect()
+        }
         None => HashMap::new(),
     };
     Ok(Box::new(Snapshot {
@@ -1701,6 +1704,7 @@ mod tests {
 
     // ---- Compare with AI -----------------------------------------------
 
+    use juttusihti_ai::categorize::MAX_TERMS;
     use juttusihti_core::ai_defaults::AiDefaults;
     use juttusihti_core::category_compare::{AiCategory, AiProposal, Choice, MAX_HEADLINES, Pairing, RowEdit};
     use juttusihti_core::pricing::{Billing, Price, Provider};
@@ -1818,6 +1822,11 @@ mod tests {
         let c = st.compare.as_ref().expect("the pending draft opens on load");
         assert_eq!((c.id, &c.draft), (id, &draft));
         assert_eq!(st.snap.compare_terms.len(), 3, "term names for the expanded rows");
+        // Named by id, not by rank: an ignored term (out of what is sent now) keeps its name.
+        let avaruus = draft.proposal.categories[1].terms[0];
+        with(&st, |s| s.set_term_ignored(avaruus, true)).unwrap();
+        reload(&mut st);
+        assert_eq!(st.snap.compare_terms[&avaruus].name, "Avaruus");
         compare_msg(&mut st, CompareMsg::ToggleTerms(1));
         compare_msg(&mut st, CompareMsg::ToggleTerms(2));
         let _ = st.view();
@@ -1834,9 +1843,10 @@ mod tests {
         assert_eq!(st.compare.as_ref().map(|c| (c.id, c.more_terms)), Some((id, 3)));
         let _ = st.view();
 
-        // Cancel discards it and normal organising returns.
+        // Cancel discards it and normal organising returns; no names are loaded without a draft.
         compare_msg(&mut st, CompareMsg::Cancel);
         assert!(st.compare.is_none() && pending(&st).is_none());
+        assert!(st.snap.compare_terms.is_empty());
     }
 
     #[test]
