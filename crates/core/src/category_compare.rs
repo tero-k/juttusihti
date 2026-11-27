@@ -1,12 +1,13 @@
 //! "Compare with AI": the AI's own categories for the user's terms, stored as a draft in
 //! `ai_suggestions` next to the user's edits, so the two can be compared row by row.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow};
+use crate::normalize::normalize_text;
 use crate::pricing::Provider;
 use crate::research::NewSuggestion;
 use crate::store::Store;
@@ -216,5 +217,285 @@ impl Store {
             params![now(), id, COMPARE_KIND],
         )?;
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+    }
+}
+
+/// An AI category pairs with one of yours when they share at least this many terms.
+pub const MIN_SHARED: usize = 2;
+
+/// One line of the comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Pair { ai: u32, mine: CategoryId, shared: usize, choice: Choice },
+    New { ai: u32, choice: Choice },
+    Kept { mine: CategoryId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Rows {
+    pub rows: Vec<Row>,
+    /// Nothing differs: no new categories and every pair has the same name.
+    pub matches_yours: bool,
+    /// AI temp -> existing category whose name the AI category would duplicate (Both/Add rows).
+    pub name_taken: BTreeMap<u32, CategoryId>,
+}
+
+fn shared_terms(a: &AiCategory, m: &Mine) -> usize {
+    let mine: BTreeSet<TermId> = m.terms.iter().copied().collect();
+    a.terms.iter().copied().collect::<BTreeSet<_>>().iter().filter(|t| mine.contains(t)).count()
+}
+
+/// Pairing among the categories not excluded (by terms, then by name).
+fn pair_core(
+    ai: &[AiCategory],
+    mine: &[Mine],
+    skip_ai: &BTreeSet<u32>,
+    skip_mine: &BTreeSet<CategoryId>,
+) -> BTreeMap<u32, CategoryId> {
+    let mut cands: Vec<(usize, u32, CategoryId)> = Vec::new();
+    for a in ai.iter().filter(|a| !skip_ai.contains(&a.temp)) {
+        let size = a.terms.iter().collect::<BTreeSet<_>>().len();
+        for m in mine.iter().filter(|m| !skip_mine.contains(&m.id)) {
+            let shared = shared_terms(a, m);
+            if shared >= 1 && (shared >= MIN_SHARED || shared * 3 >= size) {
+                cands.push((shared, a.temp, m.id));
+            }
+        }
+    }
+    cands.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    let mut pairs = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    for (_, temp, id) in cands {
+        if !pairs.contains_key(&temp) && used.insert(id) {
+            pairs.insert(temp, id);
+        }
+    }
+    for a in ai.iter().filter(|a| !skip_ai.contains(&a.temp)) {
+        if pairs.contains_key(&a.temp) {
+            continue;
+        }
+        let name = normalize_text(&a.name);
+        let found = mine
+            .iter()
+            .find(|m| !skip_mine.contains(&m.id) && !used.contains(&m.id) && normalize_text(&m.name) == name);
+        if let Some(m) = found {
+            used.insert(m.id);
+            pairs.insert(a.temp, m.id);
+        }
+    }
+    pairs
+}
+
+/// Pairs each AI category with at most one of yours, by shared terms (greedy, highest overlap
+/// first; ties go to the lower temp, then the lower id), then by equal name among the rest.
+pub fn auto_pairs(ai: &[AiCategory], mine: &[Mine]) -> BTreeMap<u32, CategoryId> {
+    pair_core(ai, mine, &BTreeSet::new(), &BTreeSet::new())
+}
+
+/// The edited name of an AI category, or the AI's own.
+pub fn ai_name(draft: &CompareDraft, temp: u32) -> &str {
+    draft
+        .edits
+        .get(&temp)
+        .and_then(|e| e.name.as_deref())
+        .or_else(|| draft.proposal.categories.iter().find(|c| c.temp == temp).map(|c| c.name.as_str()))
+        .unwrap_or("")
+}
+
+/// The comparison lines: pairs and new categories in the AI's order, then yours that nothing pairs with.
+pub fn rows(draft: &CompareDraft, mine: &[Mine]) -> Rows {
+    let ai = &draft.proposal.categories;
+    let pairing = |temp: u32| draft.edits.get(&temp).map(|e| e.pairing).unwrap_or_default();
+    let mut pairs: BTreeMap<u32, CategoryId> = BTreeMap::new();
+    let mut skip_ai = BTreeSet::new();
+    let mut skip_mine = BTreeSet::new();
+    for a in ai {
+        match pairing(a.temp) {
+            Pairing::None => {
+                skip_ai.insert(a.temp);
+            }
+            Pairing::With(id) if mine.iter().any(|m| m.id == id) && skip_mine.insert(id) => {
+                skip_ai.insert(a.temp);
+                pairs.insert(a.temp, id);
+            }
+            _ => {}
+        }
+    }
+    pairs.extend(pair_core(ai, mine, &skip_ai, &skip_mine));
+
+    let mut out = Vec::new();
+    let mut matches_yours = true;
+    for a in ai {
+        let wanted = draft.edits.get(&a.temp).and_then(|e| e.choice);
+        if let Some(&id) = pairs.get(&a.temp) {
+            let choice =
+                wanted.filter(|c| matches!(c, Choice::Yours | Choice::Ai | Choice::Both)).unwrap_or(Choice::Yours);
+            let m = mine.iter().find(|m| m.id == id).expect("paired with a known category");
+            if normalize_text(ai_name(draft, a.temp)) != normalize_text(&m.name) {
+                matches_yours = false;
+            }
+            out.push(Row::Pair { ai: a.temp, mine: id, shared: shared_terms(a, m), choice });
+        } else {
+            let choice = wanted.filter(|c| matches!(c, Choice::Add | Choice::Skip)).unwrap_or(Choice::Add);
+            matches_yours = false;
+            out.push(Row::New { ai: a.temp, choice });
+        }
+    }
+    let paired: BTreeSet<CategoryId> = pairs.values().copied().collect();
+    let mut kept: Vec<&Mine> = mine.iter().filter(|m| !paired.contains(&m.id)).collect();
+    kept.sort_by_cached_key(|m| (normalize_text(&m.name), m.id));
+    out.extend(kept.into_iter().map(|m| Row::Kept { mine: m.id }));
+
+    let mut name_taken = BTreeMap::new();
+    for row in &out {
+        let (temp, choice) = match row {
+            Row::Pair { ai, choice, .. } | Row::New { ai, choice } => (*ai, *choice),
+            Row::Kept { .. } => continue,
+        };
+        if matches!(choice, Choice::Both | Choice::Add) {
+            let name = normalize_text(ai_name(draft, temp));
+            if let Some(m) = mine.iter().find(|m| normalize_text(&m.name) == name) {
+                name_taken.insert(temp, m.id);
+            }
+        }
+    }
+    Rows { rows: out, matches_yours, name_taken }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ai(temp: u32, name: &str, terms: &[i64]) -> AiCategory {
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
+    }
+
+    fn mine(id: i64, name: &str, terms: &[i64]) -> Mine {
+        Mine { id, name: name.into(), group_id: None, hidden: false, terms: terms.to_vec() }
+    }
+
+    fn draft(cats: Vec<AiCategory>, edits: &[(u32, RowEdit)]) -> CompareDraft {
+        CompareDraft {
+            proposal: AiProposal { groups: vec![], categories: cats, vague: vec![] },
+            edits: edits.iter().cloned().collect(),
+        }
+    }
+
+    fn edit(pairing: Pairing, choice: Option<Choice>) -> RowEdit {
+        RowEdit { pairing, choice, ..RowEdit::default() }
+    }
+
+    #[test]
+    fn pairs_by_shared_terms() {
+        let a = [ai(1, "Climate", &[1, 2, 3])];
+        let m = [mine(10, "Environment", &[1, 2, 9]), mine(11, "Economy", &[3])];
+        assert_eq!(auto_pairs(&a, &m), BTreeMap::from([(1, 10)]));
+    }
+
+    #[test]
+    fn one_to_one_highest_overlap_wins() {
+        let a = [ai(1, "A", &[1, 2, 3]), ai(2, "B", &[4, 5, 6])];
+        let m = [mine(10, "Tech", &[1, 2, 3, 4, 5])];
+        // A shares 3, B shares 2: only A pairs.
+        assert_eq!(auto_pairs(&a, &m), BTreeMap::from([(1, 10)]));
+    }
+
+    #[test]
+    fn small_category_pairs_on_a_third() {
+        let m = [mine(10, "X", &[1])];
+        assert_eq!(auto_pairs(&[ai(1, "A", &[1, 2, 3])], &m).len(), 1);
+        assert!(auto_pairs(&[ai(1, "A", &[1, 2, 3, 4])], &m).is_empty());
+    }
+
+    #[test]
+    fn name_fallback_pairs_when_no_terms_are_shared() {
+        let a = [ai(1, "Sport", &[1, 2])];
+        let m = [mine(10, "sport", &[])];
+        assert_eq!(auto_pairs(&a, &m), BTreeMap::from([(1, 10)]));
+    }
+
+    #[test]
+    fn manual_pairing_overrides_and_none_unpairs() {
+        let a = [ai(1, "Climate", &[1, 2, 3])];
+        let m = [mine(10, "Environment", &[1, 2, 3]), mine(11, "Other", &[])];
+        let d = draft(a.to_vec(), &[(1, edit(Pairing::With(11), None))]);
+        let r = rows(&d, &m);
+        assert_eq!(r.rows[0], Row::Pair { ai: 1, mine: 11, shared: 0, choice: Choice::Yours });
+        assert_eq!(r.rows[1], Row::Kept { mine: 10 });
+        let d = draft(a.to_vec(), &[(1, edit(Pairing::None, None))]);
+        let r = rows(&d, &m);
+        assert_eq!(r.rows[0], Row::New { ai: 1, choice: Choice::Add });
+        assert!(r.rows.contains(&Row::Kept { mine: 10 }));
+        // A With to a category that is gone falls back to auto.
+        let d = draft(a.to_vec(), &[(1, edit(Pairing::With(99), None))]);
+        assert!(matches!(rows(&d, &m).rows[0], Row::Pair { mine: 10, shared: 3, .. }));
+    }
+
+    #[test]
+    fn with_reserves_the_category_from_auto_pairing() {
+        let a = [ai(1, "A", &[1, 2, 3]), ai(2, "B", &[7])];
+        let m = [mine(10, "X", &[1, 2, 3, 7])];
+        let d = draft(a.to_vec(), &[(2, edit(Pairing::With(10), None))]);
+        let r = rows(&d, &m);
+        assert!(matches!(r.rows[0], Row::New { ai: 1, .. }));
+        assert!(matches!(r.rows[1], Row::Pair { ai: 2, mine: 10, .. }));
+    }
+
+    #[test]
+    fn defaults_are_yours_and_add() {
+        let a = [ai(1, "A", &[1, 2]), ai(2, "Zzz", &[50])];
+        let m = [mine(10, "X", &[1, 2])];
+        let r = rows(&draft(a.to_vec(), &[]), &m);
+        assert_eq!(r.rows[0], Row::Pair { ai: 1, mine: 10, shared: 2, choice: Choice::Yours });
+        assert_eq!(r.rows[1], Row::New { ai: 2, choice: Choice::Add });
+    }
+
+    #[test]
+    fn invalid_choice_for_row_kind_falls_back() {
+        let a = [ai(1, "A", &[1, 2]), ai(2, "Zzz", &[50])];
+        let m = [mine(10, "X", &[1, 2])];
+        let d = draft(
+            a.to_vec(),
+            &[(1, edit(Pairing::Auto, Some(Choice::Add))), (2, edit(Pairing::Auto, Some(Choice::Ai)))],
+        );
+        let r = rows(&d, &m);
+        assert!(matches!(r.rows[0], Row::Pair { choice: Choice::Yours, .. }));
+        assert!(matches!(r.rows[1], Row::New { choice: Choice::Add, .. }));
+        let d = draft(
+            a.to_vec(),
+            &[(1, edit(Pairing::Auto, Some(Choice::Both))), (2, edit(Pairing::Auto, Some(Choice::Skip)))],
+        );
+        let r = rows(&d, &m);
+        assert!(matches!(r.rows[0], Row::Pair { choice: Choice::Both, .. }));
+        assert!(matches!(r.rows[1], Row::New { choice: Choice::Skip, .. }));
+    }
+
+    #[test]
+    fn matches_yours_when_all_pairs_share_names() {
+        let m = [mine(10, "Sport", &[1, 2]), mine(11, "Extra", &[])];
+        let same = draft(vec![ai(1, "sport", &[1, 2])], &[]);
+        assert!(rows(&same, &m).matches_yours);
+        let diff = draft(vec![ai(1, "Games", &[1, 2])], &[]);
+        assert!(!rows(&diff, &m).matches_yours);
+        let with_new = draft(vec![ai(1, "sport", &[1, 2]), ai(2, "Zzz", &[50])], &[]);
+        assert!(!rows(&with_new, &m).matches_yours);
+    }
+
+    #[test]
+    fn ai_name_prefers_the_edit() {
+        let mut d = draft(vec![ai(1, "A", &[1])], &[]);
+        assert_eq!(ai_name(&d, 1), "A");
+        d.edits.insert(1, RowEdit { name: Some("B".into()), ..RowEdit::default() });
+        assert_eq!(ai_name(&d, 1), "B");
+    }
+
+    #[test]
+    fn both_or_add_with_a_taken_name_is_flagged() {
+        let m = [mine(10, "tech", &[])];
+        let d = draft(vec![ai(1, "Tech", &[50])], &[(1, edit(Pairing::None, None))]);
+        let r = rows(&d, &m);
+        assert_eq!(r.name_taken, BTreeMap::from([(1, 10)]));
+        let d = draft(vec![ai(1, "Tech", &[50])], &[(1, edit(Pairing::None, Some(Choice::Skip)))]);
+        assert!(rows(&d, &m).name_taken.is_empty());
     }
 }
