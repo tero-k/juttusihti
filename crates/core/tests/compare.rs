@@ -163,3 +163,390 @@ fn upgrade_sets_aside_a_pending_category_plan() {
     let status: String = conn.query_row("SELECT status FROM ai_suggestions", [], |r| r.get(0)).unwrap();
     assert_eq!(status, "rejected");
 }
+
+// ---- apply ---------------------------------------------------------------
+
+/// A store with one article carrying `terms`, all unsorted.
+fn store_with(terms: &[&str]) -> Store {
+    let mut s = Store::open_in_memory().unwrap();
+    let f = feed(&mut s, "https://a.example/rss");
+    ingest_unsorted(&mut s, f, &[entry("1", "T", terms)]);
+    s
+}
+
+fn mine_with(s: &Store, name: &str, terms: &[&str]) -> i64 {
+    let c = s.create_category(name).unwrap();
+    for t in terms {
+        s.map_term(term_id(s, t), Some(c)).unwrap();
+    }
+    c
+}
+
+fn filed(s: &Store, term: &str) -> Option<i64> {
+    s.conn().query_row("SELECT category_id FROM feed_terms WHERE name = ?1", [term], |r| r.get(0)).unwrap()
+}
+
+fn cat_name(s: &Store, id: i64) -> String {
+    s.conn().query_row("SELECT name FROM categories WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+}
+
+fn cat_by_name(s: &Store, name: &str) -> Option<i64> {
+    use rusqlite::OptionalExtension;
+    s.conn().query_row("SELECT id FROM categories WHERE name = ?1", [name], |r| r.get(0)).optional().unwrap()
+}
+
+fn group_of(s: &Store, id: i64) -> Option<i64> {
+    s.conn().query_row("SELECT group_id FROM categories WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+}
+
+fn group_names(s: &Store) -> Vec<String> {
+    let mut stmt = s.conn().prepare("SELECT name FROM category_groups ORDER BY id").unwrap();
+    stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn count_categories(s: &Store) -> i64 {
+    s.conn().query_row("SELECT COUNT(*) FROM categories", [], |r| r.get(0)).unwrap()
+}
+
+fn ai_cat(s: &Store, temp: u32, name: &str, group: Option<GroupRef>, terms: &[&str]) -> AiCategory {
+    AiCategory { temp, name: name.into(), group, terms: terms.iter().map(|t| term_id(s, t)).collect() }
+}
+
+fn compare(groups: Vec<AiGroup>, categories: Vec<AiCategory>, edits: &[(u32, RowEdit)]) -> CompareDraft {
+    CompareDraft { proposal: AiProposal { groups, categories, vague: vec![] }, edits: edits.iter().cloned().collect() }
+}
+
+fn pick(choice: Choice) -> RowEdit {
+    RowEdit { choice: Some(choice), ..RowEdit::default() }
+}
+
+fn save_and_apply(s: &mut Store, d: &CompareDraft) -> Result<CompareReport> {
+    let id = s.save_compare_draft(d, Provider::Anthropic, "m").unwrap();
+    s.apply_compare_draft(id, d)
+}
+
+#[test]
+fn yours_fills_gaps_but_keeps_mapped_terms() {
+    let mut s = store_with(&["a", "b", "x", "y"]);
+    let env = mine_with(&s, "Environment", &["x", "y"]);
+    let economy = mine_with(&s, "Economy", &["b"]);
+    let d = compare(vec![], vec![ai_cat(&s, 1, "Climate", None, &["a", "b", "x", "y"])], &[(1, pick(Choice::Yours))]);
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(filed(&s, "a"), Some(env));
+    assert_eq!(filed(&s, "b"), Some(economy));
+    assert_eq!(filed(&s, "x"), Some(env));
+    assert_eq!(cat_name(&s, env), "Environment");
+    assert_eq!((r.renamed, r.added, r.moved, r.skipped), (0, 0, 1, 0));
+}
+
+#[test]
+fn ai_renames_and_takes_terms_only_from_released_rows() {
+    let mut s = store_with(&["b", "c", "x", "y", "z1", "z2"]);
+    let env = mine_with(&s, "Environment", &["x", "y"]);
+    let economy = mine_with(&s, "Economy", &["b"]);
+    let tech = mine_with(&s, "Tech", &["c", "z1", "z2"]);
+    let d = compare(
+        vec![],
+        vec![
+            ai_cat(&s, 1, "Climate & Energy", None, &["x", "y", "b", "c"]),
+            ai_cat(&s, 2, "Gadgets", None, &["z1", "z2"]),
+        ],
+        &[(1, pick(Choice::Ai)), (2, pick(Choice::Ai))],
+    );
+    let mine = s.compare_mine().unwrap();
+    let r = rows(&d, &mine);
+    assert!(r.rows.contains(&Row::Pair { ai: 1, mine: env, shared: 2, choice: Choice::Ai }));
+    assert!(r.rows.contains(&Row::Kept { mine: economy }));
+    let (mv, stay) = moves(&d, &mine, &r);
+    let (b, c) = (term_id(&s, "b"), term_id(&s, "c"));
+    assert_eq!(mv, vec![Move { term: c, from: Some(tech), to: Target::Mine(env) }]);
+    assert_eq!(stay, vec![Stay { term: b, ai: 1, kept_in: economy }]);
+
+    let rep = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(cat_name(&s, env), "Climate & Energy");
+    assert_eq!(cat_name(&s, tech), "Gadgets");
+    assert_eq!(filed(&s, "c"), Some(env));
+    assert_eq!(filed(&s, "b"), Some(economy));
+    assert_eq!(filed(&s, "z1"), Some(tech));
+    assert_eq!((rep.renamed, rep.added, rep.moved, rep.skipped), (2, 0, 1, 0));
+}
+
+#[test]
+fn ai_keeps_id_so_manual_article_category_survives() {
+    let mut s = store_with(&["x", "y"]);
+    let env = mine_with(&s, "Environment", &["x", "y"]);
+    let art: i64 = s.conn().query_row("SELECT id FROM articles", [], |r| r.get(0)).unwrap();
+    s.set_article_category(art, Some(env)).unwrap();
+    let d = compare(vec![], vec![ai_cat(&s, 1, "Climate", None, &["x", "y"])], &[(1, pick(Choice::Ai))]);
+    save_and_apply(&mut s, &d).unwrap();
+    let manual = s.article_category(art).unwrap().manual.unwrap();
+    assert_eq!((manual.id, manual.name.as_str()), (env, "Climate"));
+}
+
+#[test]
+fn both_adds_next_to_his_in_the_same_group() {
+    let mut s = store_with(&["w", "x", "y"]);
+    let nature = s.create_group("Nature").unwrap();
+    let env = mine_with(&s, "Environment", &["w", "x", "y"]);
+    s.move_category(env, Some(nature), 0).unwrap();
+    // The AI would put it elsewhere; Both follows his category's group.
+    let d = compare(
+        vec![AiGroup { temp: 1, name: "Planet".into() }],
+        vec![ai_cat(&s, 1, "Climate", Some(GroupRef::New(1)), &["x", "y"])],
+        &[(1, pick(Choice::Both))],
+    );
+    let r = save_and_apply(&mut s, &d).unwrap();
+    let climate = cat_by_name(&s, "Climate").unwrap();
+    assert_eq!(group_of(&s, climate), Some(nature));
+    assert_eq!(group_of(&s, env), Some(nature));
+    assert_eq!(cat_name(&s, env), "Environment");
+    assert_eq!(filed(&s, "x"), Some(climate));
+    assert_eq!(filed(&s, "y"), Some(climate));
+    assert_eq!(filed(&s, "w"), Some(env));
+    assert_eq!(group_names(&s), vec!["Nature"]);
+    assert_eq!((r.renamed, r.added, r.grouped, r.moved, r.skipped), (0, 1, 0, 2, 0));
+}
+
+#[test]
+fn both_with_an_ungrouped_category_follows_it_into_the_ai_group() {
+    let mut s = store_with(&["x", "y"]);
+    let env = mine_with(&s, "Environment", &["x", "y"]);
+    let d = compare(
+        vec![AiGroup { temp: 1, name: "Planet".into() }],
+        vec![ai_cat(&s, 1, "Climate", Some(GroupRef::New(1)), &["x", "y"])],
+        &[(1, pick(Choice::Both))],
+    );
+    let r = save_and_apply(&mut s, &d).unwrap();
+    let climate = cat_by_name(&s, "Climate").unwrap();
+    let planet = group_of(&s, env).expect("placed in the AI group");
+    assert_eq!(group_of(&s, climate), Some(planet));
+    assert_eq!(group_names(&s), vec!["Planet"]);
+    assert_eq!((r.added, r.grouped, r.moved), (1, 1, 2));
+}
+
+#[test]
+fn add_creates_in_chosen_group_and_skip_does_nothing() {
+    let mut s = store_with(&["a", "b", "c"]);
+    let science = s.create_group("Science").unwrap();
+    let before = count_categories(&s);
+    let d = compare(
+        vec![AiGroup { temp: 1, name: "Cosmos".into() }, AiGroup { temp: 2, name: "Hobbies".into() }],
+        vec![
+            ai_cat(&s, 1, "Space", Some(GroupRef::New(1)), &["a", "b"]),
+            ai_cat(&s, 2, "Gardening", Some(GroupRef::New(2)), &["c"]),
+        ],
+        &[
+            (1, RowEdit { group: GroupEdit::Set(Some(GroupRef::Existing(science))), ..pick(Choice::Add) }),
+            (2, pick(Choice::Skip)),
+        ],
+    );
+    let r = save_and_apply(&mut s, &d).unwrap();
+    let space = cat_by_name(&s, "Space").unwrap();
+    assert_eq!(group_of(&s, space), Some(science));
+    assert_eq!(filed(&s, "a"), Some(space));
+    assert_eq!(filed(&s, "b"), Some(space));
+    assert_eq!(filed(&s, "c"), None);
+    assert_eq!(cat_by_name(&s, "Gardening"), None);
+    assert_eq!(count_categories(&s), before + 1);
+    assert_eq!(group_names(&s), vec!["Science"]);
+    assert_eq!((r.added, r.moved, r.skipped), (1, 2, 0));
+}
+
+#[test]
+fn add_to_ungrouped_and_to_a_new_ai_group() {
+    let mut s = store_with(&["a", "b"]);
+    let d = compare(
+        vec![AiGroup { temp: 1, name: "Cosmos".into() }],
+        vec![
+            ai_cat(&s, 1, "Space", Some(GroupRef::New(1)), &["a"]),
+            ai_cat(&s, 2, "Garden", Some(GroupRef::New(1)), &["b"]),
+        ],
+        &[(2, RowEdit { group: GroupEdit::Set(None), ..pick(Choice::Add) })],
+    );
+    save_and_apply(&mut s, &d).unwrap();
+    let space = cat_by_name(&s, "Space").unwrap();
+    let garden = cat_by_name(&s, "Garden").unwrap();
+    assert!(group_of(&s, space).is_some());
+    assert_eq!(group_of(&s, garden), None);
+    assert_eq!(group_names(&s), vec!["Cosmos"]);
+}
+
+#[test]
+fn ignored_and_unsent_terms_are_never_touched() {
+    let mut s = store_with(&["a", "b", "c", "e", "x", "y"]);
+    let env = mine_with(&s, "Environment", &["x", "y", "c"]);
+    s.set_term_ignored(term_id(&s, "b"), true).unwrap();
+    // b is ignored (an AI never gets it, but a draft naming it must not move it);
+    // c and e were not sent, so the AI put them nowhere.
+    let d = compare(
+        vec![],
+        vec![ai_cat(&s, 1, "Climate", None, &["x", "y", "a", "b"]), ai_cat(&s, 2, "Other", None, &["b"])],
+        &[(1, pick(Choice::Ai))],
+    );
+    save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(filed(&s, "a"), Some(env));
+    assert_eq!(filed(&s, "b"), None);
+    let ignored: bool =
+        s.conn().query_row("SELECT ignored FROM feed_terms WHERE name = ?1", ["b"], |r| r.get(0)).unwrap();
+    assert!(ignored);
+    assert_eq!(filed(&s, "c"), Some(env));
+    assert_eq!(filed(&s, "e"), None);
+}
+
+#[test]
+fn rename_to_a_taken_name_keeps_his_name_and_reports_it() {
+    let mut s = store_with(&["b", "x", "y"]);
+    let env = mine_with(&s, "Environment", &["x", "y"]);
+    mine_with(&s, "Economy", &["b"]);
+    let d = compare(vec![], vec![ai_cat(&s, 1, "economy", None, &["x", "y"])], &[(1, pick(Choice::Ai))]);
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(cat_name(&s, env), "Environment");
+    assert_eq!(r.renamed, 0);
+    assert_eq!(r.names_kept, vec!["Environment".to_string()]);
+    assert!(report_text(&r).contains("Kept your name for Environment (name taken)."));
+}
+
+#[test]
+fn renames_may_go_through_a_name_freed_meanwhile() {
+    let mut s = store_with(&["a1", "a2", "b1", "b2"]);
+    let first = mine_with(&s, "First", &["a1", "a2"]);
+    let second = mine_with(&s, "Second", &["b1", "b2"]);
+    // "Second" is free only once Second itself is renamed to "Third".
+    let d = compare(
+        vec![],
+        vec![ai_cat(&s, 1, "Second", None, &["a1", "a2"]), ai_cat(&s, 2, "Third", None, &["b1", "b2"])],
+        &[(1, pick(Choice::Ai)), (2, pick(Choice::Ai))],
+    );
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(cat_name(&s, first), "Second");
+    assert_eq!(cat_name(&s, second), "Third");
+    assert_eq!(r.renamed, 2);
+    assert!(r.names_kept.is_empty());
+}
+
+#[test]
+fn name_taken_on_add_refuses_apply() {
+    let mut s = store_with(&["a", "z"]);
+    mine_with(&s, "Tech", &["z"]);
+    let before = count_categories(&s);
+    let d = compare(
+        vec![],
+        vec![ai_cat(&s, 1, "tech", None, &["a"])],
+        &[(1, RowEdit { pairing: Pairing::None, ..pick(Choice::Add) })],
+    );
+    let id = s.save_compare_draft(&d, Provider::Anthropic, "m").unwrap();
+    assert!(matches!(s.apply_compare_draft(id, &d), Err(Error::Invalid(m)) if m.contains("name taken")));
+    assert_eq!(filed(&s, "a"), None);
+    assert_eq!(count_categories(&s), before);
+    assert_eq!(s.pending_compare_draft().unwrap().map(|p| p.0), Some(id));
+}
+
+#[test]
+fn two_new_categories_with_one_name_refuse_apply() {
+    let mut s = store_with(&["a", "b"]);
+    let d = compare(vec![], vec![ai_cat(&s, 1, "Space", None, &["a"]), ai_cat(&s, 2, "space", None, &["b"])], &[]);
+    let id = s.save_compare_draft(&d, Provider::Anthropic, "m").unwrap();
+    assert!(matches!(s.apply_compare_draft(id, &d), Err(Error::Invalid(m)) if m.contains("name taken")));
+    assert_eq!(count_categories(&s), 0);
+    assert_eq!(filed(&s, "a"), None);
+}
+
+#[test]
+fn ungrouped_paired_category_takes_the_ai_group() {
+    let mut s = store_with(&["e", "x", "y"]);
+    let football = mine_with(&s, "Football", &["x", "y"]);
+    let d = compare(
+        vec![AiGroup { temp: 1, name: "Sport".into() }, AiGroup { temp: 2, name: "Politics".into() }],
+        vec![
+            ai_cat(&s, 1, "Soccer", Some(GroupRef::New(1)), &["x", "y"]),
+            ai_cat(&s, 2, "Elections", Some(GroupRef::New(2)), &["e"]),
+        ],
+        &[(2, pick(Choice::Skip))],
+    );
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(group_names(&s), vec!["Sport"]);
+    let sport: i64 = s.conn().query_row("SELECT id FROM category_groups", [], |r| r.get(0)).unwrap();
+    assert_eq!(group_of(&s, football), Some(sport));
+    assert_eq!(cat_name(&s, football), "Football");
+    assert_eq!(r.grouped, 1);
+}
+
+#[test]
+fn grouped_paired_category_keeps_its_group() {
+    let mut s = store_with(&["x", "y"]);
+    let ball = s.create_group("Ball games").unwrap();
+    let football = mine_with(&s, "Football", &["x", "y"]);
+    s.move_category(football, Some(ball), 0).unwrap();
+    let d = compare(
+        vec![AiGroup { temp: 1, name: "Sport".into() }],
+        vec![ai_cat(&s, 1, "Soccer", Some(GroupRef::New(1)), &["x", "y"])],
+        &[(1, pick(Choice::Ai))],
+    );
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(group_of(&s, football), Some(ball));
+    assert_eq!(group_names(&s), vec!["Ball games"]);
+    assert_eq!(r.grouped, 0);
+}
+
+#[test]
+fn a_group_gone_meanwhile_lands_ungrouped_and_is_counted() {
+    let mut s = store_with(&["a"]);
+    let g = s.create_group("Science").unwrap();
+    let d = compare(vec![], vec![ai_cat(&s, 1, "Space", Some(GroupRef::Existing(g)), &["a"])], &[]);
+    let id = s.save_compare_draft(&d, Provider::Anthropic, "m").unwrap();
+    s.delete_group(g).unwrap();
+    let r = s.apply_compare_draft(id, &d).unwrap();
+    let space = cat_by_name(&s, "Space").unwrap();
+    assert_eq!(group_of(&s, space), None);
+    assert_eq!(filed(&s, "a"), Some(space));
+    assert_eq!((r.added, r.moved, r.skipped), (1, 1, 1));
+}
+
+#[test]
+fn stale_term_is_skipped_and_counted() {
+    let mut s = store_with(&["a", "x", "y"]);
+    let env = mine_with(&s, "Environment", &["x", "y"]);
+    let d = compare(vec![], vec![ai_cat(&s, 1, "Climate", None, &["a", "x", "y"])], &[]);
+    let id = s.save_compare_draft(&d, Provider::Anthropic, "m").unwrap();
+    s.set_term_ignored(term_id(&s, "a"), true).unwrap();
+    let r = s.apply_compare_draft(id, &d).unwrap();
+    assert_eq!(r.skipped, 1);
+    assert_eq!(r.moved, 0);
+    assert_eq!(filed(&s, "a"), None);
+    assert_eq!(filed(&s, "x"), Some(env));
+}
+
+#[test]
+fn a_term_listed_twice_moves_once() {
+    let mut s = store_with(&["a"]);
+    let d = compare(vec![], vec![ai_cat(&s, 1, "One", None, &["a", "a"]), ai_cat(&s, 2, "Two", None, &["a"])], &[]);
+    let mine = s.compare_mine().unwrap();
+    let (mv, _) = moves(&d, &mine, &rows(&d, &mine));
+    assert_eq!(mv.len(), 1);
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(filed(&s, "a"), cat_by_name(&s, "One"));
+    assert_eq!((r.added, r.moved, r.skipped), (2, 1, 0));
+}
+
+#[test]
+fn apply_twice_is_not_found() {
+    let mut s = store_with(&["a"]);
+    let d = compare(vec![], vec![ai_cat(&s, 1, "Space", None, &["a"])], &[]);
+    let id = s.save_compare_draft(&d, Provider::Anthropic, "m").unwrap();
+    s.apply_compare_draft(id, &d).unwrap();
+    assert!(matches!(s.apply_compare_draft(id, &d), Err(Error::NotFound)));
+    assert_eq!(s.pending_compare_draft().unwrap(), None);
+    assert_eq!(count_categories(&s), 1);
+}
+
+#[test]
+fn report_text_reads_naturally() {
+    let r = CompareReport { renamed: 2, added: 5, moved: 41, ..Default::default() };
+    assert_eq!(report_text(&r), "Renamed 2, added 5 categories, moved 41 terms.");
+    assert_eq!(report_text(&CompareReport::default()), "Nothing changed.");
+    let r = CompareReport { added: 1, grouped: 3, moved: 1, skipped: 2, ..Default::default() };
+    assert_eq!(
+        report_text(&r),
+        "Added 1 category, placed 3 in groups, moved 1 term. 2 changes were skipped because things changed meanwhile."
+    );
+}

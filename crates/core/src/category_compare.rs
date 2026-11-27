@@ -1,12 +1,12 @@
 //! "Compare with AI": the AI's own categories for the user's terms, stored as a draft in
 //! `ai_suggestions` next to the user's edits, so the two can be compared row by row.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow};
+use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow, insert_category};
 use crate::normalize::normalize_text;
 use crate::pricing::Provider;
 use crate::research::NewSuggestion;
@@ -116,6 +116,25 @@ pub struct Mine {
     pub terms: Vec<TermId>,
 }
 
+fn mine_of(conn: &Connection) -> Result<Vec<Mine>> {
+    let mut stmt =
+        conn.prepare("SELECT id, name, group_id, hidden FROM categories ORDER BY position, name COLLATE NOCASE, id")?;
+    let mut mine: Vec<Mine> = stmt
+        .query_map([], |r| {
+            Ok(Mine { id: r.get(0)?, name: r.get(1)?, group_id: r.get(2)?, hidden: r.get(3)?, terms: Vec::new() })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = conn.prepare("SELECT id, category_id FROM feed_terms WHERE category_id IS NOT NULL ORDER BY id")?;
+    let pairs: Vec<(TermId, CategoryId)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (term, category) in pairs {
+        if let Some(m) = mine.iter_mut().find(|m| m.id == category) {
+            m.terms.push(term);
+        }
+    }
+    Ok(mine)
+}
+
 impl Store {
     /// What the AI is sent: the user's groups, the most frequent terms that are not ignored
     /// (whether filed or not) and headlines from feeds without terms.
@@ -146,24 +165,7 @@ impl Store {
 
     /// Every category of the user with the terms filed under it.
     pub fn compare_mine(&self) -> Result<Vec<Mine>> {
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare("SELECT id, name, group_id, hidden FROM categories ORDER BY position, name COLLATE NOCASE, id")?;
-        let mut mine: Vec<Mine> = stmt
-            .query_map([], |r| {
-                Ok(Mine { id: r.get(0)?, name: r.get(1)?, group_id: r.get(2)?, hidden: r.get(3)?, terms: Vec::new() })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut stmt =
-            conn.prepare("SELECT id, category_id FROM feed_terms WHERE category_id IS NOT NULL ORDER BY id")?;
-        let pairs: Vec<(TermId, CategoryId)> =
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        for (term, category) in pairs {
-            if let Some(m) = mine.iter_mut().find(|m| m.id == category) {
-                m.terms.push(term);
-            }
-        }
-        Ok(mine)
+        mine_of(self.conn())
     }
 
     pub fn save_compare_draft(&self, draft: &CompareDraft, provider: Provider, model: &str) -> Result<i64> {
@@ -360,6 +362,358 @@ pub fn rows(draft: &CompareDraft, mine: &[Mine]) -> Rows {
         }
     }
     Rows { rows: out, matches_yours, name_taken }
+}
+
+/// Where a moved term goes: one of yours, or the category made from an AI category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Mine(CategoryId),
+    NewFrom(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Move {
+    pub term: TermId,
+    /// Where it is filed now; `None`: unsorted.
+    pub from: Option<CategoryId>,
+    pub to: Target,
+}
+
+/// One of an accepted AI category's terms that stays where it is, because its category keeps
+/// its terms (a Yours row, or one of yours that nothing pairs with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stay {
+    pub term: TermId,
+    pub ai: u32,
+    pub kept_in: CategoryId,
+}
+
+/// The terms that move, and the accepted AI categories' terms that stay.
+///
+/// An accepted AI category (Pair+Ai into yours, Pair+Both or New+Add into a new one) takes
+/// each of its terms that is unsorted or filed in a category on a Pair row set to Ai or Both;
+/// its other terms stay. A Pair+Yours row only takes the AI category's unsorted terms. Rows
+/// whose name is taken contribute nothing, and a term moves at most once (the first row wins).
+pub fn moves(draft: &CompareDraft, mine: &[Mine], rows: &Rows) -> (Vec<Move>, Vec<Stay>) {
+    let filed: HashMap<TermId, CategoryId> =
+        mine.iter().flat_map(|m| m.terms.iter().map(move |t| (*t, m.id))).collect();
+    let released: BTreeSet<CategoryId> = rows
+        .rows
+        .iter()
+        .filter_map(|r| match *r {
+            Row::Pair { ai, mine, choice: Choice::Ai | Choice::Both, .. } if !rows.name_taken.contains_key(&ai) => {
+                Some(mine)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut stays = Vec::new();
+    let mut moved = BTreeSet::new();
+    for row in &rows.rows {
+        let (temp, to, only_unsorted) = match *row {
+            Row::Pair { ai, mine, choice: Choice::Yours, .. } => (ai, Target::Mine(mine), true),
+            Row::Pair { ai, mine, choice: Choice::Ai, .. } => (ai, Target::Mine(mine), false),
+            Row::Pair { ai, choice: Choice::Both, .. } | Row::New { ai, choice: Choice::Add } => {
+                (ai, Target::NewFrom(ai), false)
+            }
+            _ => continue,
+        };
+        if rows.name_taken.contains_key(&temp) {
+            continue;
+        }
+        let Some(cat) = draft.proposal.categories.iter().find(|c| c.temp == temp) else { continue };
+        let mut seen = BTreeSet::new();
+        for &term in &cat.terms {
+            if !seen.insert(term) {
+                continue;
+            }
+            let from = filed.get(&term).copied();
+            if from.is_some_and(|c| to == Target::Mine(c)) {
+                continue;
+            }
+            match from {
+                // Yours keeps mapped terms where they are.
+                Some(_) if only_unsorted => {}
+                Some(c) if !released.contains(&c) => stays.push(Stay { term, ai: temp, kept_in: c }),
+                _ => {
+                    if moved.insert(term) {
+                        out.push(Move { term, from, to });
+                    }
+                }
+            }
+        }
+    }
+    (out, stays)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CompareReport {
+    pub renamed: usize,
+    pub added: usize,
+    /// Ungrouped categories of yours put into a group.
+    pub grouped: usize,
+    pub moved: usize,
+    pub skipped: usize,
+    /// Your names kept because the AI's name was taken by another category.
+    pub names_kept: Vec<String>,
+}
+
+/// The summary line after Apply, e.g. "Renamed 2, added 5 categories, moved 41 terms."
+pub fn report_text(r: &CompareReport) -> String {
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = Vec::new();
+    if r.renamed > 0 {
+        parts.push(format!("renamed {}", r.renamed));
+    }
+    if r.added > 0 {
+        parts.push(format!("added {}", plural(r.added, "category", "categories")));
+    }
+    if r.grouped > 0 {
+        parts.push(format!("placed {} in groups", r.grouped));
+    }
+    if r.moved > 0 {
+        parts.push(format!("moved {}", plural(r.moved, "term", "terms")));
+    }
+    let mut text = if parts.is_empty() {
+        "Nothing changed.".to_string()
+    } else {
+        let joined = parts.join(", ");
+        let mut chars = joined.chars();
+        let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+        format!("{first}{}.", chars.as_str())
+    };
+    for name in &r.names_kept {
+        text.push_str(&format!(" Kept your name for {name} (name taken)."));
+    }
+    match r.skipped {
+        0 => {}
+        1 => text.push_str(" 1 change was skipped because things changed meanwhile."),
+        n => text.push_str(&format!(" {n} changes were skipped because things changed meanwhile.")),
+    }
+    text
+}
+
+/// Finds the group with this normalised name, or makes it last; `None` for a missing name or
+/// one without letters or digits.
+fn make_group(tx: &Transaction, name: Option<&str>) -> Result<Option<GroupId>> {
+    let Some(name) = name else { return Ok(None) };
+    let name = name.trim();
+    let normalized = normalize_text(name);
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    let found: Option<GroupId> =
+        tx.query_row("SELECT id FROM category_groups WHERE normalized = ?1", [&normalized], |r| r.get(0)).optional()?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    tx.execute(
+        "INSERT INTO category_groups(name, normalized, position, created_at)
+         VALUES (?1, ?2, (SELECT COALESCE(MAX(position) + 1, 0) FROM category_groups), ?3)",
+        params![name, normalized, now()],
+    )?;
+    Ok(Some(tx.last_insert_rowid()))
+}
+
+/// Puts a category last in a group.
+fn place(tx: &Transaction, category: CategoryId, group: GroupId) -> Result<()> {
+    let pos: i64 =
+        tx.query_row("SELECT COALESCE(MAX(position) + 1, 0) FROM categories WHERE group_id = ?1", [group], |r| {
+            r.get(0)
+        })?;
+    tx.execute("UPDATE categories SET group_id = ?1, position = ?2 WHERE id = ?3", params![group, pos, category])?;
+    Ok(())
+}
+
+/// The category with this normalised name, other than `except`.
+fn name_holder(tx: &Transaction, normalized: &str, except: Option<CategoryId>) -> Result<Option<CategoryId>> {
+    Ok(tx
+        .query_row(
+            "SELECT id FROM categories WHERE normalized = ?1 AND id IS NOT ?2",
+            params![normalized, except],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The group a row asks for: the edited one, else the AI category's own.
+fn row_group(draft: &CompareDraft, temp: u32) -> Option<GroupRef> {
+    match draft.edits.get(&temp).map(|e| e.group).unwrap_or_default() {
+        GroupEdit::Set(g) => g,
+        GroupEdit::Keep => draft.proposal.categories.iter().find(|c| c.temp == temp).and_then(|c| c.group),
+    }
+}
+
+/// Resolves group references at Apply, making the AI's new groups on first use.
+struct Groups<'a> {
+    draft: &'a CompareDraft,
+    made: HashMap<u32, Option<GroupId>>,
+}
+
+impl Groups<'_> {
+    /// The group a category lands in; `None`: Ungrouped (asked for, or because the group asked
+    /// for is gone or unusable, which counts as skipped).
+    fn resolve(&mut self, tx: &Transaction, r: Option<GroupRef>, skipped: &mut usize) -> Result<Option<GroupId>> {
+        let got = match r {
+            None => return Ok(None),
+            Some(GroupRef::Existing(g)) => {
+                tx.query_row("SELECT id FROM category_groups WHERE id = ?1", [g], |r| r.get(0)).optional()?
+            }
+            Some(GroupRef::New(t)) => match self.made.get(&t) {
+                Some(known) => *known,
+                None => {
+                    let name = self.draft.proposal.groups.iter().find(|g| g.temp == t).map(|g| g.name.as_str());
+                    let made = make_group(tx, name)?;
+                    self.made.insert(t, made);
+                    made
+                }
+            },
+        };
+        if got.is_none() {
+            *skipped += 1;
+        }
+        Ok(got)
+    }
+}
+
+impl Store {
+    /// Applies the user's choices row by row, in one transaction.
+    pub fn apply_compare_draft(&mut self, id: i64, draft: &CompareDraft) -> Result<CompareReport> {
+        let tx = self.conn_mut().transaction()?;
+        // Only a pending draft applies: a second Apply, or one after Cancel, changes nothing.
+        let pending = tx
+            .query_row(
+                "SELECT 1 FROM ai_suggestions WHERE id = ?1 AND kind = ?2 AND status = 'suggested'",
+                params![id, COMPARE_KIND],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !pending {
+            return Err(Error::NotFound);
+        }
+        let mine = mine_of(&tx)?;
+        let rows = rows(draft, &mine);
+        if let Some((&temp, _)) = rows.name_taken.iter().next() {
+            return Err(Error::Invalid(format!(
+                "name taken: \"{}\" is already one of your categories",
+                ai_name(draft, temp).trim()
+            )));
+        }
+        let mut report = CompareReport::default();
+        let mut groups = Groups { draft, made: HashMap::new() };
+        // The group of each of yours, as it stands after placing.
+        let mut group_of: HashMap<CategoryId, Option<GroupId>> = mine.iter().map(|m| (m.id, m.group_id)).collect();
+
+        // An ungrouped category of yours on a pair takes the row's group.
+        for row in &rows.rows {
+            let Row::Pair { ai, mine: cat, .. } = *row else { continue };
+            if group_of.get(&cat).copied().flatten().is_some() {
+                continue;
+            }
+            if let Some(g) = groups.resolve(&tx, row_group(draft, ai), &mut report.skipped)? {
+                place(&tx, cat, g)?;
+                group_of.insert(cat, Some(g));
+                report.grouped += 1;
+            }
+        }
+
+        // New categories: Both next to yours (same group), Add in the row's group.
+        let mut made: HashMap<u32, CategoryId> = HashMap::new();
+        for row in &rows.rows {
+            let (temp, beside) = match *row {
+                Row::Pair { ai, mine: cat, choice: Choice::Both, .. } => (ai, Some(cat)),
+                Row::New { ai, choice: Choice::Add } => (ai, None),
+                _ => continue,
+            };
+            let name = ai_name(draft, temp).trim();
+            let normalized = normalize_text(name);
+            if normalized.is_empty() {
+                report.skipped += 1;
+                continue;
+            }
+            // Never merge into an existing category: two new ones with one name refuse Apply.
+            if name_holder(&tx, &normalized, None)?.is_some() {
+                return Err(Error::Invalid(format!("name taken: two new categories are called \"{name}\"")));
+            }
+            let group = match beside {
+                Some(cat) => group_of.get(&cat).copied().flatten(),
+                None => groups.resolve(&tx, row_group(draft, temp), &mut report.skipped)?,
+            };
+            let (cat, created) = insert_category(&tx, name, group)?;
+            debug_assert!(created);
+            made.insert(temp, cat);
+            report.added += 1;
+        }
+
+        // Ai on a pair: yours takes the AI's name unless another category has it. Repeated so a
+        // name freed by another rename can still be taken.
+        let mut renames: Vec<(CategoryId, &str, String)> = Vec::new();
+        for row in &rows.rows {
+            let Row::Pair { ai, mine: cat, choice: Choice::Ai, .. } = *row else { continue };
+            let name = ai_name(draft, ai).trim();
+            let current = &mine.iter().find(|m| m.id == cat).expect("paired with a known category").name;
+            if name == current {
+                continue;
+            }
+            if normalize_text(name).is_empty() {
+                report.skipped += 1;
+                continue;
+            }
+            renames.push((cat, name, current.clone()));
+        }
+        loop {
+            let before = renames.len();
+            let mut left = Vec::new();
+            for (cat, name, current) in renames {
+                let normalized = normalize_text(name);
+                if name_holder(&tx, &normalized, Some(cat))?.is_some() {
+                    left.push((cat, name, current));
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE categories SET name = ?1, normalized = ?2 WHERE id = ?3",
+                    params![name, normalized, cat],
+                )?;
+                report.renamed += 1;
+            }
+            renames = left;
+            if renames.len() == before {
+                break;
+            }
+        }
+        report.names_kept.extend(renames.into_iter().map(|(_, _, current)| current));
+
+        // Terms, each only from where it was when the rows were worked out.
+        let (to_move, _) = moves(draft, &mine, &rows);
+        for m in to_move {
+            let to = match m.to {
+                Target::Mine(c) => Some(c),
+                Target::NewFrom(t) => made.get(&t).copied(),
+            };
+            let n = match to {
+                Some(to) => tx.execute(
+                    "UPDATE feed_terms SET category_id = ?1, settled = 1
+                     WHERE id = ?2 AND ignored = 0 AND category_id IS ?3",
+                    params![to, m.term, m.from],
+                )?,
+                None => 0,
+            };
+            if n == 0 {
+                report.skipped += 1;
+            } else {
+                report.moved += 1;
+            }
+        }
+
+        tx.execute(
+            "UPDATE ai_suggestions SET status = 'confirmed', decided_at = ?1 WHERE id = ?2 AND kind = ?3",
+            params![now(), id, COMPARE_KIND],
+        )?;
+        tx.commit()?;
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
