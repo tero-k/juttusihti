@@ -80,7 +80,7 @@ fn estimate_matches_the_request_budget() {
     let (worst_in, out) = estimate_tokens(&input());
     assert!(worst_in > 0);
     assert_eq!(out, u64::from(request("m", &input()).max_output_tokens));
-    assert_eq!(out, 2_000 + 12 * 3 + 60 * 40);
+    assert_eq!(out, 4_000 + 30 * 3 + 60 * 40);
     let big = CompareInput { terms: (0..MAX_TERMS as i64 * 10).map(|i| term(i, "t")).collect(), ..input() };
     assert_eq!(estimate_tokens(&big).1, 32_000);
 }
@@ -92,14 +92,15 @@ fn parse_keeps_known_terms_once() {
         vec![cat("Tech", "id:3", &[5, 999, 5]), cat("Space", "", &[5, 6, 12345]), cat("Empty", "", &[999])],
     );
     let p = parse(&v, &input()).unwrap();
-    assert_eq!(p.categories.len(), 2, "a category left without sent terms is dropped");
+    assert_eq!(p.categories.len(), 3, "a category without sent terms is kept");
+    assert_eq!(p.categories[2].terms, Vec::<i64>::new());
     assert_eq!(p.categories[0].terms, vec![5]);
     assert_eq!(p.categories[0].group, Some(GroupRef::Existing(3)));
     assert_eq!(p.categories[1].terms, vec![6]);
     assert_eq!(p.categories[1].group, None);
     assert_eq!(p.vague, vec![9]);
     let temps: Vec<u32> = p.categories.iter().map(|c| c.temp).collect();
-    assert_eq!(temps, vec![1, 2], "temps are our own numbering, unique");
+    assert_eq!(temps, vec![1, 2, 3], "temps are our own numbering, unique");
 }
 
 #[test]
@@ -146,7 +147,13 @@ fn parse_merges_duplicate_names_and_skips_empty_ones() {
         vec![cat("Space", "", &[5]), cat("  ", "", &[6]), cat("space", "id:3", &[6, 5, 9]), cat("Other", "", &[])],
     );
     let p = parse(&v, &input()).unwrap();
-    assert_eq!(p.categories, vec![AiCategory { temp: 1, name: "Space".into(), group: None, terms: vec![5, 6, 9] }]);
+    assert_eq!(
+        p.categories,
+        vec![
+            AiCategory { temp: 1, name: "Space".into(), group: Some(GroupRef::Existing(3)), terms: vec![5, 6, 9] },
+            AiCategory { temp: 2, name: "Other".into(), group: None, terms: vec![] },
+        ]
+    );
     assert!(p.vague.is_empty());
 }
 

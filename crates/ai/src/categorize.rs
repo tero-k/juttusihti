@@ -94,7 +94,7 @@ fn worst_input(system: &str, user: &str, schema: &Value) -> u64 {
 }
 
 fn output_budget(input: &CompareInput) -> u64 {
-    (2_000 + 12 * input.terms.len() as u64 + 60 * BUDGET_CATEGORIES).min(32_000)
+    (4_000 + 30 * input.terms.len() as u64 + 60 * BUDGET_CATEGORIES).min(32_000)
 }
 
 /// Worst-case input tokens and output limit of the request.
@@ -132,7 +132,7 @@ fn number(v: &Value, prefix: &str) -> Option<i64> {
 /// Validates a response to [`request`] against what was sent.
 ///
 /// * Only term ids that were in `input.terms` survive, each in the first category that lists it;
-///   a category left without terms is dropped. Apply relies on this to touch only sent terms.
+///   a category without terms (headline-only) is kept; one with no name is dropped. Apply relies on this to touch only sent terms.
 /// * Category temps are our own numbering, 1.. in answer order, so they are unique whatever
 ///   refs the model chose. Categories with the same name (ignoring case and accents) merge.
 /// * A group ref `"id:<n>"` must name a group in `input.groups`, else the category is ungrouped.
@@ -189,11 +189,13 @@ pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
             .filter_map(Value::as_i64)
             .filter(|t| sent.contains(t) && placed.insert(*t))
             .collect();
-        if terms.is_empty() {
-            continue;
-        }
         match by_name.get(&normalize_text(&name)) {
-            Some(&at) => out[at].terms.extend(terms),
+            Some(&at) => {
+                out[at].terms.extend(terms);
+                if out[at].group.is_none() {
+                    out[at].group = group(&c["group"]);
+                }
+            }
             None => {
                 by_name.insert(normalize_text(&name), out.len());
                 out.push(AiCategory { temp: out.len() as u32 + 1, name, group: group(&c["group"]), terms });
