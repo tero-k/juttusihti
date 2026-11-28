@@ -8,6 +8,7 @@ pub mod analysis;
 pub mod budget;
 pub mod categories;
 pub mod category_compare;
+pub mod category_limits;
 pub mod db;
 pub mod discovery;
 pub mod estimate;
@@ -45,6 +46,8 @@ pub enum Error {
     Query(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error("{name} is full ({count} of {limit})")]
+    GroupFull { group: Option<crate::categories::GroupId>, name: String, count: usize, limit: usize },
     #[error("not found")]
     NotFound,
     #[error("JSON error: {0}")]

@@ -152,6 +152,8 @@ fn draft_round_trips_and_discard_hides_it() {
 fn upgrade_sets_aside_a_pending_category_plan() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     db::migrate(&conn).unwrap();
+    // Back to version 12: later migrations are not repeatable, so take their additions away.
+    conn.execute_batch("DROP TABLE category_history; ALTER TABLE category_groups DROP COLUMN category_limit;").unwrap();
     conn.pragma_update(None, "user_version", 12).unwrap();
     conn.execute(
         "INSERT INTO ai_suggestions(kind, payload_json, provider, model, prompt_version, status, created_at)

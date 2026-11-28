@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_settled_terms.sql"),
     include_str!("../migrations/0012_hidden_categories.sql"),
     include_str!("../migrations/0013_category_compare.sql"),
+    include_str!("../migrations/0014_category_limits.sql"),
 ];
 
 /// The schema version a fully migrated database reports.
@@ -169,7 +170,7 @@ mod tests {
         let store = crate::store::Store::open(&path).unwrap();
         let conn = store.conn();
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((v, SCHEMA_VERSION), (13, 13));
+        assert_eq!((v, SCHEMA_VERSION), (14, 14));
         let labels: Vec<(i64, String, Option<String>)> = conn
             .prepare("SELECT id, name, color FROM labels ORDER BY id")
             .unwrap()
@@ -324,6 +325,23 @@ mod tests {
         drop(open(&path).unwrap());
         assert_eq!(std::fs::read(&backup).unwrap(), b"the first copy");
         assert_eq!(version_of(&path), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migration_14_adds_limits_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("juttusihti.db");
+        file_at_version(&path, 13);
+        Connection::open(&path)
+            .unwrap()
+            .execute("INSERT INTO category_groups(id, name, normalized, position, created_at) VALUES (1, 'Sport', 'sport', 0, 0)", [])
+            .unwrap();
+        let conn = open(&path).unwrap();
+        let limit: Option<i64> =
+            conn.query_row("SELECT category_limit FROM category_groups WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(limit, None);
+        let history: i64 = conn.query_row("SELECT COUNT(*) FROM category_history", [], |r| r.get(0)).unwrap();
+        assert_eq!(history, 0);
     }
 
     #[test]

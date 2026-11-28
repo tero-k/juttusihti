@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::category_limits::ensure_room;
 use crate::normalize::normalize_text;
 use crate::research::similar_labels;
 use crate::search::{SearchQuery, build_where};
@@ -614,6 +615,9 @@ impl Store {
             Ok(())
         };
         if old != group {
+            if group.is_some() {
+                ensure_room(&tx, group)?;
+            }
             let mut rest = siblings(&tx, old)?;
             rest.retain(|x| *x != category);
             renumber(&tx, &rest)?;
