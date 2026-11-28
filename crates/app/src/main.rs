@@ -23,6 +23,7 @@ mod labels;
 mod map_view;
 mod organise;
 mod organise_compare;
+mod organise_simplify;
 mod plan;
 mod providers;
 mod quick;

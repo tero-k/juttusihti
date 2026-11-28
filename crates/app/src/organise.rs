@@ -6,14 +6,18 @@
 use std::collections::{BTreeSet, HashMap};
 
 use iced::keyboard::{self, key};
-use iced::widget::{Space, button, column, container, operation, pick_list, row, scrollable, text, text_input};
+use iced::widget::{
+    Space, button, column, container, operation, pick_list, row, scrollable, text, text_input, tooltip,
+};
 use iced::{Center, Element, Fill, Point, Right, Subscription, Task as Cmd, event};
 use juttusihti_core::FeedId;
 use juttusihti_core::categories::{CategoryId, CategoryNode, Group, GroupFeed, GroupId, GroupNode, TermId, TermRow};
-use juttusihti_core::category_compare::{CompareDraft, Mine, report_text};
+use juttusihti_core::category_compare::{COMPARE_KIND, CompareDraft, Mine, report_text};
 use juttusihti_core::category_history::{HistoryEntry, undo_text};
 use juttusihti_core::category_limits::{Detail, Fill as Room, GroupFill};
-use juttusihti_core::category_simplify::{DraftGroup, DraftTarget, SimplifyDraft, simplify_text};
+use juttusihti_core::category_simplify::{
+    DraftGroup, DraftTarget, GroupPreview, SIMPLIFY_KIND, SimplifyDraft, simplify_text,
+};
 use juttusihti_core::pricing::Catalog;
 use juttusihti_core::store::Store;
 
@@ -22,6 +26,10 @@ use crate::drag::{self, DragMsg, DragState};
 use crate::format;
 use crate::icons::{Icon, icon};
 use crate::organise_compare::{self as ai, Compare, CompareMsg, ComparePlan, Outcome, Panel};
+use crate::organise_simplify::{
+    self as simplify, FINISH_COMPARE, FINISH_SIMPLIFY, SimplifyMsg, SimplifyOutcome, SimplifyPanel, SimplifyPlan,
+    SimplifyView,
+};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
 /// Something that can be dragged or moved.
@@ -173,6 +181,12 @@ pub struct Snapshot {
     pending: Option<Box<(i64, CompareDraft)>>,
     /// Names of the terms the comparison may show (loaded only while one is pending).
     compare_terms: HashMap<TermId, TermRow>,
+    /// The Simplify draft waiting for Apply or Cancel.
+    simplify_pending: Option<Box<(i64, SimplifyDraft)>>,
+    /// The pending Simplify draft against the categories now (loaded only while one is pending).
+    pub(crate) simplify_preview: Vec<GroupPreview>,
+    /// Category names for the Simplify preview (loaded only while a draft is pending).
+    pub(crate) simplify_names: HashMap<CategoryId, String>,
 }
 
 /// `merging`: the group whose distinct article count the Merge into one question needs.
@@ -188,7 +202,17 @@ fn snapshot(
         terms.insert(id, s.category_terms(id)?);
     }
     let unsorted = s.unsorted_terms()?;
-    let pending = s.pending_compare_draft()?;
+    // Only one draft is open at a time: the newest pending one.
+    let kind = s.pending_draft_kind()?;
+    let pending = if kind == Some(COMPARE_KIND) { s.pending_compare_draft()? } else { None };
+    let simplify_pending = if kind == Some(SIMPLIFY_KIND) { s.pending_simplify_draft()? } else { None };
+    let (simplify_preview, simplify_names) = match &simplify_pending {
+        Some((_, d)) => {
+            let all = tree.groups.iter().flat_map(|g| &g.categories).chain(&tree.ungrouped);
+            (s.simplify_preview(d)?, all.map(|c| (c.category.id, c.category.name.clone())).collect())
+        }
+        None => (Vec::new(), HashMap::new()),
+    };
     // Names for exactly the terms the pending draft holds, and yours to compare them with.
     let (compare_terms, mine) = match &pending {
         Some((_, d)) => {
@@ -225,6 +249,9 @@ fn snapshot(
         merge_articles,
         pending: pending.map(Box::new),
         compare_terms,
+        simplify_pending: simplify_pending.map(Box::new),
+        simplify_preview,
+        simplify_names,
     }))
 }
 
@@ -249,6 +276,8 @@ pub enum Op {
     SetGroupLimit(GroupId, Option<u32>),
     MergeGroupIntoOne(GroupId, String),
     Undo(i64),
+    ApproveSimplify(i64, Box<SimplifyDraft>),
+    DiscardSimplify(i64),
 }
 
 impl Op {
@@ -295,6 +324,8 @@ impl Op {
             Op::SetGroupLimit(id, limit) => s.set_group_limit(id, limit).map(|_| String::new()),
             Op::MergeGroupIntoOne(id, name) => s.merge_group_into_one(id, &name).map(|r| simplify_text(&r)),
             Op::Undo(id) => s.undo(id).map(|r| undo_text(&r)),
+            Op::ApproveSimplify(id, draft) => s.apply_simplify_draft(id, &draft).map(|r| simplify_text(&r)),
+            Op::DiscardSimplify(id) => s.discard_simplify_draft(id).map(|_| String::new()),
         }
     }
 }
@@ -317,6 +348,12 @@ enum Effect {
     SaveDraft(i64, Box<CompareDraft>),
     /// Store the edited draft and focus the name field that just opened.
     SaveDraftAndFocus(i64, Box<CompareDraft>),
+    /// Work out the Simplify estimate for these groups (this generation).
+    PlanSimplify(u64, Vec<Option<GroupId>>),
+    /// Send the consented Simplify request.
+    RunSimplify,
+    /// Store the edited Simplify draft (one save at a time; see [`SimplifyView::saved`]).
+    SaveSimplifyDraft(i64, Box<SimplifyDraft>),
 }
 
 #[derive(Debug, Clone)]
@@ -379,9 +416,17 @@ pub enum Msg {
     Undo(i64),
     /// A move was refused because the group is full, with the refusal's text.
     Full(Option<GroupId>, String),
-    /// "Simplify…" on these groups (`None`: Ungrouped).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Simplify's consent panel (next) reads the groups"))]
+    /// "Simplify…" on these groups (`None`: Ungrouped): opens the consent panel.
     SimplifyGroups(Vec<Option<GroupId>>),
+    SimplifyPlanned(u64, Result<Box<SimplifyPlan>, String>),
+    /// The consent: sends the Simplify request.
+    SendSimplify,
+    CloseSimplify,
+    /// The saved Simplify draft.
+    Simplified(Result<(i64, SimplifyDraft), String>),
+    Simplify(SimplifyMsg),
+    /// A Simplify draft save returned, with the preview of what was saved.
+    SimplifySaved(Result<Vec<GroupPreview>, String>),
 }
 
 pub(crate) const NAME_ID: &str = "organise-name";
@@ -420,6 +465,10 @@ pub struct State {
     compare: Option<Compare>,
     /// Terms left for a later run, for the draft of this id.
     more_terms: Option<(i64, usize)>,
+    /// The Simplify consent panel, while open.
+    simplify_panel: Option<SimplifyPanel>,
+    /// The Simplify preview; while open it replaces the normal organising controls.
+    simplify: Option<SimplifyView>,
 }
 
 impl State {
@@ -447,6 +496,8 @@ impl State {
             generation: 0,
             compare: None,
             more_terms: None,
+            simplify_panel: None,
+            simplify: None,
         }
     }
 
@@ -496,6 +547,21 @@ impl State {
                 Some(Panel::Running(p)) => Cmd::perform(ai::run(self.db.clone(), (**p).clone()), Msg::Suggested),
                 _ => Cmd::none(),
             },
+            Effect::PlanSimplify(generation, groups) => {
+                Cmd::perform(simplify::plan(self.db.clone(), self.catalog.clone(), groups), move |r| {
+                    Msg::SimplifyPlanned(generation, r)
+                })
+            }
+            Effect::RunSimplify => match &self.simplify_panel {
+                Some(SimplifyPanel::Running(p)) => {
+                    Cmd::perform(simplify::run(self.db.clone(), (**p).clone()), Msg::Simplified)
+                }
+                _ => Cmd::none(),
+            },
+            Effect::SaveSimplifyDraft(id, draft) => {
+                let db = self.db.clone();
+                Cmd::perform(async move { db.call(move |s| save_simplify(s, id, &draft)).await }, Msg::SimplifySaved)
+            }
         }
     }
 
@@ -542,7 +608,7 @@ impl State {
 
     /// The label and cursor position of the chip to draw at the pointer, while dragging.
     pub fn ghost(&self) -> Option<(&str, Point)> {
-        if self.compare.is_some() {
+        if self.compare.is_some() || self.simplify.is_some() {
             return None;
         }
         self.drag.dragging().filter(|d| d.active).map(|d| (d.label.as_str(), d.cursor))
@@ -552,6 +618,7 @@ impl State {
         match msg {
             Msg::Loaded(Ok(mut snap)) => {
                 self.sync_draft(snap.pending.take().map(|p| *p));
+                self.sync_simplify(snap.simplify_pending.take().map(|p| *p));
                 self.snap = *snap;
                 if let Some(d) = self.compare.as_mut() {
                     d.set_limits(self.snap.fill.clone(), self.snap.detail);
@@ -578,10 +645,13 @@ impl State {
             Msg::Loaded(Err(e)) => self.message = Some(Err(e)),
             Msg::Done(r) => {
                 // A failed Approve or Cancel leaves the draft open for another try.
-                if r.is_err()
-                    && let Some(d) = self.compare.as_mut()
-                {
-                    d.reopen();
+                if r.is_err() {
+                    if let Some(d) = self.compare.as_mut() {
+                        d.reopen();
+                    }
+                    if let Some(v) = self.simplify.as_mut() {
+                        v.reopen();
+                    }
                 }
                 self.full = None;
                 self.message = match r {
@@ -591,7 +661,9 @@ impl State {
                 return Effect::Load;
             }
             // The comparison shows its own refusals and stays open for another try.
-            Msg::Full(_, e) if self.compare.is_some() => return self.handle(Msg::Done(Err(e))),
+            Msg::Full(_, e) if self.compare.is_some() || self.simplify.is_some() => {
+                return self.handle(Msg::Done(Err(e)));
+            }
             Msg::Full(group, e) => {
                 self.message = None;
                 self.full = Some((group, e));
@@ -702,8 +774,14 @@ impl State {
             | Msg::ConfirmMergeIntoOne
             | Msg::CancelMerge
             | Msg::ToggleHistory
-            | Msg::Undo(_)
-            | Msg::SimplifyGroups(_) => return self.handle_limits(msg),
+            | Msg::Undo(_) => return self.handle_limits(msg),
+            Msg::SimplifyGroups(_)
+            | Msg::SimplifyPlanned(..)
+            | Msg::SendSimplify
+            | Msg::CloseSimplify
+            | Msg::Simplified(_)
+            | Msg::Simplify(_)
+            | Msg::SimplifySaved(_) => return self.handle_simplify(msg),
         }
         Effect::None
     }
@@ -762,7 +840,6 @@ impl State {
             Msg::CancelMerge => self.merging = None,
             Msg::ToggleHistory => self.show_history = !self.show_history,
             Msg::Undo(id) => return Effect::Run(Op::Undo(id)),
-            // Simplify opens its consent panel (Task 8).
             _ => {}
         }
         Effect::None
@@ -791,9 +868,14 @@ impl State {
     fn handle_ai(&mut self, msg: Msg) -> Effect {
         match msg {
             Msg::Suggest => {
-                if self.compare.is_some() || matches!(self.suggest, Some(Panel::Planning | Panel::Running(_))) {
+                if self.compare.is_some()
+                    || self.compare_blocked().is_some()
+                    || matches!(self.suggest, Some(Panel::Planning | Panel::Running(_)))
+                {
                     return Effect::None;
                 }
+                // One consent panel at a time.
+                self.simplify_panel = None;
                 self.generation += 1;
                 self.suggest = Some(Panel::Planning);
                 return Effect::Plan(self.generation);
@@ -875,6 +957,123 @@ impl State {
                 self.suggest = None;
             }
             (_, None) => self.compare = None,
+        }
+    }
+
+    /// Simplify: consent panel, run and preview.
+    fn handle_simplify(&mut self, msg: Msg) -> Effect {
+        match msg {
+            Msg::SimplifyGroups(groups) => {
+                if groups.is_empty()
+                    || self.simplify.is_some()
+                    || self.simplify_blocked().is_some()
+                    || matches!(self.simplify_panel, Some(SimplifyPanel::Planning | SimplifyPanel::Running(_)))
+                {
+                    return Effect::None;
+                }
+                self.group_menu = None;
+                self.full = None;
+                // One consent panel at a time.
+                self.suggest = None;
+                self.generation += 1;
+                self.simplify_panel = Some(SimplifyPanel::Planning);
+                return Effect::PlanSimplify(self.generation, groups);
+            }
+            Msg::SimplifyPlanned(g, r) => {
+                if g == self.generation
+                    && matches!(self.simplify_panel, Some(SimplifyPanel::Planning | SimplifyPanel::Ready(_)))
+                {
+                    self.simplify_panel = Some(match r {
+                        Ok(p) => SimplifyPanel::Ready(p),
+                        Err(e) => SimplifyPanel::Failed(e),
+                    });
+                }
+            }
+            Msg::SendSimplify => {
+                if let Some(SimplifyPanel::Ready(p)) = &self.simplify_panel
+                    && p.blocker().is_none()
+                    && self.simplify_blocked().is_none()
+                {
+                    self.simplify_panel = Some(SimplifyPanel::Running(p.clone()));
+                    return Effect::RunSimplify;
+                }
+            }
+            Msg::CloseSimplify => {
+                if !matches!(self.simplify_panel, Some(SimplifyPanel::Running(_))) {
+                    self.simplify_panel = None;
+                }
+            }
+            Msg::Simplified(Ok((id, draft))) => {
+                self.simplify_panel = None;
+                self.simplify = Some(SimplifyView::new(id, draft));
+                // The preview's counts and names come with the load.
+                return Effect::Load;
+            }
+            Msg::Simplified(Err(e)) => self.simplify_panel = Some(SimplifyPanel::Failed(e)),
+            Msg::Simplify(m) => {
+                let Some(v) = self.simplify.as_mut() else { return Effect::None };
+                if matches!(m, SimplifyMsg::Apply) && !v.can_apply(&self.snap.simplify_preview) {
+                    return Effect::None;
+                }
+                return match v.update(m) {
+                    SimplifyOutcome::None => Effect::None,
+                    SimplifyOutcome::Changed => Effect::SaveSimplifyDraft(v.id, Box::new(v.draft.clone())),
+                    SimplifyOutcome::Approve(draft) => Effect::Run(Op::ApproveSimplify(v.id, draft)),
+                    SimplifyOutcome::Discard => Effect::Run(Op::DiscardSimplify(v.id)),
+                };
+            }
+            Msg::SimplifySaved(r) => {
+                // A save that lost the race to Apply or Cancel is expected to find nothing.
+                let Some(v) = self.simplify.as_mut() else { return Effect::None };
+                match r {
+                    Ok(preview) if !v.closing() => self.snap.simplify_preview = preview,
+                    Err(e) if !v.closing() => self.message = Some(Err(e)),
+                    _ => {}
+                }
+                if v.saved() {
+                    return Effect::SaveSimplifyDraft(v.id, Box::new(v.draft.clone()));
+                }
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+
+    /// Opens the stored Simplify draft, or closes the shown one once it is applied or
+    /// discarded. The in-memory draft wins over the stored one, which may lag behind an edit.
+    fn sync_simplify(&mut self, pending: Option<(i64, SimplifyDraft)>) {
+        match (&self.simplify, pending) {
+            (Some(v), Some((id, _))) if v.id == id => {}
+            (_, Some((id, draft))) => {
+                self.simplify = Some(SimplifyView::new(id, draft));
+                self.simplify_panel = None;
+            }
+            (_, None) => self.simplify = None,
+        }
+    }
+
+    /// Why Simplify cannot start now: a comparison is pending or running.
+    pub(crate) fn simplify_blocked(&self) -> Option<&'static str> {
+        (self.compare.is_some() || matches!(self.suggest, Some(Panel::Running(_)))).then_some(FINISH_COMPARE)
+    }
+
+    /// Why Compare cannot start now: a Simplify draft is pending or running.
+    pub(crate) fn compare_blocked(&self) -> Option<&'static str> {
+        (self.simplify.is_some() || matches!(self.simplify_panel, Some(SimplifyPanel::Running(_))))
+            .then_some(FINISH_SIMPLIFY)
+    }
+
+    /// Whether the Simplify preview's Apply can run.
+    #[cfg(test)]
+    fn can_apply_simplify(&self) -> bool {
+        self.simplify.as_ref().is_some_and(|v| v.can_apply(&self.snap.simplify_preview))
+    }
+
+    /// A "Simplify…" button: disabled, saying why, while a comparison is open.
+    fn simplify_button<'a>(&self, label: &'a str, msg: Msg) -> Element<'a, Msg> {
+        match self.simplify_blocked() {
+            None => style::quiet_button(None, label, style::quiet, Some(msg)),
+            Some(why) => blocked(style::quiet_button(None, label, style::quiet, None), why),
         }
     }
 
@@ -1079,6 +1278,10 @@ impl State {
             let snap = &self.snap;
             return d.view(&snap.mine, &groups, &snap.compare_terms, self.message.as_ref()).map(Msg::Compare);
         }
+        if let Some(v) = &self.simplify {
+            let snap = &self.snap;
+            return v.view(&snap.simplify_preview, &snap.simplify_names, self.message.as_ref()).map(Msg::Simplify);
+        }
         // While a drag is armed, rows become the drop zones that fit what is dragged.
         let kind = self.drag.dragging().map(|d| d.item);
         let mut body = column![].spacing(SPACE[4]);
@@ -1105,28 +1308,27 @@ impl State {
             Space::new().width(Fill),
             style::note("Detail:"),
             style::segmented(levels, self.snap.detail, Msg::Detail),
-            style::quiet_button(
-                Some(Icon::Sparkles),
-                "Compare with AI",
-                style::quiet,
-                (self.suggest.is_none() && self.loaded).then_some(Msg::Suggest),
-            ),
+            self.compare_button(),
         ]
         .spacing(SPACE[1])
         .align_y(Center);
         let mut page = column![header].spacing(SPACE[3]).max_width(720.0);
         if let Some((line, simplify)) = self.over_header() {
-            page = page.push(
-                row![
-                    text(line).size(SIZE_SMALL).style(style::danger),
-                    style::quiet_button(None, "Simplify all…", style::quiet, Some(simplify)),
-                ]
-                .spacing(SPACE[1])
-                .align_y(Center),
-            );
+            page =
+                page.push(
+                    row![
+                        text(line).size(SIZE_SMALL).style(style::danger),
+                        self.simplify_button("Simplify all…", simplify),
+                    ]
+                    .spacing(SPACE[1])
+                    .align_y(Center),
+                );
         }
         if let Some(panel) = &self.suggest {
             page = page.push(ai::view_panel(panel));
+        }
+        if let Some(panel) = &self.simplify_panel {
+            page = page.push(simplify::view_panel(panel));
         }
         if let Some(full) = self.view_full() {
             page = page.push(full);
@@ -1136,6 +1338,16 @@ impl State {
         }
         page = page.push(scrollable(container(body).padding(iced::padding::right(SPACE[3]))).height(Fill));
         container(page).padding(SPACE[4]).width(Fill).height(Fill).into()
+    }
+
+    /// "Compare with AI": disabled, saying why, while a Simplify draft is open.
+    fn compare_button(&self) -> Element<'_, Msg> {
+        let press = (self.suggest.is_none() && self.loaded && self.compare_blocked().is_none()).then_some(Msg::Suggest);
+        let b = style::quiet_button(Some(Icon::Sparkles), "Compare with AI", style::quiet, press);
+        match self.compare_blocked() {
+            Some(why) => blocked(b, why),
+            None => b,
+        }
     }
 
     fn over(&self, t: OrgTarget) -> bool {
@@ -1289,8 +1501,7 @@ impl State {
         let label = text(count_label(&f)).size(SIZE_SMALL).style(if f.over() { style::danger } else { style::muted });
         let mut line = row![label].spacing(SPACE[1]).align_y(Center);
         if f.over() {
-            line =
-                line.push(style::quiet_button(None, "Simplify…", style::quiet, Some(Msg::SimplifyGroups(vec![group]))));
+            line = line.push(self.simplify_button("Simplify…", Msg::SimplifyGroups(vec![group])));
         }
         line.into()
     }
@@ -1301,7 +1512,18 @@ impl State {
         if self.group_menu != Some(id) {
             return None;
         }
-        let mut entries = vec![style::menu_entry("Simplify with AI…", false, Msg::SimplifyGroups(vec![Some(id)]))];
+        let simplify = match self.simplify_blocked() {
+            None => style::menu_entry("Simplify with AI…", false, Msg::SimplifyGroups(vec![Some(id)])),
+            Some(why) => blocked(
+                button(text("Simplify with AI…").size(SIZE_SMALL))
+                    .width(Fill)
+                    .padding([SPACE[0], SPACE[1]])
+                    .style(style::row)
+                    .into(),
+                why,
+            ),
+        };
+        let mut entries = vec![simplify];
         if g.categories.len() > 1 {
             entries.push(style::menu_entry("Merge into one category…", false, Msg::AskMergeIntoOne(id)));
         }
@@ -1357,7 +1579,7 @@ impl State {
         let (group, why) = self.full.as_ref()?;
         let mut line = row![
             text(why).size(SIZE_SMALL).style(style::danger),
-            style::quiet_button(None, "Simplify…", style::quiet, Some(Msg::SimplifyGroups(vec![*group]))),
+            self.simplify_button("Simplify…", Msg::SimplifyGroups(vec![*group])),
         ]
         .spacing(SPACE[1])
         .align_y(Center);
@@ -1642,6 +1864,16 @@ impl State {
     }
 }
 
+/// A disabled control with the reason in its tooltip.
+fn blocked<'a>(content: Element<'a, Msg>, why: &'static str) -> Element<'a, Msg> {
+    tooltip(content, style::tip(why), tooltip::Position::Top).into()
+}
+
+/// Stores the edited Simplify draft and returns its preview.
+fn save_simplify(s: &mut Store, id: i64, draft: &SimplifyDraft) -> Result<Vec<GroupPreview>, String> {
+    s.update_simplify_draft(id, draft).and_then(|()| s.simplify_preview(draft)).map_err(|e| e.to_string())
+}
+
 /// A group's count against its limit: "6 / 8".
 fn count_label(f: &GroupFill) -> String {
     format!("{} / {}", f.count, f.limit)
@@ -1744,7 +1976,16 @@ mod tests {
                 let r = with(st, |s| s.update_compare_draft(id, &draft)).map_err(|e| e.to_string());
                 send(st, Msg::DraftSaved(r));
             }
-            Effect::None | Effect::Focus | Effect::Plan(_) | Effect::Suggest => {}
+            Effect::SaveSimplifyDraft(id, draft) => {
+                let r = with(st, |s| save_simplify(s, id, &draft));
+                send(st, Msg::SimplifySaved(r));
+            }
+            Effect::None
+            | Effect::Focus
+            | Effect::Plan(_)
+            | Effect::Suggest
+            | Effect::PlanSimplify(..)
+            | Effect::RunSimplify => {}
         }
     }
 
@@ -2820,5 +3061,274 @@ mod tests {
         });
         reload(&mut st);
         assert_eq!(st.over_header().unwrap().0, "1 group is over its limit");
+    }
+
+    // ---- Simplify with AI ----------------------------------------------
+
+    use crate::organise_simplify::{
+        FINISH_COMPARE, FINISH_SIMPLIFY, NOTHING_TO_MERGE, SimplifyPanel, SimplifyPlan, TargetLine, clash_text,
+        count_text, describe, keep, still_over,
+    };
+    use juttusihti_core::category_simplify::GroupPreview;
+
+    /// Urheilu with Jääkiekko, Liiga, NHL, Hiihto and Ampumahiihto, each with one article of
+    /// its own; Kotimaa with Talous.
+    fn urheilu(st: &mut State) -> (GroupId, GroupId, Vec<CategoryId>) {
+        let names = ["Jääkiekko", "Liiga", "NHL", "Hiihto", "Ampumahiihto"];
+        for n in names {
+            add_terms(st, &[&format!("t-{n}")]);
+        }
+        reload(st);
+        let terms: Vec<TermId> = names.iter().map(|n| term_id(st, &format!("t-{n}"))).collect();
+        let (g, cats) = group_of(st, "Urheilu", &names);
+        let (k, _) = group_of(st, "Kotimaa", &["Talous"]);
+        with(st, |s| {
+            for (t, c) in terms.iter().zip(&cats) {
+                s.map_term(*t, Some(*c)).unwrap();
+            }
+        });
+        reload(st);
+        (g, k, cats)
+    }
+
+    /// A draft for one group: targets as `(name, members, ticked)`.
+    fn simplify_draft(group: GroupId, targets: &[(&str, &[CategoryId], bool)]) -> SimplifyDraft {
+        SimplifyDraft {
+            groups: vec![DraftGroup {
+                group: Some(group),
+                reason: "Merged by sport.".into(),
+                targets: targets
+                    .iter()
+                    .map(|(name, members, ticked)| DraftTarget {
+                        name: (*name).into(),
+                        members: members.to_vec(),
+                        ticked: *ticked,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    fn simplify_plan(st: &State, groups: &[Option<GroupId>]) -> Box<SimplifyPlan> {
+        let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
+        let input = with(st, |s| s.simplify_input(groups)).unwrap();
+        Box::new(SimplifyPlan::build(&d, input, Some(Price::chatgpt_plan(&d.model())), Ok(())))
+    }
+
+    fn pending_simplify(st: &State) -> Option<(i64, SimplifyDraft)> {
+        with(st, |s| s.pending_simplify_draft()).unwrap()
+    }
+
+    /// Stores `draft` as the pending Simplify draft and reloads the screen.
+    fn open_simplify(st: &mut State, draft: &SimplifyDraft) -> i64 {
+        let id = with(st, |s| s.save_simplify_draft(draft, Provider::Openai, "m")).unwrap();
+        reload(st);
+        id
+    }
+
+    fn previews(st: &State) -> &[GroupPreview] {
+        &st.snap.simplify_preview
+    }
+
+    #[test]
+    fn simplify_opens_consent_then_saves_a_draft() {
+        let mut st = state();
+        let (g, k, cats) = urheilu(&mut st);
+        assert_eq!(
+            st.handle(Msg::SimplifyGroups(vec![Some(g), Some(k)])),
+            Effect::PlanSimplify(st.generation, vec![Some(g), Some(k)])
+        );
+        assert!(matches!(st.simplify_panel, Some(SimplifyPanel::Planning)));
+        let plan = simplify_plan(&st, &[Some(g), Some(k)]);
+        assert_eq!(
+            plan.sends_line(),
+            "Sends the names of 6 categories in 2 groups, with up to 5 publisher terms and the article count of \
+             each, to OpenAI. Not article text."
+        );
+        assert_eq!(plan.blocker(), None);
+        assert_eq!(st.handle(Msg::SimplifyPlanned(st.generation, Ok(plan))), Effect::None);
+        assert!(matches!(st.simplify_panel, Some(SimplifyPanel::Ready(_))));
+        let _ = st.view();
+        assert!(pending_simplify(&st).is_none(), "nothing is sent or saved before Send");
+
+        assert_eq!(st.handle(Msg::SendSimplify), Effect::RunSimplify);
+        assert!(matches!(st.simplify_panel, Some(SimplifyPanel::Running(_))));
+        assert_eq!(st.handle(Msg::SimplifyGroups(vec![Some(g)])), Effect::None, "no second run while one is going");
+        let _ = st.view();
+
+        // The run saves the validated answer, then the preview opens.
+        let draft = simplify_draft(g, &[("Jääkiekko", &cats[..3], true), ("Hiihto", &cats[3..], true)]);
+        let id = with(&st, |s| keep(s, &draft, Provider::Openai, "m")).unwrap();
+        let effect = st.handle(Msg::Simplified(Ok((id, draft.clone()))));
+        assert_eq!(effect, Effect::Load);
+        perform(&mut st, effect);
+        assert!(st.simplify_panel.is_none());
+        assert_eq!(pending_simplify(&st), Some((id, draft.clone())));
+        let v = st.simplify.as_ref().expect("the preview is open");
+        assert_eq!((v.id, &v.draft), (id, &draft));
+        assert_eq!(count_text(&previews(&st)[0]), "5 → 2");
+        let _ = st.view();
+    }
+
+    #[test]
+    fn preview_edits_are_saved() {
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        let draft = simplify_draft(g, &[("Jääkiekko", &cats[..3], true), ("Hiihtolajit", &cats[3..], true)]);
+        let id = open_simplify(&mut st, &draft);
+        assert_eq!(count_text(&previews(&st)[0]), "5 → 2");
+
+        let effect = st.handle(Msg::Simplify(SimplifyMsg::Tick(0, 0, false)));
+        let Effect::SaveSimplifyDraft(i, ref edited) = effect else { panic!("saves the draft: {effect:?}") };
+        assert_eq!(i, id);
+        assert!(!edited.groups[0].targets[0].ticked);
+        perform(&mut st, effect);
+        assert_eq!(count_text(&previews(&st)[0]), "5 → 4", "the count follows the edit");
+
+        let effect = st.handle(Msg::Simplify(SimplifyMsg::EditName(0, 1, "Talvilajit".into())));
+        let Effect::SaveSimplifyDraft(_, ref edited) = effect else { panic!("saves the draft: {effect:?}") };
+        assert_eq!(edited.groups[0].targets[1].name, "Talvilajit");
+        perform(&mut st, effect);
+        let stored = pending_simplify(&st).unwrap().1;
+        assert_eq!(&stored, &st.simplify.as_ref().unwrap().draft, "every edit is stored");
+
+        // One save at a time: an edit during a save waits for it.
+        let first = st.handle(Msg::Simplify(SimplifyMsg::Tick(0, 0, true)));
+        assert!(matches!(first, Effect::SaveSimplifyDraft(..)));
+        assert_eq!(st.handle(Msg::Simplify(SimplifyMsg::EditName(0, 1, "Talvi".into()))), Effect::None);
+        let r = with(&st, |s| s.simplify_preview(&s.pending_simplify_draft().unwrap().unwrap().1));
+        let again = st.handle(Msg::SimplifySaved(r.map_err(|e| e.to_string())));
+        let Effect::SaveSimplifyDraft(_, latest) = again else { panic!("saves again") };
+        assert_eq!(latest.groups[0].targets[1].name, "Talvi");
+        let _ = st.view();
+    }
+
+    #[test]
+    fn take_out_keeps_a_member() {
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        let hiihto = cats[3];
+        let draft = simplify_draft(g, &[("Talviurheilu", &cats[3..], true), ("Jääkiekko", &cats[..3], true)]);
+        open_simplify(&mut st, &draft);
+        send(&mut st, Msg::Simplify(SimplifyMsg::Open(0, 0)));
+        let _ = st.view();
+        send(&mut st, Msg::Simplify(SimplifyMsg::TakeOut(0, 0, hiihto)));
+        let v = st.simplify.as_ref().unwrap();
+        let targets = &v.draft.groups[0].targets;
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0].members, [cats[4]]);
+        assert_eq!(targets[1].members, [hiihto]);
+        assert_eq!(describe(&targets[1], &st.snap.simplify_names), TargetLine::Stays("Hiihto".into()));
+        assert_eq!(pending_simplify(&st).unwrap().1, v.draft, "stored");
+        assert_eq!(count_text(&previews(&st)[0]), "5 → 3");
+        let _ = st.view();
+    }
+
+    #[test]
+    fn clash_disables_apply() {
+        assert_eq!(clash_text(&("Talous".into(), "Kotimaa".into())), "Same name as your Talous in Kotimaa");
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        let draft = simplify_draft(g, &[("talous", &cats[..3], true), ("Hiihto", &cats[3..], true)]);
+        open_simplify(&mut st, &draft);
+        assert_eq!(previews(&st)[0].targets[0].clash, Some(("Talous".into(), "Kotimaa".into())));
+        assert!(!st.can_apply_simplify());
+        assert_eq!(st.handle(Msg::Simplify(SimplifyMsg::Apply)), Effect::None, "Apply waits");
+        let _ = st.view();
+
+        // Unticked, it no longer blocks.
+        send(&mut st, Msg::Simplify(SimplifyMsg::Tick(0, 0, false)));
+        assert!(st.can_apply_simplify());
+    }
+
+    #[test]
+    fn still_over_is_shown() {
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        with(&st, |s| s.set_group_limit(g, Some(3))).unwrap();
+        let draft = simplify_draft(g, &[("Jääkiekko", &cats[..2], true)]);
+        open_simplify(&mut st, &draft);
+        let p = &previews(&st)[0];
+        assert_eq!(still_over(p).as_deref(), Some("4 / 3: still over the limit"));
+        assert!(st.can_apply_simplify(), "Apply is still allowed");
+        let _ = st.view();
+        let within = GroupPreview { after: 3, ..p.clone() };
+        assert_eq!(still_over(&within), None);
+    }
+
+    #[test]
+    fn apply_reports_and_closes() {
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        let draft = simplify_draft(g, &[("Jääkiekko", &cats[..3], true), ("Hiihtolajit", &cats[3..], true)]);
+        let id = open_simplify(&mut st, &draft);
+        let effect = st.handle(Msg::Simplify(SimplifyMsg::Apply));
+        assert_eq!(effect, Effect::Run(Op::ApproveSimplify(id, Box::new(draft.clone()))));
+        assert_eq!(st.handle(Msg::Simplify(SimplifyMsg::Apply)), Effect::None, "a second press does nothing");
+        perform(&mut st, effect);
+        let report = SimplifyReport { groups: vec![("Urheilu".into(), 5, 2)], merged: 3, skipped: 0 };
+        assert_eq!(st.message, Some(Ok(simplify_text(&report))));
+        assert!(st.simplify.is_none(), "the normal list returns");
+        assert!(pending_simplify(&st).is_none());
+        assert!(st.snap.simplify_preview.is_empty() && st.snap.simplify_names.is_empty());
+        let names: Vec<&str> = st.snap.groups[0].categories.iter().map(|c| c.category.name.as_str()).collect();
+        assert_eq!(names, ["Jääkiekko", "Hiihtolajit"]);
+
+        // Cancel discards a draft.
+        let id = open_simplify(&mut st, &simplify_draft(g, &[("A", &[cats[0]], true)]));
+        assert_eq!(st.handle(Msg::Simplify(SimplifyMsg::Cancel)), Effect::Run(Op::DiscardSimplify(id)));
+        perform(&mut st, Effect::Run(Op::DiscardSimplify(id)));
+        assert!(st.simplify.is_none() && pending_simplify(&st).is_none());
+    }
+
+    #[test]
+    fn one_draft_at_a_time() {
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        let compare = proposal(vec![ai_cat(1, "Technology", &[])]);
+        let cid = open_compare(&mut st, &compare);
+        assert_eq!(st.simplify_blocked(), Some(FINISH_COMPARE));
+        assert_eq!(FINISH_COMPARE, "Finish or cancel the comparison first.");
+        assert_eq!(st.handle(Msg::SimplifyGroups(vec![Some(g)])), Effect::None);
+        assert!(st.simplify_panel.is_none());
+        // A run that ends while a comparison is pending saves nothing.
+        let draft = simplify_draft(g, &[("Jääkiekko", &cats[..3], true)]);
+        assert_eq!(with(&st, |s| keep(s, &draft, Provider::Openai, "m")), Err(FINISH_COMPARE.to_string()));
+        perform(&mut st, Effect::Run(Op::DiscardDraft(cid)));
+        assert_eq!(st.simplify_blocked(), None);
+
+        open_simplify(&mut st, &draft);
+        assert_eq!(st.compare_blocked(), Some(FINISH_SIMPLIFY));
+        assert_eq!(FINISH_SIMPLIFY, "Finish or cancel Simplify first.");
+        assert_eq!(st.handle(Msg::Suggest), Effect::None);
+        assert!(st.suggest.is_none());
+        let _ = st.view();
+
+        // A Compare run in flight blocks Simplify too, and opening one panel closes the other.
+        let mut st = state();
+        let (g, _, _) = urheilu(&mut st);
+        let _ = st.handle(Msg::SimplifyGroups(vec![Some(g)]));
+        let _ = st.handle(Msg::Suggest);
+        assert!(st.simplify_panel.is_none() && st.suggest.is_some());
+        st.suggest = Some(Panel::Running(compare_plan(&st, Ok(()))));
+        assert_eq!(st.simplify_blocked(), Some(FINISH_COMPARE));
+        let _ = st.view();
+    }
+
+    #[test]
+    fn empty_answer_saves_nothing() {
+        assert_eq!(NOTHING_TO_MERGE, "The AI found nothing to merge. Nothing was saved.");
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        let _ = st.handle(Msg::SimplifyGroups(vec![Some(g)]));
+        let _ = st.handle(Msg::SimplifyPlanned(st.generation, Ok(simplify_plan(&st, &[Some(g)]))));
+        let _ = st.handle(Msg::SendSimplify);
+        let draft = simplify_draft(g, &[("Jääkiekko", &[cats[0]], false), ("Liiga", &[cats[1]], false)]);
+        let r = with(&st, |s| keep(s, &draft, Provider::Openai, "m"));
+        assert_eq!(r, Err(NOTHING_TO_MERGE.to_string()));
+        let _ = st.handle(Msg::Simplified(r.map(|id| (id, draft))));
+        assert!(matches!(&st.simplify_panel, Some(SimplifyPanel::Failed(e)) if e == NOTHING_TO_MERGE));
+        assert!(st.simplify.is_none() && pending_simplify(&st).is_none());
+        let _ = st.view();
     }
 }
