@@ -121,6 +121,52 @@ share a name: **Apply** waits until you rename, pair or skip. Nothing is saved u
 With no categories yet, you get the AI's set (and its groups, if you have none) as a first-time
 setup. The ✨ on Uncategorized is separate and works as before.
 
+### How many categories a group holds
+
+Each group holds only so many categories, so the list stays short. The **Detail** control at the
+top of the Categories screen sets how many: **Simple** 4, **Balanced** 8 or **Detailed** 12. A
+group's menu has **Limit for this group…** for a number of its own, from 1 to 50, or the detail
+level again. Each heading shows its count against its limit, like 6 / 8; when it is over, the count
+is shown in the attention colour with **Simplify…** next to it. Lowering the level changes nothing
+by itself: categories stay where they are, and the top of the screen offers **Simplify all…**.
+
+A full group takes no more:
+
+- Moving a category into it is refused (**Simplify…** or **Raise the limit** is offered).
+- ✨ on Uncategorized does not create categories there.
+- **Compare with AI** waits until the rows that would overfill a group are skipped or sent
+  elsewhere.
+
+What you do yourself in Ungrouped is never limited, and a category you create starts there.
+
+### Simplify
+
+**Simplify…** (also **Simplify with AI…** in a group's menu, and **Simplify all…**) asks the AI to
+merge similar categories. Before anything is sent you see what goes: the names of the categories
+in the groups, up to 5 publisher terms each and the article counts, never article text, with an
+estimate. You press **Send** to consent.
+
+The preview shows each group as before → after, and what each new category takes in:
+
+- Untick a proposed category to leave its categories alone, or rename it.
+- Open a proposed category and press **Take out** to keep one of its categories as it is.
+- A category that does not change says **stays**.
+- A group still over its limit is marked, and a name that clashes with one of your categories
+  waits until you change it.
+
+Nothing is saved until you press **Apply**. Only one of Compare and Simplify can be open at a
+time. **Merge into one category…** in a group's menu merges all of its categories into one you
+name, without the AI.
+
+### History and Undo
+
+Every merge goes into **History** at the bottom of the Categories screen, which keeps the last
+50. **Undo** brings the merged categories back with their favourite, hidden state, terms, the
+articles you or the AI had put in them and the feeds that had them as default. What you have
+changed since stays as you changed it: a term you moved or ignored, an article you gave another
+category, or a feed you gave another default is not taken back. If a category's name has been
+taken by another one, it is skipped and you are told.
+
 ## Full articles
 
 Many feeds give only a headline and a teaser. To read the whole story inside Juttusihti:

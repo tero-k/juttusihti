@@ -292,6 +292,15 @@ tokenizer, or AI-assisted query expansion.
   recomputed on open, and Apply fixes each row's pairing and choice as shown) and Apply is one
   transaction. It is covered by tests against fake servers only, not yet tried against a real
   provider.
+- **Category limits, Simplify and History**: not released yet. Schema version 14
+  (`0014_category_limits.sql`: `category_groups.category_limit` and the `category_history` table).
+  The detail level and the check every limited path makes live in
+  `crates/core/src/category_limits.rs`; merges and their undo in
+  `crates/core/src/category_history.rs`; the Simplify draft and its Apply in
+  `crates/core/src/category_simplify.rs`. The request and its validation are in
+  `crates/ai/src/simplify.rs`, the consent panel and preview in
+  `crates/app/src/organise_simplify.rs`. Tested against fake servers only, not yet tried against a
+  real provider.
 - **M8 Distribution**: done, except checks on real Linux desktops.
   - GitHub Actions: CI on every push and pull request; a `v*` tag builds the Linux packages
     onto a draft release, and the signed Windows installer is added locally (RELEASING.md).
