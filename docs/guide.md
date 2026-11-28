@@ -63,10 +63,10 @@ Articles it has checked are not sent again, and each press handles the next newe
 
 On the Categories screen, **+ New group** and **+ New category** add them; drag a category onto
 a group (or use **Move to…**) to file it. Publisher categories, the section names a feed gives its
-articles, are collected as terms and filed under the category with the same name: at once when
-you have one, otherwise in a new category in Ungrouped once the name is on two articles ("Kotimaa"
-from two feeds lands in one category). Until then a one-off name, such as a player or a place,
-waits under **Unsorted terms**. Move a term to another category with **Move to…**, or to
+articles, are collected as terms and filed under the category with the same name when you have one
+("Kotimaa" from two feeds lands in your Kotimaa category). A refresh never creates a category:
+the other terms wait under **Unsorted terms** until you file them, or until **✨ Compare with AI**
+proposes categories for them. Move a term to another category with **Move to…**, or to
 **Unsorted**, or **Ignore** it; your choice stays at later refreshes. Publisher categories are collected from now on; articles fetched earlier get
 them only if they are still in the feed at the next refresh.
 

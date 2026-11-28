@@ -279,9 +279,10 @@ tokenizer, or AI-assisted query expansion.
   feed and filed under categories; membership is worked out in SQL (your choice, then publisher
   terms, then the feed's default category, then AI), by the list filter and by one counts
   statement that a test compares under every scope and view. The ✨ on Uncategorized, feed defaults
-  and feeds in groups are covered by tests. Categories were released in 0.6.0. In 0.7.0 publisher
-  terms are filed automatically (under the category with the same name, or a new one once the name
-  is on two articles; never for a feed with a default category). The database is copied before
+  and feeds in groups are covered by tests. Categories were released in 0.6.0. Publisher terms are
+  filed automatically under an existing category with the same name (never for a feed with a
+  default category). From 0.7.0 a refresh also created a category once a name was on two articles;
+  that is gone, because feeds with many publisher categories produced hundreds of categories. The database is copied before
   every schema upgrade.
 - **✨ Compare with AI**: not released yet. It replaces Suggest categories: one blind request
   (publisher terms with feed names, up to 150 headlines from feeds without terms, group names;

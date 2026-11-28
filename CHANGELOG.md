@@ -15,6 +15,15 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   shown next to yours; for each pair you pick Yours, AI or Both, and new categories are added or
   skipped. Choosing AI renames your category and keeps it, so categories you set by hand on
   articles stay. Nothing is saved until Apply.
+- **Refreshes no longer create categories.** A publisher category still joins your category of the
+  same name at once; the rest wait in Unsorted terms. Many feeds used to produce hundreds of
+  categories this way. Categories you already have stay.
+
+### Fixed
+
+- **The Categories screen with many categories.** Every row built its full Move to… list on every
+  redraw, so with hundreds of categories the screen took a gigabyte or more and kept growing while
+  left open, until the app stopped responding. A row's list is now built only when you open it.
 
 ## [0.7.8] - 2026-11-16
 

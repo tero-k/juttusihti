@@ -91,41 +91,25 @@ fn unsorted(s: &Store) -> Vec<String> {
 }
 
 #[test]
-fn a_publisher_category_on_two_articles_becomes_a_category() {
-    let mut s = Store::open_in_memory().unwrap();
-    let f = feed(&mut s, "https://a.example/rss");
-    s.ingest(f, &[entry("1", &["Urheilu", "Jääkiekko"]), entry("2", &["Urheilu", "Jääkiekko"])]).unwrap();
-    let tree = s.category_tree().unwrap();
-    assert_eq!(names(&tree.ungrouped), ["Urheilu", "Jääkiekko"]);
-    assert!(unsorted(&s).is_empty());
-    let urheilu = filed_under(&s, f, "Urheilu").unwrap();
-    assert_eq!(in_category(&s, urheilu), ["1", "2"]);
-}
-
-#[test]
-fn a_name_on_one_article_waits_in_unsorted_until_a_second() {
-    let mut s = Store::open_in_memory().unwrap();
-    let f = feed(&mut s, "https://a.example/rss");
-    s.ingest(f, &[entry("1", &["Cale Makar"])]).unwrap();
-    assert_eq!(count(&s, "categories"), 0, "no category for a one-off name");
-    assert_eq!(unsorted(&s), ["Cale Makar"]);
-    s.ingest(f, &[entry("1", &["Cale Makar"])]).unwrap();
-    assert_eq!(count(&s, "categories"), 0, "the same article again is still one");
-    s.ingest(f, &[entry("2", &["Cale Makar"])]).unwrap();
-    assert_eq!(names(&s.category_tree().unwrap().ungrouped), ["Cale Makar"]);
-    assert!(unsorted(&s).is_empty());
-}
-
-#[test]
-fn the_second_article_can_come_from_another_feed() {
+fn a_refresh_never_creates_a_category() {
     let mut s = Store::open_in_memory().unwrap();
     let (yle, is) = (feed(&mut s, "https://yle.example/rss"), feed(&mut s, "https://is.example/rss"));
-    s.ingest(yle, &[entry("1", &["Kotimaa"])]).unwrap();
-    assert_eq!(count(&s, "categories"), 0);
-    s.ingest(is, &[entry("2", &[" kotimaa "])]).unwrap();
+    s.ingest(yle, &[entry("1", &["Urheilu", "Cale Makar"]), entry("2", &["Urheilu", "Cale Makar"])]).unwrap();
+    s.ingest(is, &[entry("3", &[" urheilu "])]).unwrap();
+    assert_eq!(count(&s, "categories"), 0, "however many articles carry a name");
+    assert_eq!(unsorted(&s).len(), 3);
+    assert!(filed_under(&s, yle, "Urheilu").is_none());
+}
+
+#[test]
+fn a_waiting_term_joins_a_category_created_later_at_the_next_refresh() {
+    let mut s = Store::open_in_memory().unwrap();
+    let f = feed(&mut s, "https://yle.example/rss");
+    s.ingest(f, &[entry("1", &["Kotimaa"])]).unwrap();
+    let kotimaa = s.create_category("Kotimaa").unwrap();
+    s.ingest(f, &[entry("2", &["Kotimaa"])]).unwrap();
+    assert_eq!(filed_under(&s, f, "Kotimaa"), Some(kotimaa));
     assert_eq!(count(&s, "categories"), 1);
-    assert!(filed_under(&s, yle, "Kotimaa").is_some());
-    assert_eq!(filed_under(&s, yle, "Kotimaa"), filed_under(&s, is, " kotimaa "));
 }
 
 #[test]
@@ -163,6 +147,7 @@ fn a_term_moved_back_to_unsorted_or_ignored_stays_so_on_refresh() {
 fn a_term_whose_category_was_deleted_stays_unsorted_on_refresh() {
     let mut s = Store::open_in_memory().unwrap();
     let f = feed(&mut s, "https://a.example/rss");
+    s.create_category("Viihde").unwrap();
     s.ingest(f, &[entry("1", &["Viihde"]), entry("2", &["Viihde"])]).unwrap();
     s.delete_category(filed_under(&s, f, "Viihde").unwrap()).unwrap();
     s.ingest(f, &[entry("3", &["Viihde"])]).unwrap();
@@ -181,7 +166,6 @@ fn a_feed_with_a_default_category_keeps_its_terms_waiting() {
     assert_eq!(count(&s, "categories"), 2, "no new category from a feed with a default");
     assert_eq!(filed_under(&s, f, "Urheilu"), None, "not even into an existing one");
     assert_eq!(in_category(&s, tech), ["1", "2"], "its articles stay in the feed's default");
-    // Its articles do not count towards another feed's second article.
     s.ingest(other, &[entry("3", &["Uutiset"])]).unwrap();
     assert_eq!(count(&s, "categories"), 2);
     assert!(in_category(&s, urheilu).is_empty());
@@ -189,16 +173,16 @@ fn a_feed_with_a_default_category_keeps_its_terms_waiting() {
     s.set_feed_default_category(f, None).unwrap();
     s.ingest(f, &[entry("1", &["Uutiset", "Urheilu"]), entry("2", &["Uutiset", "Urheilu"])]).unwrap();
     assert_eq!(filed_under(&s, f, "Urheilu"), Some(urheilu));
-    assert!(filed_under(&s, f, "Uutiset").is_some());
-    assert_eq!(filed_under(&s, other, "Uutiset"), filed_under(&s, f, "Uutiset"));
+    assert_eq!(filed_under(&s, f, "Uutiset"), None, "no category of that name, so it waits");
 }
 
 #[test]
 fn a_term_without_letters_or_digits_stays_unsorted() {
     let mut s = Store::open_in_memory().unwrap();
     let f = feed(&mut s, "https://a.example/rss");
+    let talous = s.create_category("Talous").unwrap();
     s.ingest(f, &[entry("1", &["—", "Talous"]), entry("2", &["—", "Talous"])]).unwrap();
-    assert_eq!(names(&s.category_tree().unwrap().ungrouped), ["Talous"]);
+    assert_eq!(filed_under(&s, f, "Talous"), Some(talous));
     assert_eq!(filed_under(&s, f, "—"), None);
 }
 
