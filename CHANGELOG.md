@@ -9,6 +9,11 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+## [0.7.9] - 2026-11-29
+
+A shorter category list that stays short: choose how detailed it is, let AI propose merges you
+review, and undo any merge.
+
 ### Added
 
 - **Detail level for categories.** A Simple, Balanced or Detailed control (4, 8 or 12 categories
@@ -42,6 +47,13 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - **Compare with AI and Simplify on Anthropic.** Held to a strict answer format, Claude answered
   these requests with an almost empty set (one category, no terms), while OpenAI gave a full one.
   Claude is now told the format instead, and its answer is checked as before.
+
+### Security
+
+- **Dependency updates.** `url` 2.5.9 (RUSTSEC-2026-0592, stack overflow on nested `blob:` URLs)
+  in the app and the full-article helper, and `cookie` 0.18.3 in the helper (RUSTSEC-2026-0594).
+  Servo's WebDriver code pins `cookie` 0.16, so the helper builds a copy of 0.16.2 with the same
+  fix. Details in [SECURITY.md](https://github.com/tero-k/juttusihti/blob/v0.7.9/SECURITY.md).
 
 ## [0.7.8] - 2026-11-16
 
@@ -434,7 +446,8 @@ for Windows and Linux.
 - FTS5 has no Finnish stemmer: search inflected words with a prefix, such as
   `työttömyysturva*`.
 
-[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.7.8...HEAD
+[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.7.9...HEAD
+[0.7.9]: https://github.com/tero-k/juttusihti/compare/v0.7.8...v0.7.9
 [0.7.8]: https://github.com/tero-k/juttusihti/compare/v0.7.7...v0.7.8
 [0.7.7]: https://github.com/tero-k/juttusihti/compare/v0.7.6...v0.7.7
 [0.7.6]: https://github.com/tero-k/juttusihti/compare/v0.7.5...v0.7.6
