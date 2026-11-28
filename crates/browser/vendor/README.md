@@ -1,6 +1,6 @@
 # Patched crates
 
-Servo 0.8 pins exact versions of two crates that have security advisories, and of one with a
+Servo 0.8 pins versions of three crates that have security advisories, and of one with a
 bug that shows on screen, so `cargo update` cannot pick up fixes. These copies replace them
 through `[patch.crates-io]` in `../Cargo.toml`. Each one is the upstream crate with the
 smallest change that makes the fix fit; everything not listed below is an unmodified copy of
@@ -11,6 +11,7 @@ the published crate.
 | `rsa` | `rsa 0.10.0-rc.19` (pinned by `servo-script-webcrypto`) | The released `rsa 0.10.0` | RUSTSEC-2023-0071 (Marvin attack) | MIT OR Apache-2.0 |
 | `servo-script-webcrypto` | `servo-script-webcrypto 0.8.0` | The published 0.8.0 with one line adapted to `rsa 0.10.0` | — (needed by `rsa`) | MPL-2.0 |
 | `libsqlite3-sys` | `libsqlite3-sys 0.36.0` (required by `rusqlite 0.38`, used by `servo-net` and `servo-storage`) | 0.36.0 with the bundled SQLite 3.54.1 from `libsqlite3-sys 0.39.1` | RUSTSEC-2026-0459 (CVE-2026-119375) | MIT (SQLite: public domain) |
+| `cookie` | `cookie 0.16.2` (required as `0.16` by `webdriver 0.54`, used by `servo-embedder-traits`) | The published 0.16.2 with the private-cookie nonce drawn from the OS, as in 0.18.3 | RUSTSEC-2026-0594 (private-cookie nonces can repeat after a fork) | MIT OR Apache-2.0 |
 | `surfman` | `surfman 0.14.0` (required as `0.14.0` by Servo) | The published 0.14.0 with its WGL setup window kept hidden | A window that flashes and takes the focus at the start of every fetch on Windows (no fixed release) | MIT OR Apache-2.0 OR MPL-2.0 |
 
 ## Changes from upstream
@@ -39,6 +40,15 @@ SQLite and is only used by the `bundled-sqlcipher` feature, which nothing here e
 d6c84557261893439b341d2e6c35187ae3ea24fbfd843ad94616f72d89242b8c  libsqlite3-sys/sqlite3/sqlite3.h
 ```
 
+**`cookie`**: `src/secure/private.rs` fills the private-cookie nonce from `rand::rngs::OsRng`
+instead of `rand::thread_rng()`, the one-line fix released in cookie 0.18.3 (both use `rand`
+0.8). A forked process inherits the thread RNG's state, so two processes could encrypt with the
+same nonce. Servo builds this copy without features, so the private-cookie code is not even
+compiled into the helper; the copy keeps `cargo audit` clean without an ignore. The repository
+files (`.github`, `scripts`, `.travis.yml`, `.gitignore`, `.cargo_vcs_info.json`,
+`Cargo.toml.orig`) are left out. Only the `0.16` requirement uses this copy; `cookie 0.18`
+still comes from crates.io (0.18.3 has the fix).
+
 **`surfman`**: `src/wgl/context.rs` creates its `SurfmanFalseWindow` (a temporary window for
 loading the WGL extension functions) without `WS_VISIBLE`. Upstream it is a visible 640×480
 window at the top-left corner for a few milliseconds, which Windows also makes the foreground
@@ -49,14 +59,15 @@ are removed from `Cargo.toml`, with the example files.
 ## Keeping them up to date
 
 `cargo audit` skips path crates, so it does not see these copies. When an advisory names
-`rsa`, `libsqlite3-sys`/SQLite or `servo-script-webcrypto`, check it against the versions above
-by hand.
+`rsa`, `libsqlite3-sys`/SQLite, `servo-script-webcrypto` or `cookie`, check it against the
+versions above by hand.
 
 When Servo is updated, check whether each patch is still needed:
 - Remove the `rsa` and `servo-script-webcrypto` patches once Servo depends on `rsa` 0.10.0 or
   later.
 - Remove the `libsqlite3-sys` patch once Servo depends on a `rusqlite` that uses
   `libsqlite3-sys` 0.39 or later.
+- Remove the `cookie` patch once Servo's `webdriver` depends on `cookie` 0.18.3 or later.
 - Remove the `surfman` patch once a surfman release creates that window hidden. Check with a
   window-event log (`SetWinEventHook` for `EVENT_OBJECT_SHOW` and `EVENT_SYSTEM_FOREGROUND`)
   around one helper run.

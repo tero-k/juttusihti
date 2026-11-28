@@ -44,6 +44,11 @@ cargo run -p juttusihti-core --example demo_data -- /tmp/juttusihti-demo
 JUTTUSIHTI_DATA_DIR=/tmp/juttusihti-demo cargo run --release -p juttusihti
 ```
 
+The demo is at the Simple detail level, so News (six categories) is over its limit. Add
+`simplify` after the directory to also store a Simplify proposal for News, written by the
+example rather than an AI: the Categories screen then opens on its preview (`simplify.png`).
+The Categories screenshots are the left part of the window (820 and 1000 pixels wide).
+
 Never take screenshots from your own database: they would show what you read.
 
 ## CI and releases
@@ -278,14 +283,29 @@ tokenizer, or AI-assisted query expansion.
 - **Categories**: done. Groups and categories apart from labels; publisher terms are collected per
   feed and filed under categories; membership is worked out in SQL (your choice, then publisher
   terms, then the feed's default category, then AI), by the list filter and by one counts
-  statement that a test compares under every scope and view. ✨ Suggest categories (two requests,
-  an editable draft) was tried against OpenAI in its first, one-request form; the two-request
-  form, the ✨ on Uncategorized with groups, feed defaults and feeds in groups are covered by
-  tests. Released in 0.6.0. In 0.7.0 publisher terms are filed automatically (under the category
-  with the same name, or a new one once the name is on two articles; never for a feed with a
-  default category), Suggest categories groups only the categories you tick and keeps new ones
-  that fit no group in Ungrouped; its grouping prompt was tried against OpenAI. The database is
-  copied before every schema upgrade.
+  statement that a test compares under every scope and view. The ✨ on Uncategorized, feed defaults
+  and feeds in groups are covered by tests. Categories were released in 0.6.0. Publisher terms are
+  filed automatically under an existing category with the same name (never for a feed with a
+  default category). From 0.7.0 a refresh also created a category once a name was on two articles;
+  that is gone, because feeds with many publisher categories produced hundreds of categories. The database is copied before
+  every schema upgrade.
+- **✨ Compare with AI**: not released yet. It replaces Suggest categories: one blind request
+  (publisher terms with feed names, up to 150 headlines from feeds without terms, group names;
+  never category names), then pairing is local, by shared terms with a name fallback
+  (`crates/core/src/category_compare.rs`, UI in `crates/app/src/organise_compare.rs`). The draft
+  is stored as kind `category_compare` (the validated answer plus the user's edits; pairing is
+  recomputed on open, and Apply fixes each row's pairing and choice as shown) and Apply is one
+  transaction. It is covered by tests against fake servers only, not yet tried against a real
+  provider.
+- **Category limits, Simplify and History**: not released yet. Schema version 14
+  (`0014_category_limits.sql`: `category_groups.category_limit` and the `category_history` table).
+  The detail level and the check every limited path makes live in
+  `crates/core/src/category_limits.rs`; merges and their undo in
+  `crates/core/src/category_history.rs`; the Simplify draft and its Apply in
+  `crates/core/src/category_simplify.rs`. The request and its validation are in
+  `crates/ai/src/simplify.rs`, the consent panel and preview in
+  `crates/app/src/organise_simplify.rs`. Tested against fake servers only, not yet tried against a
+  real provider.
 - **M8 Distribution**: done, except checks on real Linux desktops.
   - GitHub Actions: CI on every push and pull request; a `v*` tag builds the Linux packages
     onto a draft release, and the signed Windows installer is added locally (RELEASING.md).

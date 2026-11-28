@@ -31,7 +31,19 @@ fn vocabulary() -> Vocabulary {
             VocabCategory { name: "Space".into(), group_id: None },
             VocabCategory { name: "Politiikka".into(), group_id: Some(3) },
         ],
+        ..Default::default()
     }
+}
+
+#[test]
+fn full_groups_are_listed() {
+    let v = Vocabulary { full_groups: vec![3], ungrouped_full: true, ..vocabulary() };
+    let data = data_of(&request("m", &articles(), &v).user);
+    assert_eq!(data["groups"], json!([{"id": 3, "name": "Sport", "full": true}]));
+    assert_eq!(data["ungrouped_full"], json!(true));
+    let data = data_of(&request("m", &articles(), &vocabulary()).user);
+    assert_eq!(data["groups"], json!([{"id": 3, "name": "Sport"}]));
+    assert_eq!(data["ungrouped_full"], json!(false));
 }
 
 fn data_of(user: &str) -> Value {

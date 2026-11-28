@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::category_history::{HistoryKind, merge_set, save_history};
+use crate::category_limits::ensure_room;
 use crate::normalize::normalize_text;
 use crate::research::similar_labels;
 use crate::search::{SearchQuery, build_where};
@@ -123,6 +125,8 @@ pub struct ApplyStats {
     pub categorized: usize,
     /// Categories that did not exist before.
     pub new_categories: usize,
+    /// Articles left uncategorized because the AI wanted a new category in a full group.
+    pub left_full: usize,
 }
 
 /// A category the AI chose: a name and the existing group it belongs under.
@@ -144,6 +148,10 @@ pub struct VocabCategory {
 pub struct Vocabulary {
     pub groups: Vec<Group>,
     pub categories: Vec<VocabCategory>,
+    /// The groups that take no new category.
+    pub full_groups: Vec<GroupId>,
+    /// Whether Ungrouped takes no new category.
+    pub ungrouped_full: bool,
 }
 
 /// Row kinds of the [`Store::category_counts`] statement.
@@ -168,7 +176,7 @@ fn clean_group_name(name: &str) -> Result<(String, String)> {
     clean_name(name, "group")
 }
 
-fn clean_category_name(name: &str) -> Result<(String, String)> {
+pub(crate) fn clean_category_name(name: &str) -> Result<(String, String)> {
     clean_name(name, "category")
 }
 
@@ -193,7 +201,7 @@ pub(crate) fn insert_category(conn: &Connection, name: &str, group: Option<Group
     Ok((id, created))
 }
 
-fn is_unique_violation(e: &rusqlite::Error) -> bool {
+pub(crate) fn is_unique_violation(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation)
 }
 
@@ -246,6 +254,42 @@ fn column(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<
 
 fn exists(conn: &Connection, sql: &str, id: i64) -> Result<bool> {
     Ok(conn.query_row(sql, [id], |_| Ok(())).optional()?.is_some())
+}
+
+/// The `manual`, `termed`, `defaulted` and `member(article_id, category_id)` parts of a `WITH`
+/// clause: which category each article is in (a manual choice; else its mapped terms; else its
+/// feed's default; else the AI's choice). `term_feeds` and `own_feeds` narrow the terms and
+/// feeds (`" AND ft.feed_id = …"`, `" AND f.id = …"`), or are empty.
+pub(crate) fn membership(term_feeds: &str, own_feeds: &str) -> String {
+    format!(
+        "manual(article_id, category_id) AS MATERIALIZED (
+               SELECT article_id, user_category_id FROM article_categories WHERE user_category_id IS NOT NULL
+             ),
+             termed(article_id, category_id) AS MATERIALIZED (
+               SELECT DISTINCT t.article_id, ft.category_id FROM feed_terms ft
+               JOIN article_terms t ON t.term_id = ft.id
+               WHERE ft.category_id IS NOT NULL{term_feeds}
+             ),
+             defaulted(article_id, category_id) AS MATERIALIZED (
+               SELECT a.id, f.default_category_id FROM feeds f JOIN articles a ON a.feed_id = f.id
+               WHERE f.default_category_id IS NOT NULL{own_feeds}
+             ),
+             member(article_id, category_id) AS (
+               SELECT article_id, category_id FROM manual
+               UNION ALL
+               SELECT article_id, category_id FROM termed
+               WHERE article_id NOT IN (SELECT article_id FROM manual)
+               UNION ALL
+               SELECT article_id, category_id FROM defaulted
+               WHERE article_id NOT IN (SELECT article_id FROM manual)
+                 AND article_id NOT IN (SELECT article_id FROM termed)
+               UNION ALL
+               SELECT article_id, ai_category_id FROM article_categories
+               WHERE user_category_id IS NULL AND ai_category_id IS NOT NULL
+                 AND article_id NOT IN (SELECT article_id FROM termed)
+                 AND article_id NOT IN (SELECT article_id FROM defaulted)
+             )"
+    )
 }
 
 impl Store {
@@ -315,7 +359,14 @@ impl Store {
         let mut categories: Vec<VocabCategory> =
             tree.groups.iter().flat_map(|g| g.categories.iter().map(vocab)).collect();
         categories.extend(tree.ungrouped.iter().map(vocab));
-        Ok(Vocabulary { groups: tree.groups.into_iter().map(|g| g.group).collect(), categories })
+        let fill = crate::category_limits::fill_of(self.conn())?;
+        let full_groups = tree.groups.iter().map(|g| g.group.id).filter(|g| fill.of(Some(*g)).full()).collect();
+        Ok(Vocabulary {
+            groups: tree.groups.into_iter().map(|g| g.group).collect(),
+            categories,
+            full_groups,
+            ungrouped_full: fill.of(None).full(),
+        })
     }
 
     // ---- categories --------------------------------------------------------
@@ -371,27 +422,22 @@ impl Store {
         Ok(())
     }
 
-    /// Merges `from` into `into`: term mappings and articles' manual and AI
-    /// choices move over, `into` keeps its group, and `from` is deleted
-    /// (with any favourite of it).
+    /// Merges `from` into `into`: term mappings, articles' manual and AI choices and feed
+    /// defaults move over, `into` keeps its group, and `from` is deleted (with any favourite of
+    /// it). The merge is recorded in the history, so it can be undone.
     pub fn merge_categories(&mut self, from: CategoryId, into: CategoryId) -> Result<()> {
         if from == into {
             return Ok(());
         }
         let tx = self.conn_mut().transaction()?;
-        let found: i64 =
-            tx.query_row("SELECT COUNT(*) FROM categories WHERE id IN (?1, ?2)", params![from, into], |r| r.get(0))?;
-        if found != 2 {
-            return Err(Error::NotFound);
-        }
-        tx.execute("UPDATE feed_terms SET category_id = ?2 WHERE category_id = ?1", params![from, into])?;
-        tx.execute(
-            "UPDATE article_categories SET user_category_id = ?2 WHERE user_category_id = ?1",
-            params![from, into],
-        )?;
-        tx.execute("UPDATE article_categories SET ai_category_id = ?2 WHERE ai_category_id = ?1", params![from, into])?;
-        tx.execute("UPDATE feeds SET default_category_id = ?2 WHERE default_category_id = ?1", params![from, into])?;
-        tx.execute("DELETE FROM categories WHERE id = ?1", [from])?;
+        let name = |id: CategoryId| -> Result<String> {
+            tx.query_row("SELECT name FROM categories WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .ok_or(Error::NotFound)
+        };
+        let (from_name, into_name) = (name(from)?, name(into)?);
+        let record = merge_set(&tx, into, &[from], &into_name)?;
+        save_history(&tx, HistoryKind::Merge, &format!("Merged “{from_name}” into “{into_name}”."), &[record])?;
         tx.commit()?;
         Ok(())
     }
@@ -614,6 +660,9 @@ impl Store {
             Ok(())
         };
         if old != group {
+            if group.is_some() {
+                ensure_room(&tx, group)?;
+            }
             let mut rest = siblings(&tx, old)?;
             rest.retain(|x| *x != category);
             renumber(&tx, &rest)?;
@@ -741,33 +790,7 @@ impl Store {
             |col: &str| if filtered { format!(" AND {col} IN (SELECT id FROM scope_ids)") } else { String::new() };
         let sql = format!(
             "WITH {scope}
-             manual(article_id, category_id) AS MATERIALIZED (
-               SELECT article_id, user_category_id FROM article_categories WHERE user_category_id IS NOT NULL
-             ),
-             termed(article_id, category_id) AS MATERIALIZED (
-               SELECT DISTINCT t.article_id, ft.category_id FROM feed_terms ft
-               JOIN article_terms t ON t.term_id = ft.id
-               WHERE ft.category_id IS NOT NULL{term_feeds}
-             ),
-             defaulted(article_id, category_id) AS MATERIALIZED (
-               SELECT a.id, f.default_category_id FROM feeds f JOIN articles a ON a.feed_id = f.id
-               WHERE f.default_category_id IS NOT NULL{own_feeds}
-             ),
-             member(article_id, category_id) AS (
-               SELECT article_id, category_id FROM manual
-               UNION ALL
-               SELECT article_id, category_id FROM termed
-               WHERE article_id NOT IN (SELECT article_id FROM manual)
-               UNION ALL
-               SELECT article_id, category_id FROM defaulted
-               WHERE article_id NOT IN (SELECT article_id FROM manual)
-                 AND article_id NOT IN (SELECT article_id FROM termed)
-               UNION ALL
-               SELECT article_id, ai_category_id FROM article_categories
-               WHERE user_category_id IS NULL AND ai_category_id IS NOT NULL
-                 AND article_id NOT IN (SELECT article_id FROM termed)
-                 AND article_id NOT IN (SELECT article_id FROM defaulted)
-             ),
+             {members},
              scoped(article_id, category_id) AS MATERIALIZED (
                SELECT article_id, category_id FROM member WHERE 1{scoped}
              ),
@@ -788,7 +811,7 @@ impl Store {
              SELECT {UNCATEGORIZED}, 0, {total} - (SELECT COUNT(DISTINCT article_id) FROM scoped)
              UNION ALL
              SELECT {FEED}, feed_id, COUNT(*) FROM group_feed GROUP BY feed_id",
-            term_feeds = feed_is("ft.feed_id"),
+            members = membership(&feed_is("ft.feed_id"), &feed_is("f.id")),
             own_feeds = feed_is("f.id"),
             scoped = in_scope("article_id"),
             group_scoped = in_scope("a.id"),
@@ -869,8 +892,25 @@ impl Store {
             if !exists {
                 continue;
             }
-            let (category, created) = insert_category(&tx, &found.name, found.group)?;
-            stats.new_categories += usize::from(created);
+            let existing: Option<CategoryId> = tx
+                .query_row("SELECT id FROM categories WHERE normalized = ?1", [normalize_text(&found.name)], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            // Only creating is limited; an existing category is always used. A group that no
+            // longer exists means Ungrouped, as insert_category treats it.
+            let category = match existing {
+                Some(id) => id,
+                None => {
+                    let fill = crate::category_limits::fill_of(&tx)?;
+                    if fill.of(found.group).full() {
+                        stats.left_full += 1;
+                        continue;
+                    }
+                    stats.new_categories += 1;
+                    insert_category(&tx, &found.name, found.group)?.0
+                }
+            };
             tx.execute(
                 "INSERT INTO article_categories(article_id, user_category_id, ai_category_id, updated_at)
                  VALUES (?1, NULL, ?2, ?3)

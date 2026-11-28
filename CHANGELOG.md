@@ -9,6 +9,40 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+### Added
+
+- **Detail level for categories.** A Simple, Balanced or Detailed control (4, 8 or 12 categories
+  per group) on the Categories screen, and Limit for this group… for a number of your own. Each
+  heading shows its count, like 6 / 8. A full group takes no more: moving a category into it is
+  refused, and ✨ on Uncategorized and Compare with AI no longer go past the limit. Lowering the
+  level changes nothing by itself.
+- **Simplify.** Simplify…, Simplify all… and Simplify with AI… ask the AI to merge similar
+  categories in a group, sending your group names and limits, category names, up to 5 publisher
+  terms each, article counts and hidden state, after you consent. A preview shows before and after; tick, rename or take out, and
+  nothing is saved until Apply. Merge into one category… does the same without the AI.
+- **History and Undo.** Every merge is kept in History (the last 50). Undo restores the categories
+  with their favourite, hidden state, terms, article categories and feed defaults, and leaves what
+  you changed since as you changed it.
+
+### Changed
+
+- **✨ Compare with AI replaces Suggest categories.** The AI proposes its own set of categories,
+  shown next to yours; for each pair you pick Yours, AI or Both, and new categories are added or
+  skipped. Choosing AI renames your category and keeps it, so categories you set by hand on
+  articles stay. Nothing is saved until Apply.
+- **Refreshes no longer create categories.** A publisher category still joins your category of the
+  same name at once; the rest wait in Unsorted terms. Many feeds used to produce hundreds of
+  categories this way. Categories you already have stay.
+
+### Fixed
+
+- **The Categories screen with many categories.** Every row built its full Move to… list on every
+  redraw, so with hundreds of categories the screen took a gigabyte or more and kept growing while
+  left open, until the app stopped responding. A row's list is now built only when you open it.
+- **Compare with AI and Simplify on Anthropic.** Held to a strict answer format, Claude answered
+  these requests with an almost empty set (one category, no terms), while OpenAI gave a full one.
+  Claude is now told the format instead, and its answer is checked as before.
+
 ## [0.7.8] - 2026-11-16
 
 ### Changed

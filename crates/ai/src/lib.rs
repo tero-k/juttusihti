@@ -15,6 +15,7 @@ pub mod factcheck;
 pub mod prompts;
 mod providers;
 pub mod runner;
+pub mod simplify;
 pub mod sources;
 
 use std::sync::Arc;
@@ -102,6 +103,11 @@ pub struct Request {
     pub reasoning_effort: Option<&'static str>,
     /// Lets the model search the web (the provider's own search tool).
     pub web_search: Option<WebSearch>,
+    /// Anthropic only: describe `schema` in the system prompt instead of constraining the answer
+    /// to it. With the constraint, Claude (Sonnet 5.5) skips thinking and answers large
+    /// list-building requests with a near-empty object; without it, it does the task. The answer
+    /// still has to pass the caller's validation. Other providers keep their constrained output.
+    pub schema_in_prompt: bool,
 }
 
 /// Provider web search for one request.

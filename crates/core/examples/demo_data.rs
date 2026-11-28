@@ -4,14 +4,21 @@
 //! the reserved `.example` domain. Run:
 //!
 //! ```sh
-//! cargo run -p juttusihti-core --example demo_data -- <empty data dir>
+//! cargo run -p juttusihti-core --example demo_data -- <empty data dir> [simplify]
 //! JUTTUSIHTI_DATA_DIR=<that dir> cargo run --release -p juttusihti
 //! ```
+//!
+//! The detail level is Simple, so News (six categories) is over its limit. With `simplify`, a
+//! Simplify proposal for News is waiting as well (written here, not by an AI), so the Categories
+//! screen opens on its preview.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use juttusihti_core::categories::Favourite;
+use juttusihti_core::category_limits::Detail;
+use juttusihti_core::category_simplify::{DraftGroup, DraftTarget, SimplifyDraft};
+use juttusihti_core::pricing::Provider;
 use juttusihti_core::store::Store;
 use juttusihti_core::{NewArticle, NewFeed, NewTerm, Origin, now};
 
@@ -288,8 +295,12 @@ const GROUPS: &[(&str, &[Member])] = &[
     (
         "News",
         &[
+            // More categories than the Simple level allows, for the Simplify screenshots.
             ("Politics", &["Politics", "Education"]),
-            ("Economy", &["Economy", "Industry", "Housing", "Services", "Energy"]),
+            ("Economy", &["Economy", "Services"]),
+            ("Industry", &["Industry"]),
+            ("Housing", &["Housing"]),
+            ("Energy", &["Energy"]),
             ("City", &["City", "Transport"]),
         ],
     ),
@@ -299,7 +310,8 @@ const GROUPS: &[(&str, &[Member])] = &[
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = PathBuf::from(std::env::args().nth(1).ok_or("usage: demo_data <empty data dir>")?);
+    let dir = PathBuf::from(std::env::args().nth(1).ok_or("usage: demo_data <empty data dir> [simplify]")?);
+    let with_simplify = std::env::args().nth(2).as_deref() == Some("simplify");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("juttusihti.db");
     if path.exists() {
@@ -350,8 +362,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Groups, categories and term mappings. "Weather", "Explainers" stay unsorted.
     let terms = s.unsorted_terms()?;
     let mut categories = HashMap::new();
+    let mut groups = HashMap::new();
     for (group_name, members) in GROUPS {
         let group = s.create_group(group_name)?;
+        groups.insert(*group_name, group);
         for (index, (name, mapped)) in members.iter().enumerate() {
             let category = s.create_category(name)?;
             s.move_category(category, Some(group), index)?;
@@ -371,6 +385,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     s.set_feed_default_category(feed_ids["Science Lantern"], Some(categories["Science"]))?;
     s.add_favourite(Favourite::Category(categories["Politics"]))?;
+    s.set_category_detail(Detail::Simple)?;
+
+    if with_simplify {
+        // What an AI might propose for News: the business topics in one category.
+        let target = |name: &str, members: &[&str], ticked| DraftTarget {
+            name: name.into(),
+            members: members.iter().map(|m| categories[m]).collect(),
+            ticked,
+        };
+        let draft = SimplifyDraft {
+            groups: vec![DraftGroup {
+                group: Some(groups["News"]),
+                reason: "Merged the business and housing topics into Economy; kept Politics and City.".into(),
+                targets: vec![
+                    target("Politics", &["Politics"], false),
+                    target("Economy", &["Economy", "Industry", "Housing", "Energy"], true),
+                    target("City", &["City"], false),
+                ],
+            }],
+        };
+        s.save_simplify_draft(&draft, Provider::Anthropic, "claude-sonnet-5-5")?;
+    }
 
     // Two labels on the first story.
     let tram: i64 =

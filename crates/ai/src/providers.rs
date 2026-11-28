@@ -30,6 +30,14 @@ fn base(e: &Endpoint) -> &str {
 }
 
 fn anthropic_body(req: &Request) -> Value {
+    if req.schema_in_prompt {
+        let system = format!("{} Answer only with JSON that matches this JSON Schema: {}", req.system, req.schema);
+        return json!({
+            "model": req.model,
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": req.user}],
+        });
+    }
     json!({
         "model": req.model,
         "system": [{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}],
@@ -530,6 +538,7 @@ mod tests {
             max_output_tokens: 100,
             reasoning_effort: None,
             web_search: None,
+            schema_in_prompt: false,
         }
     }
 
@@ -553,6 +562,30 @@ mod tests {
         r.web_search = Some(WebSearch { max_uses: 1, low_context: false });
         let (_, b) = completion(&ep(Provider::Anthropic), &r);
         assert_eq!(b["output_config"], json!({"effort": "low"}));
+    }
+
+    #[test]
+    fn schema_in_prompt_describes_the_schema_to_claude_only() {
+        let mut r = req();
+        r.schema = json!({"type": "object", "properties": {"groups": {"type": "array"}}});
+        r.reasoning_effort = Some("medium");
+        r.schema_in_prompt = true;
+        let (_, b) = completion(&ep(Provider::Anthropic), &r);
+        assert!(b["output_config"].get("format").is_none(), "the answer is not constrained");
+        assert_eq!(b["output_config"]["effort"], "medium");
+        let system = b["system"][0]["text"].as_str().unwrap();
+        assert!(system.starts_with("sys "), "{system}");
+        assert!(system.contains(r#"Answer only with JSON that matches this JSON Schema: {"properties""#), "{system}");
+        let (_, count) = count_tokens(&ep(Provider::Anthropic), &r);
+        assert_eq!(count["system"], b["system"], "the token count sees the same prompt");
+        assert!(count.get("output_config").is_none());
+
+        // The other providers keep their constrained output.
+        let (_, b) = completion(&ep(Provider::Openai), &r);
+        assert_eq!(b["text"]["format"]["strict"], true);
+        assert_eq!(b["input"][0]["content"], "sys");
+        let (_, b) = completion(&ep(Provider::Gemini), &r);
+        assert_eq!(b["generationConfig"]["responseJsonSchema"], r.schema);
     }
 
     fn ep(p: Provider) -> Endpoint {

@@ -58,19 +58,20 @@ articles whose feed gave no categories (or only ones you ignored) and has no def
 small panel shows what is sent (their headlines and descriptions and your group and category
 names), the estimate and the per-run limit before anything is sent. The AI gives each article one
 main category and may create new ones, filed under one of your groups (Ungrouped when none fits;
-it never creates groups); the results are saved directly, without Review.
+it never creates groups, and never a category in a group that is full); the results are saved
+directly, without Review.
 Articles it has checked are not sent again, and each press handles the next newest ones.
 
 On the Categories screen, **+ New group** and **+ New category** add them; drag a category onto
 a group (or use **Move to…**) to file it. Publisher categories, the section names a feed gives its
-articles, are collected as terms and filed under the category with the same name: at once when
-you have one, otherwise in a new category in Ungrouped once the name is on two articles ("Kotimaa"
-from two feeds lands in one category). Until then a one-off name, such as a player or a place,
-waits under **Unsorted terms**. Move a term to another category with **Move to…**, or to
+articles, are collected as terms and filed under the category with the same name when you have one
+("Kotimaa" from two feeds lands in your Kotimaa category). A refresh never creates a category:
+the other terms wait under **Unsorted terms** until you file them, or until **✨ Compare with AI**
+proposes categories for them. Move a term to another category with **Move to…**, or to
 **Unsorted**, or **Ignore** it; your choice stays at later refreshes. Publisher categories are collected from now on; articles fetched earlier get
 them only if they are still in the feed at the next refresh.
 
-![The Categories screen: groups, categories, a feed in a group and feed defaults](screenshots/categories.png)
+![The Categories screen at the Simple detail level: News holds 6 of 4 categories and offers Simplify…; a feed in a group and a feed default under Sport](screenshots/categories.png)
 
 **Feed defaults and feeds in groups.** Some feeds send no publisher categories but stay on one
 theme. Give such a feed a **default category** in its edit form (**Edit feed**, in the feed menu
@@ -92,13 +93,83 @@ list for filtering. In the article view, the **Category** row shows the article'
 where it came from (from the feed, the default of its feed, from AI, or set by you); pick another to change it, or
 **Automatic** to clear your choice and return to the feed's or the AI's.
 
-**✨ Suggest categories** asks your AI to sort your ungrouped categories into groups, and to file
-the publisher terms still in Unsorted. Your groups stay as they are and keep what is in them; the
-AI proposes new groups for the sections they do not cover, and a new category that fits no group
-goes to Ungrouped. It first shows what will be sent (the publisher terms with their feed titles,
-plus your group and category names; no article text) and an estimate, and sends only when you
-consent. Tick the ungrouped categories you want put into groups (**All** and **None** help with
-a long list): only those are grouped, and the others stay in Ungrouped. The answer is an editable draft; nothing is saved until you press **Approve**.
+**✨ Compare with AI** shows what your AI would make of your feeds' publisher categories next to
+your own, so you can take the parts you like.
+
+It first shows what will be sent and an estimate, and sends only when you consent. It sends the
+publisher terms with their feed titles, up to 150 headlines from feeds that give no publisher
+categories, and your group names. It never sends your category names or article text.
+
+The AI proposes its own set of categories. Juttusihti pairs them with yours by shared publisher
+terms (or the same name), and you can change a pairing with **Pair with…**. You then see both
+sides next to each other:
+
+- For each pair, choose **Yours**, **AI** or **Both**.
+- For each new AI category, choose **Add** or **Skip**.
+- Your categories the AI has no match for are kept.
+- **Use all AI** and **Keep all mine** set every pair at once.
+- Your ungrouped categories that pair with one of the AI's go into its group, whichever you
+  choose; you can change that on the row.
+
+Choosing **AI** renames and reshapes your category but keeps it the same category, so categories
+you set by hand on articles stay. A publisher term only moves out of a category you also handed to
+the AI (AI or Both), or if it was unsorted; ignored terms are never touched.
+
+If the AI's set matches yours, it says so. Two new categories, or a new one and one of yours, cannot
+share a name: **Apply** waits until you rename, pair or skip. Nothing is saved until you press
+**Apply**, and the comparison is still there if you close the app.
+
+With no categories yet, you get the AI's set (and its groups, if you have none) as a first-time
+setup. The ✨ on Uncategorized is separate and works as before.
+
+### How many categories a group holds
+
+Each group holds only so many categories, so the list stays short. The **Detail** control at the
+top of the Categories screen sets how many: **Simple** 4, **Balanced** 8 or **Detailed** 12. A
+group's menu has **Limit for this group…** for a number of its own, from 1 to 50, or the detail
+level again. Each heading shows its count against its limit, like 6 / 8; when it is over, the count
+is shown in the attention colour with **Simplify…** next to it (Ungrouped offers **Simplify…**
+whenever it holds two or more categories). Lowering the level changes nothing by itself:
+categories stay where they are, and the top of the screen offers **Simplify all…**.
+
+A full group takes no more:
+
+- Moving a category into it is refused (**Simplify…** or **Raise the limit** is offered).
+- ✨ on Uncategorized does not create categories there.
+- **Compare with AI** waits until the rows that would overfill a group are skipped or sent
+  elsewhere.
+
+What you do yourself in Ungrouped is never limited, and a category you create starts there.
+
+### Simplify
+
+**Simplify…** (also **Simplify with AI…** in a group's menu, and **Simplify all…**) asks the AI to
+merge similar categories. Before anything is sent you see what goes: the names of the categories
+in the groups, up to 5 publisher terms each, the article counts and whether each is hidden, and
+your group names and limits, never article text, with an estimate. You press **Send** to consent.
+
+The preview shows each group as before → after, and what each new category takes in:
+
+![The Simplify preview: News goes from 6 to 3 categories, Economy takes in Industry, Housing and Energy, Politics and City stay](screenshots/simplify.png)
+
+- Untick a proposed category to leave its categories alone, or rename it.
+- Open a proposed category and press **Take out** to keep one of its categories as it is.
+- A category that does not change says **stays**.
+- A group still over its limit is marked, and a name that clashes with one of your categories
+  waits until you change it.
+
+Nothing is saved until you press **Apply**. Only one of Compare and Simplify can be open at a
+time. **Merge into one category…** in a group's menu merges all of its categories into one you
+name, without the AI.
+
+### History and Undo
+
+Every merge goes into **History** at the bottom of the Categories screen, which keeps the last
+50. **Undo** brings the merged categories back with their favourite, hidden state, terms, the
+articles you or the AI had put in them and the feeds that had them as default. What you have
+changed since stays as you changed it: a term you moved or ignored, an article you gave another
+category, or a feed you gave another default is not taken back. If a category's name has been
+taken by another one, it is skipped and you are told.
 
 ## Full articles
 
