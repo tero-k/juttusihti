@@ -44,6 +44,11 @@ cargo run -p juttusihti-core --example demo_data -- /tmp/juttusihti-demo
 JUTTUSIHTI_DATA_DIR=/tmp/juttusihti-demo cargo run --release -p juttusihti
 ```
 
+The demo is at the Simple detail level, so News (six categories) is over its limit. Add
+`simplify` after the directory to also store a Simplify proposal for News, written by the
+example rather than an AI: the Categories screen then opens on its preview (`simplify.png`).
+The Categories screenshots are the left part of the window (820 and 1000 pixels wide).
+
 Never take screenshots from your own database: they would show what you read.
 
 ## CI and releases

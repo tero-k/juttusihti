@@ -58,7 +58,8 @@ articles whose feed gave no categories (or only ones you ignored) and has no def
 small panel shows what is sent (their headlines and descriptions and your group and category
 names), the estimate and the per-run limit before anything is sent. The AI gives each article one
 main category and may create new ones, filed under one of your groups (Ungrouped when none fits;
-it never creates groups); the results are saved directly, without Review.
+it never creates groups, and never a category in a group that is full); the results are saved
+directly, without Review.
 Articles it has checked are not sent again, and each press handles the next newest ones.
 
 On the Categories screen, **+ New group** and **+ New category** add them; drag a category onto
@@ -70,7 +71,7 @@ proposes categories for them. Move a term to another category with **Move to…*
 **Unsorted**, or **Ignore** it; your choice stays at later refreshes. Publisher categories are collected from now on; articles fetched earlier get
 them only if they are still in the feed at the next refresh.
 
-![The Categories screen: groups, categories, a feed in a group and feed defaults](screenshots/categories.png)
+![The Categories screen at the Simple detail level: News holds 6 of 4 categories and offers Simplify…; a feed in a group and a feed default under Sport](screenshots/categories.png)
 
 **Feed defaults and feeds in groups.** Some feeds send no publisher categories but stay on one
 theme. Give such a feed a **default category** in its edit form (**Edit feed**, in the feed menu
@@ -127,8 +128,9 @@ Each group holds only so many categories, so the list stays short. The **Detail*
 top of the Categories screen sets how many: **Simple** 4, **Balanced** 8 or **Detailed** 12. A
 group's menu has **Limit for this group…** for a number of its own, from 1 to 50, or the detail
 level again. Each heading shows its count against its limit, like 6 / 8; when it is over, the count
-is shown in the attention colour with **Simplify…** next to it. Lowering the level changes nothing
-by itself: categories stay where they are, and the top of the screen offers **Simplify all…**.
+is shown in the attention colour with **Simplify…** next to it (Ungrouped offers **Simplify…**
+whenever it holds two or more categories). Lowering the level changes nothing by itself:
+categories stay where they are, and the top of the screen offers **Simplify all…**.
 
 A full group takes no more:
 
@@ -147,6 +149,8 @@ in the groups, up to 5 publisher terms each, the article counts and whether each
 your group names and limits, never article text, with an estimate. You press **Send** to consent.
 
 The preview shows each group as before → after, and what each new category takes in:
+
+![The Simplify preview: News goes from 6 to 3 categories, Economy takes in Industry, Housing and Energy, Politics and City stay](screenshots/simplify.png)
 
 - Untick a proposed category to leave its categories alone, or rename it.
 - Open a proposed category and press **Take out** to keep one of its categories as it is.
