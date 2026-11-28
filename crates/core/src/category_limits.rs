@@ -108,7 +108,13 @@ pub(crate) fn fill_of(conn: &Connection) -> Result<Fill> {
 
 /// Refuses with [`Error::GroupFull`] when the group has no room for one more category.
 pub(crate) fn ensure_room(conn: &Connection, group: Option<GroupId>) -> Result<()> {
-    let now = fill_of(conn)?.of(group);
+    let fill = fill_of(conn)?;
+    if let Some(g) = group
+        && !fill.groups.contains_key(&g)
+    {
+        return Err(Error::NotFound);
+    }
+    let now = fill.of(group);
     if !now.full() {
         return Ok(());
     }
@@ -144,5 +150,17 @@ impl Store {
 
     pub fn fill(&self) -> Result<Fill> {
         fill_of(self.conn())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_in_a_group_that_does_not_exist_is_not_found() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(matches!(ensure_room(s.conn(), Some(999)), Err(Error::NotFound)));
+        assert!(ensure_room(s.conn(), None).is_ok());
     }
 }

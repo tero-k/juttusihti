@@ -171,6 +171,11 @@ pub fn summary(stats: ApplyStats, sent: usize, left: usize) -> String {
         1 => line.push_str("; 1 new category"),
         n => line.push_str(&format!("; {n} new categories")),
     }
+    match stats.left_full {
+        0 => {}
+        1 => line.push_str("; 1 left uncategorized (its group is full)"),
+        n => line.push_str(&format!("; {n} left uncategorized (their group is full)")),
+    }
     line.push('.');
     if left > 0 {
         line.push_str(&format!(" {left} left."));
@@ -219,10 +224,19 @@ mod tests {
 
     #[test]
     fn summary_counts_what_was_saved() {
-        let s = |categorized, new_categories| ApplyStats { categorized, new_categories };
+        let s = |categorized, new_categories| ApplyStats { categorized, new_categories, left_full: 0 };
         assert_eq!(summary(s(82, 3), 100, 240), "Categorized 82 of 100 articles; 3 new categories. 240 left.");
         assert_eq!(summary(s(1, 1), 1, 0), "Categorized 1 of 1 article; 1 new category.");
         assert_eq!(summary(s(0, 0), 5, 0), "Categorized 0 of 5 articles.");
+        let full = |left_full| ApplyStats { categorized: 3, new_categories: 1, left_full };
+        assert_eq!(
+            summary(full(2), 5, 0),
+            "Categorized 3 of 5 articles; 1 new category; 2 left uncategorized (their group is full)."
+        );
+        assert_eq!(
+            summary(full(1), 4, 0),
+            "Categorized 3 of 4 articles; 1 new category; 1 left uncategorized (its group is full)."
+        );
     }
 
     #[test]

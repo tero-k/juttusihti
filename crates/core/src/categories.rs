@@ -124,6 +124,8 @@ pub struct ApplyStats {
     pub categorized: usize,
     /// Categories that did not exist before.
     pub new_categories: usize,
+    /// Articles left uncategorized because the AI wanted a new category in a full group.
+    pub left_full: usize,
 }
 
 /// A category the AI chose: a name and the existing group it belongs under.
@@ -145,6 +147,10 @@ pub struct VocabCategory {
 pub struct Vocabulary {
     pub groups: Vec<Group>,
     pub categories: Vec<VocabCategory>,
+    /// The groups that take no new category.
+    pub full_groups: Vec<GroupId>,
+    /// Whether Ungrouped takes no new category.
+    pub ungrouped_full: bool,
 }
 
 /// Row kinds of the [`Store::category_counts`] statement.
@@ -316,7 +322,14 @@ impl Store {
         let mut categories: Vec<VocabCategory> =
             tree.groups.iter().flat_map(|g| g.categories.iter().map(vocab)).collect();
         categories.extend(tree.ungrouped.iter().map(vocab));
-        Ok(Vocabulary { groups: tree.groups.into_iter().map(|g| g.group).collect(), categories })
+        let fill = crate::category_limits::fill_of(self.conn())?;
+        let full_groups = tree.groups.iter().map(|g| g.group.id).filter(|g| fill.of(Some(*g)).full()).collect();
+        Ok(Vocabulary {
+            groups: tree.groups.into_iter().map(|g| g.group).collect(),
+            categories,
+            full_groups,
+            ungrouped_full: fill.of(None).full(),
+        })
     }
 
     // ---- categories --------------------------------------------------------
@@ -873,8 +886,25 @@ impl Store {
             if !exists {
                 continue;
             }
-            let (category, created) = insert_category(&tx, &found.name, found.group)?;
-            stats.new_categories += usize::from(created);
+            let existing: Option<CategoryId> = tx
+                .query_row("SELECT id FROM categories WHERE normalized = ?1", [normalize_text(&found.name)], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            // Only creating is limited; an existing category is always used. A group that no
+            // longer exists means Ungrouped, as insert_category treats it.
+            let category = match existing {
+                Some(id) => id,
+                None => {
+                    let fill = crate::category_limits::fill_of(&tx)?;
+                    if fill.of(found.group).full() {
+                        stats.left_full += 1;
+                        continue;
+                    }
+                    stats.new_categories += 1;
+                    insert_category(&tx, &found.name, found.group)?.0
+                }
+            };
             tx.execute(
                 "INSERT INTO article_categories(article_id, user_category_id, ai_category_id, updated_at)
                  VALUES (?1, NULL, ?2, ?3)
