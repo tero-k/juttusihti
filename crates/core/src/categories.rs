@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::category_history::{HistoryKind, merge_set, save_history};
 use crate::category_limits::ensure_room;
 use crate::normalize::normalize_text;
 use crate::research::similar_labels;
@@ -175,7 +176,7 @@ fn clean_group_name(name: &str) -> Result<(String, String)> {
     clean_name(name, "group")
 }
 
-fn clean_category_name(name: &str) -> Result<(String, String)> {
+pub(crate) fn clean_category_name(name: &str) -> Result<(String, String)> {
     clean_name(name, "category")
 }
 
@@ -200,7 +201,7 @@ pub(crate) fn insert_category(conn: &Connection, name: &str, group: Option<Group
     Ok((id, created))
 }
 
-fn is_unique_violation(e: &rusqlite::Error) -> bool {
+pub(crate) fn is_unique_violation(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation)
 }
 
@@ -385,27 +386,22 @@ impl Store {
         Ok(())
     }
 
-    /// Merges `from` into `into`: term mappings and articles' manual and AI
-    /// choices move over, `into` keeps its group, and `from` is deleted
-    /// (with any favourite of it).
+    /// Merges `from` into `into`: term mappings, articles' manual and AI choices and feed
+    /// defaults move over, `into` keeps its group, and `from` is deleted (with any favourite of
+    /// it). The merge is recorded in the history, so it can be undone.
     pub fn merge_categories(&mut self, from: CategoryId, into: CategoryId) -> Result<()> {
         if from == into {
             return Ok(());
         }
         let tx = self.conn_mut().transaction()?;
-        let found: i64 =
-            tx.query_row("SELECT COUNT(*) FROM categories WHERE id IN (?1, ?2)", params![from, into], |r| r.get(0))?;
-        if found != 2 {
-            return Err(Error::NotFound);
-        }
-        tx.execute("UPDATE feed_terms SET category_id = ?2 WHERE category_id = ?1", params![from, into])?;
-        tx.execute(
-            "UPDATE article_categories SET user_category_id = ?2 WHERE user_category_id = ?1",
-            params![from, into],
-        )?;
-        tx.execute("UPDATE article_categories SET ai_category_id = ?2 WHERE ai_category_id = ?1", params![from, into])?;
-        tx.execute("UPDATE feeds SET default_category_id = ?2 WHERE default_category_id = ?1", params![from, into])?;
-        tx.execute("DELETE FROM categories WHERE id = ?1", [from])?;
+        let name = |id: CategoryId| -> Result<String> {
+            tx.query_row("SELECT name FROM categories WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .ok_or(Error::NotFound)
+        };
+        let (from_name, into_name) = (name(from)?, name(into)?);
+        let record = merge_set(&tx, into, &[from], &into_name)?;
+        save_history(&tx, HistoryKind::Merge, &format!("Merged “{from_name}” into “{into_name}”."), &[record])?;
         tx.commit()?;
         Ok(())
     }
