@@ -230,12 +230,14 @@ pub enum TargetLine {
 /// How many member names a target's line shows before "… n".
 const NAMES_SHOWN: usize = 3;
 
+/// A single category "stays" only while it is unticked under its own (or a blank) name. Typing a
+/// name ticks it, so a row being retyped keeps its name field even when cleared.
 pub fn describe(t: &DraftTarget, names: &HashMap<CategoryId, String>) -> TargetLine {
     let known: Vec<&str> = t.members.iter().filter_map(|m| names.get(m).map(String::as_str)).collect();
     if let [only] = t.members.as_slice() {
         let own = names.get(only).map_or("", String::as_str);
         // A blank name stands for the member's own.
-        if t.name.trim().is_empty() || t.name.trim() == own {
+        if !t.ticked && (t.name.trim().is_empty() || t.name.trim() == own) {
             return TargetLine::Stays(own.to_string());
         }
     }
@@ -639,6 +641,25 @@ mod tests {
         let mut v = view();
         assert_eq!(v.update(SimplifyMsg::EditName(0, 1, "F1".into())), SimplifyOutcome::Changed);
         assert!(v.draft.groups[0].targets[1].ticked);
+    }
+
+    #[test]
+    fn the_name_field_stays_while_you_retype() {
+        let mut v = view();
+        v.draft.groups[0].targets[1] = target("F1", &[5], true);
+        let n = names();
+        assert_eq!(v.update(SimplifyMsg::EditName(0, 1, String::new())), SimplifyOutcome::Changed);
+        assert!(
+            matches!(describe(&v.draft.groups[0].targets[1], &n), TargetLine::Merge(_)),
+            "a cleared name still offers the field"
+        );
+        let _ = v.view(&[], &n, None);
+        v.saved();
+        assert_eq!(v.update(SimplifyMsg::EditName(0, 1, "Formula 1".into())), SimplifyOutcome::Changed);
+        assert!(matches!(describe(&v.draft.groups[0].targets[1], &n), TargetLine::Merge(_)), "nor its own name");
+        v.saved();
+        assert_eq!(v.update(SimplifyMsg::EditName(0, 1, "Formula One".into())), SimplifyOutcome::Changed);
+        assert_eq!(v.draft.groups[0].targets[1], target("Formula One", &[5], true));
     }
 
     #[test]
