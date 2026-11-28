@@ -143,8 +143,8 @@ What you do yourself in Ungrouped is never limited, and a category you create st
 
 **Simplify…** (also **Simplify with AI…** in a group's menu, and **Simplify all…**) asks the AI to
 merge similar categories. Before anything is sent you see what goes: the names of the categories
-in the groups, up to 5 publisher terms each and the article counts, never article text, with an
-estimate. You press **Send** to consent.
+in the groups, up to 5 publisher terms each, the article counts and whether each is hidden, and
+your group names and limits, never article text, with an estimate. You press **Send** to consent.
 
 The preview shows each group as before → after, and what each new category takes in:
 

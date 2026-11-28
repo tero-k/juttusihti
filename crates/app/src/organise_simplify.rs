@@ -94,8 +94,8 @@ impl SimplifyPlan {
             n => format!("{n} groups"),
         };
         format!(
-            "Sends the names of {categories} in {groups}, with up to 5 publisher terms and the article count of \
-             each, to {}. Not article text.",
+            "Sends your group names and limits, and the names of {categories} in {groups} with up to 5 publisher \
+             terms, the article count and whether each is hidden, to {}. Not article text.",
             self.provider
         )
     }
@@ -555,13 +555,13 @@ mod tests {
     fn sends_line_counts_categories_and_groups() {
         assert_eq!(
             plan(input(&[3, 2])).sends_line(),
-            "Sends the names of 5 categories in 2 groups, with up to 5 publisher terms and the article count of \
-             each, to OpenAI. Not article text."
+            "Sends your group names and limits, and the names of 5 categories in 2 groups with up to 5 publisher \
+             terms, the article count and whether each is hidden, to OpenAI. Not article text."
         );
         assert_eq!(
             plan(input(&[1])).sends_line(),
-            "Sends the names of 1 category in 1 group, with up to 5 publisher terms and the article count of each, \
-             to OpenAI. Not article text."
+            "Sends your group names and limits, and the names of 1 category in 1 group with up to 5 publisher \
+             terms, the article count and whether each is hidden, to OpenAI. Not article text."
         );
     }
 

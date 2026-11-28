@@ -215,8 +215,8 @@ pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
     Ok(AiProposal { groups: new_groups, categories: out, vague })
 }
 
-fn failed(what: &str) -> AiError {
-    AiError::Malformed(format!("category suggestions: {what}"))
+fn failed_in(label: &str, what: &str) -> AiError {
+    AiError::Malformed(format!("{label}: {what}"))
 }
 
 pub(crate) struct Sender<'a> {
@@ -225,6 +225,8 @@ pub(crate) struct Sender<'a> {
     pub(crate) price: Option<&'a Price>,
     pub(crate) guard: Guard,
     pub(crate) db: Arc<Mutex<Store>>,
+    /// Names the request in its errors: "category suggestions" or "category simplify".
+    pub(crate) what: &'static str,
 }
 
 impl Sender<'_> {
@@ -262,9 +264,9 @@ impl Sender<'_> {
                 tracing::debug!(request = %req.schema_name, answer = %v, "category suggestions answer");
                 Ok(v)
             }
-            Outcome::Refused(why) => Err(failed(&format!("the provider declined: {why}"))),
-            Outcome::Truncated => Err(failed("the answer hit its output limit")),
-            Outcome::NotJson(_) => Err(failed("the answer was not JSON")),
+            Outcome::Refused(why) => Err(failed_in(self.what, &format!("the provider declined: {why}"))),
+            Outcome::Truncated => Err(failed_in(self.what, "the answer hit its output limit")),
+            Outcome::NotJson(_) => Err(failed_in(self.what, "the answer was not JSON")),
         }
     }
 }
@@ -279,7 +281,8 @@ pub async fn propose(
     limits: Limits,
     db: Arc<Mutex<Store>>,
 ) -> Result<AiProposal, AiError> {
-    let mut sender = Sender { client, model, price, guard: Guard::new(limits, Totals::default()), db };
+    let mut sender =
+        Sender { client, model, price, guard: Guard::new(limits, Totals::default()), db, what: "category suggestions" };
     let answer = sender.send(&request(model, input), estimate_tokens(input)).await?;
     parse(&answer, input)
 }

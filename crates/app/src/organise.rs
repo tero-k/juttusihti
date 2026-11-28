@@ -565,6 +565,16 @@ impl State {
         }
     }
 
+    /// Whether a menu, prompt or field is open that Esc closes.
+    fn escape_closes(&self) -> bool {
+        self.menu.is_some()
+            || self.group_menu.is_some()
+            || self.merging.is_some()
+            || self.full.is_some()
+            || self.editing.is_some()
+            || self.confirm.is_some()
+    }
+
     /// Pointer tracking while a drag is armed, and Esc (even from inside the
     /// name field, which keeps Esc from the app's key handler) while anything
     /// is open.
@@ -576,12 +586,7 @@ impl State {
             Subscription::none()
         };
         let naming = self.compare.as_ref().is_some_and(|c| c.editing() || c.menu_open());
-        let open = self.menu.is_some()
-            || self.group_menu.is_some()
-            || self.merging.is_some()
-            || self.editing.is_some()
-            || self.confirm.is_some();
-        let escape = if naming || dragging || open {
+        let escape = if naming || dragging || self.escape_closes() {
             event::listen_with(|e, _status, _window| match e {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(key::Named::Escape),
@@ -1495,12 +1500,18 @@ impl State {
         }
     }
 
+    /// Whether a heading shows "Simplify…": when over its limit, and always on Ungrouped once it
+    /// holds two or more categories.
+    fn offers_simplify(&self, group: Option<GroupId>, over: bool) -> bool {
+        over || (group.is_none() && self.snap.ungrouped.len() >= 2)
+    }
+
     /// A heading's count against its limit, in the attention colour with "Simplify…" when over.
     fn fill_label(&self, group: Option<GroupId>) -> Element<'_, Msg> {
         let f = self.snap.fill.of(group);
         let label = text(count_label(&f)).size(SIZE_SMALL).style(if f.over() { style::danger } else { style::muted });
         let mut line = row![label].spacing(SPACE[1]).align_y(Center);
-        if f.over() {
+        if self.offers_simplify(group, f.over()) {
             line = line.push(self.simplify_button("Simplify…", Msg::SimplifyGroups(vec![group])));
         }
         line.into()
@@ -2968,6 +2979,39 @@ mod tests {
     }
 
     #[test]
+    fn esc_closes_the_full_group_prompt_on_its_own() {
+        let mut st = state();
+        let (g, _) = group_of(&st, "Urheilu", &["Jääkiekko"]);
+        reload(&mut st);
+        send(&mut st, Msg::Full(Some(g), "Urheilu is full (8 of 8)".into()));
+        assert!(st.full.is_some());
+        assert!(st.escape_closes(), "Esc is listened for with only the prompt open");
+        send(&mut st, Msg::Escape);
+        assert!(st.full.is_none());
+        assert!(!st.escape_closes());
+    }
+
+    #[test]
+    fn ungrouped_offers_simplify_from_two_categories() {
+        let mut st = state();
+        let (g, _) = group_of(&st, "Urheilu", &["Jääkiekko", "Hiihto"]);
+        with(&st, |s| {
+            s.create_category("Yksi").unwrap();
+        });
+        reload(&mut st);
+        assert_eq!(st.snap.ungrouped.len(), 1);
+        assert!(!st.offers_simplify(None, false), "one category is nothing to simplify");
+        assert!(st.offers_simplify(None, true), "over its limit still offers it");
+        assert!(!st.offers_simplify(Some(g), false), "a group within its limit does not");
+        with(&st, |s| {
+            s.create_category("Kaksi").unwrap();
+        });
+        reload(&mut st);
+        assert!(st.offers_simplify(None, false));
+        let _ = st.view();
+    }
+
+    #[test]
     fn merge_into_one_confirms_and_reports() {
         assert_eq!(
             merge_question(41, "Urheilu", "Urheilu", Some(112)),
@@ -3142,8 +3186,8 @@ mod tests {
         let plan = simplify_plan(&st, &[Some(g), Some(k)]);
         assert_eq!(
             plan.sends_line(),
-            "Sends the names of 6 categories in 2 groups, with up to 5 publisher terms and the article count of \
-             each, to OpenAI. Not article text."
+            "Sends your group names and limits, and the names of 6 categories in 2 groups with up to 5 publisher \
+             terms, the article count and whether each is hidden, to OpenAI. Not article text."
         );
         assert_eq!(plan.blocker(), None);
         assert_eq!(st.handle(Msg::SimplifyPlanned(st.generation, Ok(plan))), Effect::None);

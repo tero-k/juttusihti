@@ -213,7 +213,10 @@ async fn a_max_tokens_stop_is_a_malformed_error() {
     let db = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
     let r = propose(&client, "gpt-test", &input(), None, Limits::default(), db).await;
     match r {
-        Err(AiError::Malformed(m)) => assert!(m.contains("output limit"), "{m}"),
+        Err(AiError::Malformed(m)) => {
+            assert!(m.contains("output limit"), "{m}");
+            assert!(m.starts_with("category suggestions: "), "{m}");
+        }
         other => panic!("expected Malformed, got {other:?}"),
     }
 }

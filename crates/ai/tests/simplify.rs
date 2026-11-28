@@ -1,9 +1,17 @@
 //! The Simplify request: what is sent and how the answer is validated. Pure.
 
-use juttusihti_ai::AiError;
-use juttusihti_ai::simplify::{estimate_tokens, parse, request};
+use std::sync::{Arc, Mutex};
+
+use juttusihti_ai::simplify::{estimate_tokens, parse, propose, request};
+use juttusihti_ai::{AiError, Auth, Client, Endpoint, RetryPolicy};
+use juttusihti_core::budget::Limits;
 use juttusihti_core::category_simplify::{RawGroup, SimplifyCategory, SimplifyGroup, SimplifyInput, validated};
+use juttusihti_core::pricing::Provider;
+use juttusihti_core::store::Store;
 use serde_json::json;
+
+mod common;
+use common::{MockReply, mock};
 
 fn cat(id: i64, name: &str, articles: u64) -> SimplifyCategory {
     SimplifyCategory { id, name: name.into(), articles, terms: vec!["Term".into()], hidden: id == 11 }
@@ -75,5 +83,40 @@ fn estimate_is_within_budget() {
         .collect();
     let (input_tokens, out) = estimate_tokens(&SimplifyInput { groups });
     assert!(input_tokens > 0);
-    assert!(out <= 16_000);
+    // 5_000 + 25 * 156 categories + 120 * 13 groups.
+    assert_eq!(out, 10_460);
+}
+
+#[test]
+fn output_budget_is_capped() {
+    let groups = (0..40)
+        .map(|g| SimplifyGroup {
+            group: Some(g),
+            name: format!("G{g}"),
+            limit: 8,
+            categories: (0..12).map(|i| cat(g * 100 + i, "Cat", 1)).collect(),
+        })
+        .collect();
+    assert_eq!(estimate_tokens(&SimplifyInput { groups }).1, 16_000);
+}
+
+#[tokio::test]
+async fn a_max_tokens_stop_names_category_simplify() {
+    let server = mock(Arc::new(|_, _| MockReply {
+        status: 200,
+        body: json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+                     "output": [], "usage": {"input_tokens": 10, "output_tokens": 10}}),
+        delay: Default::default(),
+    }))
+    .await;
+    let endpoint =
+        Endpoint { provider: Provider::Openai, base_url: server.base.clone(), auth: Auth::ApiKey("k".into()) };
+    let client = Client::new(endpoint, RetryPolicy::default()).unwrap();
+    let db = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    match propose(&client, "gpt-test", &input(), None, Limits::default(), db).await {
+        Err(AiError::Malformed(m)) => {
+            assert!(m.starts_with("category simplify: ") && m.contains("output limit"), "{m}")
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
 }

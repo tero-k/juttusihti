@@ -60,7 +60,7 @@ fn message(input: &SimplifyInput) -> String {
 
 fn output_budget(input: &SimplifyInput) -> u64 {
     let categories: u64 = input.groups.iter().map(|g| g.categories.len() as u64).sum();
-    (2_000 + 25 * categories + 120 * input.groups.len() as u64).min(16_000)
+    (5_000 + 25 * categories + 120 * input.groups.len() as u64).min(16_000)
 }
 
 /// Worst-case input tokens and output limit of the request.
@@ -125,7 +125,8 @@ pub async fn propose(
     limits: Limits,
     db: Arc<Mutex<Store>>,
 ) -> Result<SimplifyDraft, AiError> {
-    let mut sender = Sender { client, model, price, guard: Guard::new(limits, Totals::default()), db };
+    let mut sender =
+        Sender { client, model, price, guard: Guard::new(limits, Totals::default()), db, what: "category simplify" };
     let answer = sender.send(&request(model, input), estimate_tokens(input)).await?;
     parse(&answer, input)
 }

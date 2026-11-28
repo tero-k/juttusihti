@@ -17,8 +17,8 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   refused, and ✨ on Uncategorized and Compare with AI no longer go past the limit. Lowering the
   level changes nothing by itself.
 - **Simplify.** Simplify…, Simplify all… and Simplify with AI… ask the AI to merge similar
-  categories in a group, sending only category names, up to 5 publisher terms each and article
-  counts, after you consent. A preview shows before and after; tick, rename or take out, and
+  categories in a group, sending your group names and limits, category names, up to 5 publisher
+  terms each, article counts and hidden state, after you consent. A preview shows before and after; tick, rename or take out, and
   nothing is saved until Apply. Merge into one category… does the same without the AI.
 - **History and Undo.** Every merge is kept in History (the last 50). Undo restores the categories
   with their favourite, hidden state, terms, article categories and feed defaults, and leaves what
