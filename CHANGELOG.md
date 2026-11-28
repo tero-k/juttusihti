@@ -39,6 +39,9 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - **The Categories screen with many categories.** Every row built its full Move to… list on every
   redraw, so with hundreds of categories the screen took a gigabyte or more and kept growing while
   left open, until the app stopped responding. A row's list is now built only when you open it.
+- **Compare with AI and Simplify on Anthropic.** Held to a strict answer format, Claude answered
+  these requests with an almost empty set (one category, no terms), while OpenAI gave a full one.
+  Claude is now told the format instead, and its answer is checked as before.
 
 ## [0.7.8] - 2026-11-16
 

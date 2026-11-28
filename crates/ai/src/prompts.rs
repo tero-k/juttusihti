@@ -221,6 +221,7 @@ pub fn extraction_request(
         max_output_tokens,
         reasoning_effort: None,
         web_search: None,
+        schema_in_prompt: false,
     }
 }
 
@@ -365,6 +366,7 @@ pub fn related_request(model: &str, pairs: &[(&ArticleRecord, &ArticleRecord)], 
         max_output_tokens,
         reasoning_effort: None,
         web_search: None,
+        schema_in_prompt: false,
     }
 }
 
@@ -441,6 +443,7 @@ pub fn summary_request(model: &str, records: &[&ArticleRecord], max_output_token
         max_output_tokens,
         reasoning_effort: None,
         web_search: None,
+        schema_in_prompt: false,
     }
 }
 
@@ -463,6 +466,7 @@ pub fn final_summary_request(model: &str, partials: &[Summary], max_output_token
         max_output_tokens,
         reasoning_effort: None,
         web_search: None,
+        schema_in_prompt: false,
     }
 }
 

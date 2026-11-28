@@ -584,6 +584,7 @@ async fn provider_token_counting() {
             max_output_tokens: 10,
             reasoning_effort: None,
             web_search: None,
+            schema_in_prompt: false,
         };
         assert_eq!(client.count_tokens(&req).await.unwrap(), 321, "{provider:?}");
     }
@@ -729,6 +730,7 @@ async fn chatgpt_refresh_failure_signs_out_and_counting_is_unsupported() {
         max_output_tokens: 10,
         reasoning_effort: None,
         web_search: None,
+        schema_in_prompt: false,
     };
     assert!(matches!(client.count_tokens(&req).await, Err(AiError::Unsupported(_))));
     assert!(matches!(client.complete(&req).await, Err(AiError::Auth(AuthError::SignedOut))));

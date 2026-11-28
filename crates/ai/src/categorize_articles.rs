@@ -95,6 +95,7 @@ pub fn request(model: &str, articles: &[ArticleForCategorizing], vocabulary: &Vo
         max_output_tokens: out as u32,
         reasoning_effort: Some("low"),
         web_search: None,
+        schema_in_prompt: false,
     }
 }
 

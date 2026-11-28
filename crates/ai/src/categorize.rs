@@ -112,6 +112,7 @@ pub fn request(model: &str, input: &CompareInput) -> Request {
         max_output_tokens: output_budget(input) as u32,
         reasoning_effort: Some("medium"),
         web_search: None,
+        schema_in_prompt: true,
     }
 }
 

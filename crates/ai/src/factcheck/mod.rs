@@ -128,6 +128,7 @@ pub fn extract_request(model: &str, a: &ArticleForCheck, max_output_tokens: u32)
         max_output_tokens,
         reasoning_effort: None,
         web_search: None,
+        schema_in_prompt: false,
     }
 }
 
@@ -294,6 +295,7 @@ pub fn claim_request(
         max_output_tokens,
         reasoning_effort: None,
         web_search: search,
+        schema_in_prompt: false,
     }
 }
 

@@ -67,6 +67,12 @@ fn parse_maps_refs_and_validates() {
 }
 
 #[test]
+fn claude_is_told_the_schema_instead_of_being_held_to_it() {
+    // Same request shape as Compare: a list of groups of category ids.
+    assert!(request("m", &input()).schema_in_prompt);
+}
+
+#[test]
 fn parse_rejects_non_object() {
     assert!(matches!(parse(&json!([]), &input()), Err(AiError::Malformed(_))));
 }

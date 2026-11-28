@@ -78,6 +78,7 @@ pub fn request(model: &str, input: &SimplifyInput) -> Request {
         max_output_tokens: output_budget(input) as u32,
         reasoning_effort: Some("medium"),
         web_search: None,
+        schema_in_prompt: true,
     }
 }
 
