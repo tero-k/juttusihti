@@ -3,6 +3,7 @@
 //! Nothing is sent before the panel's Send, and nothing changes the categories before Apply.
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use chrono::Local;
 use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text, text_input, tooltip};
@@ -244,6 +245,8 @@ pub enum CompareMsg {
     SaveName,
     Escape,
     SetGroup(u32, Option<GroupRef>),
+    /// Opens or closes a row's "Pair with…" menu (one is open at a time).
+    PairMenu(u32),
     PairWith(u32, Pairing),
     ToggleTerms(u32),
     Apply,
@@ -272,6 +275,8 @@ pub struct Compare {
     pub more_terms: usize,
     /// The AI category whose name is being edited, with what is typed.
     editing: Option<(u32, String)>,
+    /// The AI category whose "Pair with…" menu is open; only its list is built.
+    pair_menu: Option<u32>,
     expanded: BTreeSet<u32>,
     /// Apply or Cancel was pressed: the draft takes no more edits.
     closing: bool,
@@ -319,6 +324,7 @@ impl Compare {
             draft,
             more_terms,
             editing: None,
+            pair_menu: None,
             expanded: BTreeSet::new(),
             closing: false,
             saving: false,
@@ -339,6 +345,11 @@ impl Compare {
     /// Whether a name field is open (Esc closes it).
     pub fn editing(&self) -> bool {
         self.editing.is_some()
+    }
+
+    /// Whether a "Pair with…" menu is open (Esc closes it).
+    pub fn menu_open(&self) -> bool {
+        self.pair_menu.is_some()
     }
 
     /// A save returned. True when the draft changed meanwhile and must be
@@ -377,6 +388,7 @@ impl Compare {
             o @ (Outcome::Approve(_) | Outcome::Discard) => {
                 self.closing = true;
                 self.editing = None;
+                self.pair_menu = None;
                 o
             }
             o => o,
@@ -413,6 +425,12 @@ impl Compare {
             CompareMsg::SaveName => changed(self.save_typed()),
             CompareMsg::Escape => {
                 self.editing = None;
+                self.pair_menu = None;
+                Outcome::None
+            }
+            CompareMsg::PairMenu(temp) => {
+                let open = self.known(temp) && self.pair_menu != Some(temp);
+                self.pair_menu = open.then_some(temp);
                 Outcome::None
             }
             CompareMsg::SetGroup(temp, g) => {
@@ -423,6 +441,7 @@ impl Compare {
                 changed(std::mem::replace(&mut e.group, GroupEdit::Set(g)) != GroupEdit::Set(g))
             }
             CompareMsg::PairWith(temp, p) => {
+                self.pair_menu = None;
                 if !self.known(temp) {
                     return Outcome::None;
                 }
@@ -509,7 +528,8 @@ impl Compare {
         let r = rows(&self.draft, mine);
         let (to_move, stays) = moves(&self.draft, mine, &r);
         let has_pairs = r.rows.iter().any(|x| matches!(x, Row::Pair { .. }));
-        let ctx = Ctx { mine, terms, rows: &r, to_move: &to_move, stays: &stays, groups: self.group_picks(groups) };
+        let groups = self.group_picks(groups).into();
+        let ctx = Ctx { mine, terms, rows: &r, to_move: &to_move, stays: &stays, groups };
         let open = !self.closing;
 
         let mut header = column![
@@ -646,26 +666,30 @@ impl Compare {
         if let Some(s) = shared {
             pairing = pairing.push(style::note(format!("{s} ·")));
         }
+        let menu_open = open && self.pair_menu == Some(temp);
+        let now = shown_pairing(ctx.rows, temp);
         if open && !ctx.mine.is_empty() {
-            let mut picks = vec![PairPick(Pairing::None, "None (a new category)".into())];
-            picks.extend(ctx.mine.iter().map(|m| PairPick(Pairing::With(m.id), m.name.clone())));
-            let now = shown_pairing(ctx.rows, temp);
-            let selected = picks.iter().find(|p| Some(p.0) == now).cloned();
-            pairing = pairing.push(
-                pick_list(picks, selected, move |p| CompareMsg::PairWith(temp, p.0))
-                    .placeholder("Pair with…")
-                    .text_size(SIZE_SMALL)
-                    .padding([2.0, SPACE[1]])
-                    .style(style::pick_list)
-                    .menu_style(style::menu),
-            );
+            // The button names the shown pairing; the list is built only while its menu is open.
+            let label = match now {
+                Some(Pairing::With(id)) => ctx.name_of(id),
+                Some(Pairing::None) => NEW_PAIRING,
+                _ => "Pair with…",
+            };
+            pairing = pairing.push(style::menu_button(label, menu_open, CompareMsg::PairMenu(temp)));
         }
         col = col.push(pairing);
+        if menu_open && !ctx.mine.is_empty() {
+            let entries = pair_picks(ctx.mine)
+                .into_iter()
+                .map(|p| style::menu_entry(p.1, Some(p.0) == now, CompareMsg::PairWith(temp, p.0)))
+                .collect();
+            col = col.push(style::menu_list(entries));
+        }
         if with_group {
             let selected = self.row_group(temp);
             let current = ctx.groups.iter().find(|g| g.0 == selected).cloned();
             let group: Element<'_, CompareMsg> = if open {
-                pick_list(ctx.groups.clone(), current, move |g| CompareMsg::SetGroup(temp, g.0))
+                pick_list(Rc::clone(&ctx.groups), current, move |g| CompareMsg::SetGroup(temp, g.0))
                     .placeholder("Ungrouped")
                     .text_size(SIZE_SMALL)
                     .padding([2.0, SPACE[1]])
@@ -713,7 +737,8 @@ struct Ctx<'a, 'r> {
     rows: &'r Rows,
     to_move: &'r [Move],
     stays: &'r [Stay],
-    groups: Vec<GroupPick>,
+    /// Shared by every row's group pick-list rather than copied into each.
+    groups: Rc<[GroupPick]>,
 }
 
 impl<'a> Ctx<'a, '_> {
@@ -746,6 +771,24 @@ impl<'a> Ctx<'a, '_> {
 /// A "Pair with…" entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairPick(pub Pairing, pub String);
+
+#[cfg(test)]
+thread_local! {
+    /// How many "Pair with…" lists were built, so tests can tell closed rows build none.
+    static PAIR_LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The "Pair with…" entries: a new category, or one of yours.
+fn pair_picks(mine: &[Mine]) -> Vec<PairPick> {
+    #[cfg(test)]
+    PAIR_LISTS_BUILT.with(|c| c.set(c.get() + 1));
+    let mut picks = vec![PairPick(Pairing::None, NEW_PAIRING.into())];
+    picks.extend(mine.iter().map(|m| PairPick(Pairing::With(m.id), m.name.clone())));
+    picks
+}
+
+/// The "Pair with…" entry for no pairing.
+const NEW_PAIRING: &str = "None (a new category)";
 
 impl std::fmt::Display for PairPick {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1018,5 +1061,54 @@ mod tests {
         assert_eq!(c.update(CompareMsg::SetGroup(3, None), &m), Outcome::None);
         assert_eq!(c.update(CompareMsg::ToggleTerms(3), &m), Outcome::None);
         let _ = c.view(&m, &[], &HashMap::new(), None);
+    }
+
+    /// 2,000 categories of yours and 500 AI categories, each AI one sharing a term with one of yours.
+    fn big_compare() -> (Compare, Vec<Mine>) {
+        let mine: Vec<Mine> = (0..2000).map(|i| self::mine(10_000 + i, &format!("Mine {i}"), &[i])).collect();
+        let categories = (0..500u32).map(|i| ai(i + 1, &format!("AI {i}"), &[i64::from(i) * 4])).collect();
+        let draft = CompareDraft {
+            proposal: AiProposal { groups: vec![], categories, vague: vec![] },
+            edits: Default::default(),
+        };
+        (Compare::new(7, draft, 0), mine)
+    }
+
+    fn pair_lists_built_by_view(c: &Compare, m: &[Mine]) -> usize {
+        PAIR_LISTS_BUILT.with(|n| n.set(0));
+        drop(c.view(m, &[], &HashMap::new(), None));
+        PAIR_LISTS_BUILT.with(|n| n.get())
+    }
+
+    #[test]
+    fn closed_rows_build_no_pair_with_lists() {
+        let (mut c, m) = big_compare();
+        assert_eq!(pair_lists_built_by_view(&c, &m), 0);
+        assert_eq!(c.update(CompareMsg::PairMenu(250), &m), Outcome::None);
+        assert!(c.menu_open());
+        assert_eq!(pair_lists_built_by_view(&c, &m), 1, "only the open row builds its list");
+    }
+
+    #[test]
+    fn one_pair_with_menu_opens_at_a_time() {
+        let (mut c, m) = compare();
+        c.update(CompareMsg::PairMenu(1), &m);
+        c.update(CompareMsg::PairMenu(2), &m);
+        assert_eq!(c.pair_menu, Some(2), "opening another closes the first");
+        c.update(CompareMsg::PairMenu(2), &m);
+        assert_eq!(c.pair_menu, None, "pressing again closes it");
+        c.update(CompareMsg::PairMenu(1), &m);
+        c.update(CompareMsg::Escape, &m);
+        assert!(!c.menu_open(), "Esc closes it");
+        c.update(CompareMsg::PairMenu(99), &m);
+        assert!(!c.menu_open(), "an unknown row opens nothing");
+        c.update(CompareMsg::PairMenu(1), &m);
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+        // Re-picking the shown pairing changes nothing but still closes the menu.
+        assert_eq!(c.update(CompareMsg::PairWith(1, Pairing::With(10)), &m), Outcome::None);
+        assert!(!c.menu_open());
+        c.update(CompareMsg::PairMenu(1), &m);
+        assert_eq!(c.update(CompareMsg::PairWith(1, Pairing::With(11)), &m), Outcome::Changed);
+        assert!(!c.menu_open(), "choosing closes it");
     }
 }

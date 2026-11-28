@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use iced::keyboard::{self, key};
 use iced::widget::{Space, button, column, container, operation, pick_list, row, scrollable, text, text_input};
-use iced::{Center, Element, Fill, Point, Subscription, Task as Cmd, event};
+use iced::{Center, Element, Fill, Point, Right, Subscription, Task as Cmd, event};
 use juttusihti_core::FeedId;
 use juttusihti_core::categories::{CategoryId, CategoryNode, Group, GroupFeed, GroupId, GroupNode, TermId, TermRow};
 use juttusihti_core::category_compare::{CompareDraft, Mine, report_text};
@@ -51,6 +51,18 @@ pub enum TermPlace {
 
 /// How many unsorted terms show before "Show all": the most frequent ones.
 pub(crate) const UNSORTED_SHOWN: usize = 50;
+
+#[cfg(test)]
+thread_local! {
+    /// How many "Move to…" lists were built, so tests can tell closed rows build none.
+    static MENUS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a built "Move to…" list (tests only).
+fn count_menu() {
+    #[cfg(test)]
+    MENUS_BUILT.with(|c| c.set(c.get() + 1));
+}
 
 /// A "Move to…" entry: where the row goes and how the menu names it.
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +267,8 @@ pub enum Msg {
     Done(Result<String, String>),
     Drag(DragMsg<OrgItem, OrgTarget>),
     MoveTo(OrgItem, Dest),
+    /// Opens or closes a row's "Move to…" menu (one is open at a time).
+    Menu(OrgItem),
     /// "Add feed..." in a group: the feed joins it.
     AddFeed(GroupId, FeedId),
     /// "Remove from group" on a feed row.
@@ -304,6 +318,8 @@ pub struct State {
     show_ignored: bool,
     show_all_unsorted: bool,
     drag: DragState<OrgItem, OrgTarget>,
+    /// The row whose "Move to…" menu is open; only its list is built.
+    menu: Option<OrgItem>,
     editing: Option<Editing>,
     actions: Option<CategoryId>,
     merge_target: Option<Target>,
@@ -330,6 +346,7 @@ impl State {
             show_ignored: false,
             show_all_unsorted: false,
             drag: DragState::default(),
+            menu: None,
             editing: None,
             actions: None,
             merge_target: None,
@@ -399,8 +416,9 @@ impl State {
         } else {
             Subscription::none()
         };
-        let naming = self.compare.as_ref().is_some_and(Compare::editing);
-        let escape = if naming || dragging || self.editing.is_some() || self.confirm.is_some() {
+        let naming = self.compare.as_ref().is_some_and(|c| c.editing() || c.menu_open());
+        let open = self.menu.is_some() || self.editing.is_some() || self.confirm.is_some();
+        let escape = if naming || dragging || open {
             event::listen_with(|e, _status, _window| match e {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(key::Named::Escape),
@@ -447,6 +465,9 @@ impl State {
                 if self.actions.is_some_and(|id| self.category(id).is_none()) {
                     self.actions = None;
                 }
+                if self.menu.is_some_and(|item| !self.has_row(item)) {
+                    self.menu = None;
+                }
             }
             Msg::Loaded(Err(e)) => self.message = Some(Err(e)),
             Msg::Done(r) => {
@@ -463,13 +484,18 @@ impl State {
                 return Effect::Load;
             }
             Msg::Drag(m) => {
+                if matches!(m, DragMsg::Press(..)) {
+                    self.menu = None;
+                }
                 if let Some((item, target)) = self.drag.update(m) {
                     return self.drop_op(item, target).map_or(Effect::None, Effect::Run);
                 }
             }
             Msg::MoveTo(item, Dest(target, _)) => {
+                self.menu = None;
                 return self.drop_op(item, target).map_or(Effect::None, Effect::Run);
             }
+            Msg::Menu(item) => self.menu = if self.menu == Some(item) { None } else { Some(item) },
             Msg::AddFeed(group, feed) => return Effect::Run(Op::SetFeedGroup(feed, Some(group))),
             Msg::RemoveFeed(feed) => return Effect::Run(Op::SetFeedGroup(feed, None)),
             Msg::ToggleTerms(id) => {
@@ -504,6 +530,7 @@ impl State {
                     d.update(CompareMsg::Escape, &self.snap.mine);
                 }
                 self.drag.update(DragMsg::Cancel);
+                self.menu = None;
                 self.editing = None;
                 self.confirm = None;
             }
@@ -715,8 +742,36 @@ impl State {
         }
     }
 
+    /// Whether the screen still has a row for `item`.
+    fn has_row(&self, item: OrgItem) -> bool {
+        let snap = &self.snap;
+        match item {
+            OrgItem::Group(id) => self.group(id).is_some(),
+            OrgItem::Category(id) => self.category(id).is_some(),
+            OrgItem::Feed(id) => snap.groups.iter().any(|g| g.feeds.iter().any(|f| f.id == id)),
+            OrgItem::Term(id) => {
+                snap.unsorted.iter().chain(&snap.ignored).chain(snap.terms.values().flatten()).any(|t| t.id == id)
+            }
+        }
+    }
+
+    /// Whether a row's "Move to…" menu would offer anything, without building it: what
+    /// [`State::dests`] leaves empty. `group` is a category's own group.
+    fn has_dests(&self, item: OrgItem, group: Option<GroupId>) -> bool {
+        let snap = &self.snap;
+        match item {
+            OrgItem::Group(_) => snap.groups.len() > 1,
+            // Out of its group, into one, or reordered among two or more.
+            OrgItem::Category(_) => group.is_some() || !snap.groups.is_empty() || snap.ungrouped.len() > 1,
+            // A feed row is in a group, so Ungrouped is always offered; a term always has
+            // Unsorted or Ignored.
+            OrgItem::Feed(_) | OrgItem::Term(_) => true,
+        }
+    }
+
     /// Where a row's "Move to…" menu can send it, leaving out where it already is.
     fn dests(&self, item: OrgItem) -> Vec<Dest> {
+        count_menu();
         match item {
             OrgItem::Group(id) => {
                 let mut out: Vec<Dest> = self
@@ -772,6 +827,7 @@ impl State {
 
     /// Where a term's "Move to…" menu can send it from `place`.
     fn term_dests(&self, place: TermPlace) -> Vec<Dest> {
+        count_menu();
         let mut out: Vec<Dest> = self
             .categories()
             .filter(|c| place != TermPlace::Category(c.category.id))
@@ -889,18 +945,27 @@ impl State {
         button(label).padding([0.0, SPACE[0]]).style(style::row).on_press(Msg::StartRename(item)).into()
     }
 
-    /// The row's "Move to…" menu (the keyboard way to do what dragging does).
-    fn move_to(&self, item: OrgItem, dests: Vec<Dest>) -> Element<'_, Msg> {
-        if dests.is_empty() {
+    /// The row's "Move to…" button (the keyboard way to do what dragging does); nothing when
+    /// the row has nowhere to go.
+    fn move_to(&self, item: OrgItem, available: bool) -> Element<'_, Msg> {
+        if !available {
             return Space::new().into();
         }
-        pick_list(dests, None::<Dest>, move |d| Msg::MoveTo(item, d))
-            .placeholder("Move to…")
-            .text_size(SIZE_SMALL)
-            .padding([2.0, SPACE[1]])
-            .style(style::pick_list)
-            .menu_style(style::menu)
-            .into()
+        style::menu_button("Move to…", self.menu == Some(item), Msg::Menu(item))
+    }
+
+    /// The open "Move to…" menu under its row: only the open row builds its list. `place` is
+    /// where a term row sits.
+    fn move_menu(&self, item: OrgItem, place: Option<TermPlace>) -> Option<Element<'_, Msg>> {
+        if self.menu != Some(item) {
+            return None;
+        }
+        let dests = match place {
+            Some(p) => self.term_dests(p),
+            None => self.dests(item),
+        };
+        let entries = dests.into_iter().map(|d| style::menu_entry(d.1.clone(), false, Msg::MoveTo(item, d))).collect();
+        Some(container(style::menu_list(entries)).width(Fill).align_x(Right).into())
     }
 
     fn confirm_row(&self) -> Element<'_, Msg> {
@@ -920,12 +985,12 @@ impl State {
         let heading = row![
             self.grip(item, &g.group.name, self.name(item, &g.group.name, true)),
             Space::new().width(Fill),
-            self.move_to(item, self.dests(item)),
+            self.move_to(item, self.has_dests(item, None)),
             style::icon_button(Icon::Close, "Delete group", SIZE_SMALL, Some(Msg::AskDelete(Confirm::Group(id)))),
         ]
         .spacing(SPACE[1])
         .align_y(Center);
-        let mut block = column![heading].spacing(SPACE[0]);
+        let mut block = column![heading].spacing(SPACE[0]).push(self.move_menu(item, None));
         if self.confirm == Some(Confirm::Group(id)) {
             block = block.push(self.confirm_row());
         }
@@ -1030,9 +1095,10 @@ impl State {
         line = line
             .push(Space::new().width(Fill))
             .push(terms)
-            .push(self.move_to(item, self.dests(item)))
+            .push(self.move_to(item, self.has_dests(item, c.group_id)))
             .push(style::icon_button(Icon::More, "Merge, delete…", SIZE_SMALL, Some(Msg::Actions(id))));
-        let mut col = column![container(line).padding(iced::padding::left(INDENT).top(2.0).bottom(2.0))];
+        let mut col = column![container(line).padding(iced::padding::left(INDENT).top(2.0).bottom(2.0))]
+            .push(self.move_menu(item, None));
         if let Some(d) = default_line(c) {
             col = col.push(
                 container(text(d).size(SIZE_SMALL).style(style::muted)).padding(iced::padding::left(INDENT + SPACE[1])),
@@ -1055,18 +1121,18 @@ impl State {
         let name = row![icon(Icon::Rss).size(SIZE_SMALL).style(style::muted), text(&f.title).size(SIZE_BODY)]
             .spacing(SPACE[1])
             .align_y(Center);
-        container(
+        let line = container(
             row![
                 self.grip(item, &f.title, name),
                 Space::new().width(Fill),
-                self.move_to(item, self.dests(item)),
+                self.move_to(item, self.has_dests(item, None)),
                 style::quiet_button(None, "Remove from group", style::quiet, Some(Msg::RemoveFeed(f.id))),
             ]
             .spacing(SPACE[1])
             .align_y(Center),
         )
-        .padding(iced::padding::left(INDENT).top(2.0).bottom(2.0))
-        .into()
+        .padding(iced::padding::left(INDENT).top(2.0).bottom(2.0));
+        column![line].push(self.move_menu(item, None)).into()
     }
 
     /// "Add feed...": the feeds in no group; hidden when there are none.
@@ -1142,18 +1208,13 @@ impl State {
         } else {
             style::quiet_button(None, "Ignore", style::quiet, Some(Msg::Ignore(t.id, true)))
         };
-        container(
-            row![
-                self.grip(item, &t.name, name),
-                Space::new().width(Fill),
-                action,
-                self.move_to(item, self.term_dests(place))
-            ]
-            .spacing(SPACE[1])
-            .align_y(Center),
+        let line = container(
+            row![self.grip(item, &t.name, name), Space::new().width(Fill), action, self.move_to(item, true)]
+                .spacing(SPACE[1])
+                .align_y(Center),
         )
-        .padding(iced::padding::left(indent).top(2.0).bottom(2.0))
-        .into()
+        .padding(iced::padding::left(indent).top(2.0).bottom(2.0));
+        column![line].push(self.move_menu(item, Some(place))).into()
     }
 
     fn view_unsorted(&self, kind: Option<OrgItem>) -> Element<'_, Msg> {
@@ -1693,6 +1754,126 @@ mod tests {
         send(&mut st, Msg::NewGroup);
         assert_eq!(st.handle(Msg::NewCategory), Effect::Focus);
         assert_eq!(st.editing, Some(Editing::NewCategory(String::new())));
+    }
+
+    /// 2,000 categories in four groups, 100 ungrouped and 500 unsorted terms, all shown.
+    fn big_state() -> State {
+        let mut st = state();
+        let category = |id: i64, group: Option<GroupId>| CategoryNode {
+            category: juttusihti_core::categories::Category { id, name: format!("Category {id}") },
+            group_id: group,
+            term_count: 0,
+            default_for: vec![],
+            hidden: false,
+        };
+        let groups = (1..=4)
+            .map(|g| GroupNode {
+                group: Group { id: g, name: format!("Group {g}") },
+                categories: (0..500).map(|i| category(g * 1000 + i, Some(g))).collect(),
+                feeds: vec![],
+            })
+            .collect();
+        let term = |id: i64| TermRow { id, name: format!("term {id}"), feed_title: "Feed".into() };
+        st.snap = Snapshot {
+            groups,
+            ungrouped: (0..100).map(|i| category(90_000 + i, None)).collect(),
+            unsorted: (0..500).map(|i| term(100_000 + i)).collect(),
+            ..Snapshot::default()
+        };
+        st.loaded = true;
+        st.show_all_unsorted = true;
+        st
+    }
+
+    fn menus_built_by_view(st: &State) -> usize {
+        MENUS_BUILT.with(|c| c.set(0));
+        drop(st.view());
+        MENUS_BUILT.with(|c| c.get())
+    }
+
+    #[test]
+    fn closed_rows_build_no_move_to_lists() {
+        let mut st = big_state();
+        assert_eq!(menus_built_by_view(&st), 0);
+        for item in [OrgItem::Category(2000), OrgItem::Term(100_499), OrgItem::Group(3)] {
+            send(&mut st, Msg::Menu(item));
+            assert_eq!(st.menu, Some(item));
+            assert_eq!(menus_built_by_view(&st), 1, "only the open row builds its list");
+        }
+    }
+
+    #[test]
+    fn one_move_to_menu_opens_at_a_time() {
+        let mut st = big_state();
+        let (a, b) = (OrgItem::Category(1000), OrgItem::Term(100_000));
+        send(&mut st, Msg::Menu(a));
+        send(&mut st, Msg::Menu(b));
+        assert_eq!(st.menu, Some(b), "opening another closes the first");
+        send(&mut st, Msg::Menu(b));
+        assert_eq!(st.menu, None, "pressing again closes it");
+        send(&mut st, Msg::Menu(a));
+        send(&mut st, Msg::Escape);
+        assert_eq!(st.menu, None, "Esc closes it");
+        send(&mut st, Msg::Menu(a));
+        let _ = st.handle(Msg::Drag(DragMsg::Press(b, "x".into(), Point::new(0.0, 0.0))));
+        assert_eq!(st.menu, None, "dragging closes it");
+    }
+
+    #[test]
+    fn choosing_a_move_to_entry_moves_and_closes_the_menu() {
+        let mut st = state();
+        let (ai, tech) = with(&st, |s| (s.create_category("AI").unwrap(), s.create_group("Tech").unwrap()));
+        reload(&mut st);
+        send(&mut st, Msg::Menu(OrgItem::Category(ai)));
+        let to_tech = st.dests(OrgItem::Category(ai)).into_iter().find(|d| d.1 == "Tech").unwrap();
+        let by_menu = st.handle(Msg::MoveTo(OrgItem::Category(ai), to_tech));
+        assert_eq!(st.menu, None, "choosing closes it");
+        let by_drag = drag_op(&mut st, OrgItem::Category(ai), OrgTarget::GroupSlot(Some(tech), 0));
+        assert_eq!(by_drag, Some(Op::MoveCategory(ai, Some(tech), 0)));
+        assert!(matches!(by_menu, Effect::Run(op) if Some(&op) == by_drag.as_ref()));
+    }
+
+    #[test]
+    fn the_menu_closes_when_its_row_is_gone() {
+        let mut st = state();
+        let (ai, _) = with(&st, |s| (s.create_category("AI").unwrap(), s.create_category("Space").unwrap()));
+        reload(&mut st);
+        send(&mut st, Msg::Menu(OrgItem::Category(ai)));
+        reload(&mut st);
+        assert_eq!(st.menu, Some(OrgItem::Category(ai)), "a reload keeps it while the row is there");
+        with(&st, |s| s.delete_category(ai)).unwrap();
+        reload(&mut st);
+        assert_eq!(st.menu, None);
+    }
+
+    #[test]
+    fn move_to_shows_exactly_when_its_menu_would_offer_something() {
+        let check = |st: &State| {
+            let items = st
+                .snap
+                .groups
+                .iter()
+                .map(|g| (OrgItem::Group(g.group.id), None))
+                .chain(st.categories().map(|c| (OrgItem::Category(c.category.id), c.group_id)));
+            for (item, group) in items {
+                assert_eq!(st.has_dests(item, group), !st.dests(item).is_empty(), "{item:?}");
+            }
+        };
+        let mut st = state();
+        let ai = with(&st, |s| s.create_category("AI")).unwrap();
+        reload(&mut st);
+        check(&st);
+        let space = with(&st, |s| s.create_category("Space")).unwrap();
+        reload(&mut st);
+        check(&st);
+        let tech = with(&st, |s| s.create_group("Tech")).unwrap();
+        with(&st, |s| s.move_category(ai, Some(tech), 0)).unwrap();
+        reload(&mut st);
+        check(&st);
+        with(&st, |s| s.move_category(space, Some(tech), 1)).unwrap();
+        with(&st, |s| s.create_group("Science")).unwrap();
+        reload(&mut st);
+        check(&st);
     }
 
     #[test]

@@ -377,6 +377,53 @@ pub fn pick_list(theme: &Theme, status: pl::Status) -> pl::Style {
     }
 }
 
+/// A drop-down button whose menu opens inline (see [`menu_button`]): looks like a closed
+/// [`pick_list`], with the accent border while its menu is open.
+pub fn drop_down(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let t = tokens(theme);
+        let edge = match status {
+            _ if open => t.accent,
+            button::Status::Hovered | button::Status::Pressed => t.muted,
+            button::Status::Active | button::Status::Disabled => t.line,
+        };
+        base(t.text, fill(t.pane), border::rounded(RADIUS).width(1.0).color(edge))
+    }
+}
+
+/// The tallest an inline menu gets before its entries scroll.
+pub const MENU_HEIGHT: f32 = 280.0;
+
+/// A small drop-down button that opens or closes its row's inline menu ([`menu_list`]).
+pub fn menu_button<'a, M: Clone + 'a>(label: impl text::IntoFragment<'a>, open: bool, on_press: M) -> Element<'a, M> {
+    let content =
+        iced::widget::row![text(label).size(SIZE_SMALL), icons::icon(Icon::ChevronDown).size(SIZE_SMALL).style(muted),]
+            .spacing(SPACE[0])
+            .align_y(Center);
+    button::Button::new(content).padding([2.0, SPACE[1]]).style(drop_down(open)).on_press(on_press).into()
+}
+
+/// One entry of an inline menu; the `current` one is marked with a check.
+pub fn menu_entry<'a, M: Clone + 'a>(label: impl text::IntoFragment<'a>, current: bool, on_press: M) -> Element<'a, M> {
+    let label = text(label).size(SIZE_SMALL);
+    let mut content =
+        iced::widget::row![if current { label.font(SEMIBOLD) } else { label }].spacing(SPACE[0]).align_y(Center);
+    if current {
+        content = content.push(icons::icon(Icon::Check).size(SIZE_SMALL).style(accent));
+    }
+    button::Button::new(content).width(Fill).padding([SPACE[0], SPACE[1]]).style(row).on_press(on_press).into()
+}
+
+/// An inline menu under its row: the entries on a popover surface, scrolling past [`MENU_HEIGHT`].
+pub fn menu_list<'a, M: 'a>(entries: Vec<Element<'a, M>>) -> Element<'a, M> {
+    let entries = iced::widget::Column::with_children(entries).spacing(1);
+    let list = iced::widget::scrollable(container(entries).padding(iced::padding::right(SPACE[1])));
+    container(list).padding(SPACE[0]).width(MENU_WIDTH).max_height(MENU_HEIGHT).style(popover).into()
+}
+
+/// The width of an inline menu.
+const MENU_WIDTH: f32 = 320.0;
+
 /// The open menu of a [`pick_list`]: popover surface, the hovered entry on the selection colour.
 pub fn menu(theme: &Theme) -> menu::Style {
     let t = tokens(theme);
