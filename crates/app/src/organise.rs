@@ -11,12 +11,15 @@ use iced::{Center, Element, Fill, Point, Right, Subscription, Task as Cmd, event
 use juttusihti_core::FeedId;
 use juttusihti_core::categories::{CategoryId, CategoryNode, Group, GroupFeed, GroupId, GroupNode, TermId, TermRow};
 use juttusihti_core::category_compare::{CompareDraft, Mine, report_text};
-use juttusihti_core::category_limits::{Detail, Fill as Room};
+use juttusihti_core::category_history::{HistoryEntry, undo_text};
+use juttusihti_core::category_limits::{Detail, Fill as Room, GroupFill};
+use juttusihti_core::category_simplify::{DraftGroup, DraftTarget, SimplifyDraft, simplify_text};
 use juttusihti_core::pricing::Catalog;
 use juttusihti_core::store::Store;
 
 use crate::db::Db;
 use crate::drag::{self, DragMsg, DragState};
+use crate::format;
 use crate::icons::{Icon, icon};
 use crate::organise_compare::{self as ai, Compare, CompareMsg, ComparePlan, Outcome, Panel};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
@@ -131,6 +134,15 @@ enum Editing {
     NewCategory(String),
     Group(GroupId, String),
     Category(CategoryId, String),
+    /// A group's own limit, as typed; empty means "use the detail level".
+    Limit(GroupId, String),
+}
+
+/// "Merge into one category…" waiting for confirmation, with the name typed so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Merging {
+    group: GroupId,
+    name: String,
 }
 
 /// Everything the screen shows, loaded in one call.
@@ -150,16 +162,25 @@ pub struct Snapshot {
     /// Your categories with their terms, as the comparison sees them (loaded only while one
     /// is pending).
     pub(crate) mine: Vec<Mine>,
-    /// How full the groups are and the detail level, for the comparison (loaded only while one is pending).
-    fill: Room,
-    detail: Detail,
+    /// How full the groups are, and the detail level.
+    pub(crate) fill: Room,
+    pub(crate) detail: Detail,
+    /// The newest merges first, for History.
+    pub(crate) history: Vec<HistoryEntry>,
+    /// Distinct articles of the group "Merge into one category…" is asked for.
+    merge_articles: Option<(GroupId, u64)>,
     /// The AI comparison waiting for Apply or Cancel.
     pending: Option<Box<(i64, CompareDraft)>>,
     /// Names of the terms the comparison may show (loaded only while one is pending).
     compare_terms: HashMap<TermId, TermRow>,
 }
 
-fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Result<Box<Snapshot>> {
+/// `merging`: the group whose distinct article count the Merge into one question needs.
+fn snapshot(
+    s: &Store,
+    expanded: &BTreeSet<CategoryId>,
+    merging: Option<GroupId>,
+) -> juttusihti_core::Result<Box<Snapshot>> {
     let tree = s.category_tree()?;
     let counts = s.category_counts(juttusihti_core::store::ListFilter::default())?.categories.into_iter().collect();
     let mut terms = HashMap::new();
@@ -169,17 +190,25 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
     let unsorted = s.unsorted_terms()?;
     let pending = s.pending_compare_draft()?;
     // Names for exactly the terms the pending draft holds, and yours to compare them with.
-    let (compare_terms, mine, fill, detail) = match &pending {
+    let (compare_terms, mine) = match &pending {
         Some((_, d)) => {
             let ids: Vec<TermId> = d.proposal.categories.iter().flat_map(|c| c.terms.iter().copied()).collect();
-            (
-                s.term_rows(&ids)?.into_iter().map(|t| (t.id, t)).collect(),
-                s.compare_mine()?,
-                s.fill()?,
-                s.category_detail()?,
-            )
+            (s.term_rows(&ids)?.into_iter().map(|t| (t.id, t)).collect(), s.compare_mine()?)
         }
-        None => (HashMap::new(), Vec::new(), Room::empty(Detail::Detailed), Detail::Detailed),
+        None => (HashMap::new(), Vec::new()),
+    };
+    let merge_articles = match merging.and_then(|g| tree.groups.iter().find(|n| n.group.id == g)) {
+        Some(g) => {
+            let members = g.categories.iter().map(|c| c.category.id).collect();
+            let target = DraftTarget { name: g.group.name.clone(), members, ticked: true };
+            let draft = SimplifyDraft {
+                groups: vec![DraftGroup { group: Some(g.group.id), targets: vec![target], ..Default::default() }],
+            };
+            let articles =
+                s.simplify_preview(&draft)?.first().and_then(|p| p.targets.first()).map_or(0, |t| t.articles);
+            Some((g.group.id, articles))
+        }
+        None => None,
     };
     Ok(Box::new(Snapshot {
         groups: tree.groups,
@@ -190,8 +219,10 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
         unsorted,
         ignored: s.ignored_terms()?,
         mine,
-        fill,
-        detail,
+        fill: s.fill()?,
+        detail: s.category_detail()?,
+        history: s.history()?,
+        merge_articles,
         pending: pending.map(Box::new),
         compare_terms,
     }))
@@ -214,9 +245,21 @@ pub enum Op {
     Ignore(TermId, bool),
     ApproveDraft(i64, Box<CompareDraft>),
     DiscardDraft(i64),
+    SetDetail(Detail),
+    SetGroupLimit(GroupId, Option<u32>),
+    MergeGroupIntoOne(GroupId, String),
+    Undo(i64),
 }
 
 impl Op {
+    /// Runs the work and says what to show: its text, or the prompt of a group that is full.
+    fn run(self, s: &mut Store) -> Msg {
+        match self.apply(s) {
+            Err(e @ juttusihti_core::Error::GroupFull { group, .. }) => Msg::Full(group, e.to_string()),
+            r => Msg::Done(r.map_err(|e| e.to_string())),
+        }
+    }
+
     /// Runs the work; the text is shown on the screen (empty: nothing to say).
     fn apply(self, s: &mut Store) -> juttusihti_core::Result<String> {
         match self {
@@ -248,6 +291,10 @@ impl Op {
             Op::Ignore(id, ignored) => s.set_term_ignored(id, ignored).map(|_| String::new()),
             Op::ApproveDraft(id, draft) => s.apply_compare_draft(id, &draft).map(|r| report_text(&r)),
             Op::DiscardDraft(id) => s.discard_compare_draft(id).map(|_| String::new()),
+            Op::SetDetail(detail) => s.set_category_detail(detail).map(|_| String::new()),
+            Op::SetGroupLimit(id, limit) => s.set_group_limit(id, limit).map(|_| String::new()),
+            Op::MergeGroupIntoOne(id, name) => s.merge_group_into_one(id, &name).map(|r| simplify_text(&r)),
+            Op::Undo(id) => s.undo(id).map(|r| undo_text(&r)),
         }
     }
 }
@@ -314,6 +361,27 @@ pub enum Msg {
     Compare(CompareMsg),
     /// A draft save returned.
     DraftSaved(Result<(), String>),
+    /// The header's detail level.
+    Detail(Detail),
+    /// Opens or closes a group's ⋯ menu (one menu is open at a time, with "Move to…").
+    GroupMenu(GroupId),
+    /// "Limit for this group…": the field holds the group's own limit.
+    StartLimit(GroupId),
+    EditLimit(String),
+    SaveLimit,
+    /// "Raise the limit" on a full group's prompt: the field holds its limit now.
+    RaiseLimit(GroupId),
+    AskMergeIntoOne(GroupId),
+    EditMergeName(String),
+    ConfirmMergeIntoOne,
+    CancelMerge,
+    ToggleHistory,
+    Undo(i64),
+    /// A move was refused because the group is full, with the refusal's text.
+    Full(Option<GroupId>, String),
+    /// "Simplify…" on these groups (`None`: Ungrouped).
+    #[cfg_attr(not(test), expect(dead_code, reason = "Simplify's consent panel (next) reads the groups"))]
+    SimplifyGroups(Vec<Option<GroupId>>),
 }
 
 pub(crate) const NAME_ID: &str = "organise-name";
@@ -331,6 +399,13 @@ pub struct State {
     drag: DragState<OrgItem, OrgTarget>,
     /// The row whose "Move to…" menu is open; only its list is built.
     menu: Option<OrgItem>,
+    /// The group whose ⋯ menu is open; never open together with `menu`.
+    group_menu: Option<GroupId>,
+    /// "Merge into one category…" waiting for confirmation.
+    merging: Option<Merging>,
+    /// The group a move was refused for, with the refusal (Simplify… or Raise the limit).
+    full: Option<(Option<GroupId>, String)>,
+    show_history: bool,
     editing: Option<Editing>,
     actions: Option<CategoryId>,
     merge_target: Option<Target>,
@@ -358,6 +433,10 @@ impl State {
             show_all_unsorted: false,
             drag: DragState::default(),
             menu: None,
+            group_menu: None,
+            merging: None,
+            full: None,
+            show_history: false,
             editing: None,
             actions: None,
             merge_target: None,
@@ -374,23 +453,26 @@ impl State {
     pub fn load(&self) -> Cmd<Msg> {
         let db = self.db.clone();
         let expanded = self.expanded.clone();
-        Cmd::perform(async move { db.call(move |s| snapshot(s, &expanded)).await }, Msg::Loaded)
+        let merging = self.merging.as_ref().map(|m| m.group);
+        Cmd::perform(async move { db.call(move |s| snapshot(s, &expanded, merging)).await }, Msg::Loaded)
+    }
+
+    /// Runs `op` on the store; a full group comes back as [`Msg::Full`], anything else as
+    /// [`Msg::Done`].
+    fn run(&self, op: Op) -> Cmd<Msg> {
+        let db = self.db.clone();
+        Cmd::perform(async move { db.call(move |s| Ok::<_, String>(op.run(s))).await }, |r| {
+            r.unwrap_or_else(|e| Msg::Done(Err(e)))
+        })
     }
 
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match self.handle(msg) {
             Effect::None => Cmd::none(),
             Effect::Load => self.load(),
-            Effect::Run(op) => {
-                let db = self.db.clone();
-                Cmd::perform(async move { db.call(move |s| op.apply(s)).await }, Msg::Done)
-            }
+            Effect::Run(op) => self.run(op),
             Effect::RunAndFocus(op) => {
-                let db = self.db.clone();
-                Cmd::batch([
-                    Cmd::perform(async move { db.call(move |s| op.apply(s)).await }, Msg::Done),
-                    operation::focus(NAME_ID).chain(operation::select_all(NAME_ID)),
-                ])
+                Cmd::batch([self.run(op), operation::focus(NAME_ID).chain(operation::select_all(NAME_ID))])
             }
             Effect::Focus => operation::focus(NAME_ID).chain(operation::select_all(NAME_ID)),
             Effect::Plan(generation) => {
@@ -428,7 +510,11 @@ impl State {
             Subscription::none()
         };
         let naming = self.compare.as_ref().is_some_and(|c| c.editing() || c.menu_open());
-        let open = self.menu.is_some() || self.editing.is_some() || self.confirm.is_some();
+        let open = self.menu.is_some()
+            || self.group_menu.is_some()
+            || self.merging.is_some()
+            || self.editing.is_some()
+            || self.confirm.is_some();
         let escape = if naming || dragging || open {
             event::listen_with(|e, _status, _window| match e {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -482,6 +568,12 @@ impl State {
                 if self.menu.is_some_and(|item| !self.has_row(item)) {
                     self.menu = None;
                 }
+                if self.group_menu.is_some_and(|g| self.group(g).is_none()) {
+                    self.group_menu = None;
+                }
+                if self.merging.as_ref().is_some_and(|m| self.group(m.group).is_none()) {
+                    self.merging = None;
+                }
             }
             Msg::Loaded(Err(e)) => self.message = Some(Err(e)),
             Msg::Done(r) => {
@@ -491,15 +583,24 @@ impl State {
                 {
                     d.reopen();
                 }
+                self.full = None;
                 self.message = match r {
                     Ok(m) if m.is_empty() => None,
                     r => Some(r),
                 };
                 return Effect::Load;
             }
+            // The comparison shows its own refusals and stays open for another try.
+            Msg::Full(_, e) if self.compare.is_some() => return self.handle(Msg::Done(Err(e))),
+            Msg::Full(group, e) => {
+                self.message = None;
+                self.full = Some((group, e));
+                return Effect::Load;
+            }
             Msg::Drag(m) => {
                 if matches!(m, DragMsg::Press(..)) {
                     self.menu = None;
+                    self.group_menu = None;
                 }
                 if let Some((item, target)) = self.drag.update(m) {
                     return self.drop_op(item, target).map_or(Effect::None, Effect::Run);
@@ -509,7 +610,10 @@ impl State {
                 self.menu = None;
                 return self.drop_op(item, target).map_or(Effect::None, Effect::Run);
             }
-            Msg::Menu(item) => self.menu = if self.menu == Some(item) { None } else { Some(item) },
+            Msg::Menu(item) => {
+                self.group_menu = None;
+                self.menu = if self.menu == Some(item) { None } else { Some(item) };
+            }
             Msg::AddFeed(group, feed) => return Effect::Run(Op::SetFeedGroup(feed, Some(group))),
             Msg::RemoveFeed(feed) => return Effect::Run(Op::SetFeedGroup(feed, None)),
             Msg::ToggleTerms(id) => {
@@ -545,6 +649,9 @@ impl State {
                 }
                 self.drag.update(DragMsg::Cancel);
                 self.menu = None;
+                self.group_menu = None;
+                self.merging = None;
+                self.full = None;
                 self.editing = None;
                 self.confirm = None;
             }
@@ -584,8 +691,100 @@ impl State {
             | Msg::Suggested(_)
             | Msg::Compare(_)
             | Msg::DraftSaved(_) => return self.handle_ai(msg),
+            Msg::Detail(_)
+            | Msg::GroupMenu(_)
+            | Msg::StartLimit(_)
+            | Msg::EditLimit(_)
+            | Msg::SaveLimit
+            | Msg::RaiseLimit(_)
+            | Msg::AskMergeIntoOne(_)
+            | Msg::EditMergeName(_)
+            | Msg::ConfirmMergeIntoOne
+            | Msg::CancelMerge
+            | Msg::ToggleHistory
+            | Msg::Undo(_)
+            | Msg::SimplifyGroups(_) => return self.handle_limits(msg),
         }
         Effect::None
+    }
+
+    /// The detail level, group limits, Merge into one and History.
+    fn handle_limits(&mut self, msg: Msg) -> Effect {
+        match msg {
+            Msg::Detail(detail) => return Effect::Run(Op::SetDetail(detail)),
+            Msg::GroupMenu(g) => {
+                self.menu = None;
+                self.group_menu = if self.group_menu == Some(g) { None } else { Some(g) };
+            }
+            Msg::StartLimit(g) => {
+                self.group_menu = None;
+                let own = self.snap.fill.of(Some(g)).own_limit;
+                return self.open_field(Some(Editing::Limit(g, own.map(|l| l.to_string()).unwrap_or_default())));
+            }
+            Msg::RaiseLimit(g) => {
+                let now = self.snap.fill.of(Some(g)).limit;
+                return self.open_field(Some(Editing::Limit(g, now.to_string())));
+            }
+            Msg::EditLimit(typed) => {
+                if let Some(Editing::Limit(_, n)) = &mut self.editing {
+                    *n = typed;
+                }
+            }
+            Msg::SaveLimit => {
+                let Some(Editing::Limit(g, typed)) = &self.editing else { return Effect::None };
+                let Some(limit) = parse_limit(typed) else {
+                    self.message = Some(Err("The limit is a number from 1 to 50.".into()));
+                    return Effect::None;
+                };
+                let g = *g;
+                self.editing = None;
+                return Effect::Run(Op::SetGroupLimit(g, limit));
+            }
+            Msg::AskMergeIntoOne(g) => {
+                let Some(name) = self.group(g).map(|n| n.group.name.clone()) else { return Effect::None };
+                self.group_menu = None;
+                self.merging = Some(Merging { group: g, name });
+                // The question's article count comes with the load.
+                return Effect::Load;
+            }
+            Msg::EditMergeName(typed) => {
+                if let Some(m) = &mut self.merging {
+                    m.name = typed;
+                }
+            }
+            Msg::ConfirmMergeIntoOne => {
+                if self.merging.as_ref().is_none_or(|m| m.name.trim().is_empty()) {
+                    return Effect::None;
+                }
+                let m = self.merging.take().expect("checked above");
+                return Effect::Run(Op::MergeGroupIntoOne(m.group, m.name.trim().to_string()));
+            }
+            Msg::CancelMerge => self.merging = None,
+            Msg::ToggleHistory => self.show_history = !self.show_history,
+            Msg::Undo(id) => return Effect::Run(Op::Undo(id)),
+            // Simplify opens its consent panel (Task 8).
+            _ => {}
+        }
+        Effect::None
+    }
+
+    /// The Merge into one question for the group asked about, with the name typed so far.
+    fn merge_text(&self) -> Option<String> {
+        let m = self.merging.as_ref()?;
+        let g = self.group(m.group)?;
+        let articles = self.snap.merge_articles.filter(|(id, _)| *id == m.group).map(|(_, n)| n);
+        Some(merge_question(g.categories.len(), &g.group.name, m.name.trim(), articles))
+    }
+
+    /// The header line when groups are over their limit, and what "Simplify all…" sends.
+    fn over_header(&self) -> Option<(String, Msg)> {
+        let over = self.snap.fill.over_groups();
+        let line = match over.len() {
+            0 => return None,
+            1 => "1 group is over its limit".to_string(),
+            n => format!("{n} groups are over their limit"),
+        };
+        Some((line, Msg::SimplifyGroups(over)))
     }
 
     /// The AI comparison messages: consent panel, run and comparison.
@@ -898,10 +1097,14 @@ impl State {
         if !self.snap.ignored.is_empty() || matches!(kind, Some(OrgItem::Term(_))) {
             body = body.push(self.view_ignored(kind));
         }
+        body = body.push(self.view_history());
 
+        let levels = [(Detail::Simple, "Simple"), (Detail::Balanced, "Balanced"), (Detail::Detailed, "Detailed")];
         let header = row![
             style::title("Categories"),
             Space::new().width(Fill),
+            style::note("Detail:"),
+            style::segmented(levels, self.snap.detail, Msg::Detail),
             style::quiet_button(
                 Some(Icon::Sparkles),
                 "Compare with AI",
@@ -909,10 +1112,24 @@ impl State {
                 (self.suggest.is_none() && self.loaded).then_some(Msg::Suggest),
             ),
         ]
+        .spacing(SPACE[1])
         .align_y(Center);
         let mut page = column![header].spacing(SPACE[3]).max_width(720.0);
+        if let Some((line, simplify)) = self.over_header() {
+            page = page.push(
+                row![
+                    text(line).size(SIZE_SMALL).style(style::danger),
+                    style::quiet_button(None, "Simplify all…", style::quiet, Some(simplify)),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            );
+        }
         if let Some(panel) = &self.suggest {
             page = page.push(ai::view_panel(panel));
+        }
+        if let Some(full) = self.view_full() {
+            page = page.push(full);
         }
         if let Some(m) = &self.message {
             page = page.push(style::message(m));
@@ -996,17 +1213,26 @@ impl State {
     fn view_group<'a>(&'a self, g: &'a GroupNode, kind: Option<OrgItem>) -> Element<'a, Msg> {
         let id = g.group.id;
         let item = OrgItem::Group(id);
-        let heading = row![
-            self.grip(item, &g.group.name, self.name(item, &g.group.name, true)),
-            Space::new().width(Fill),
-            self.move_to(item, self.has_dests(item, None)),
-            style::icon_button(Icon::Close, "Delete group", SIZE_SMALL, Some(Msg::AskDelete(Confirm::Group(id)))),
-        ]
-        .spacing(SPACE[1])
-        .align_y(Center);
-        let mut block = column![heading].spacing(SPACE[0]).push(self.move_menu(item, None));
+        let heading = row![self.grip(item, &g.group.name, self.name(item, &g.group.name, true))]
+            .push(self.fill_label(Some(id)))
+            .push(Space::new().width(Fill))
+            .push(self.move_to(item, self.has_dests(item, None)))
+            .push(style::menu_button("⋯", self.group_menu == Some(id), Msg::GroupMenu(id)))
+            .push(style::icon_button(Icon::Close, "Delete group", SIZE_SMALL, Some(Msg::AskDelete(Confirm::Group(id)))))
+            .spacing(SPACE[1])
+            .align_y(Center);
+        let mut block =
+            column![heading].spacing(SPACE[0]).push(self.move_menu(item, None)).push(self.group_menu_list(g));
         if self.confirm == Some(Confirm::Group(id)) {
             block = block.push(self.confirm_row());
+        }
+        if let Some(Editing::Limit(g, typed)) = &self.editing
+            && *g == id
+        {
+            block = block.push(self.limit_field(typed));
+        }
+        if self.merging.as_ref().is_some_and(|m| m.group == id) {
+            block = block.push(self.merge_row());
         }
         block = block.push(self.view_members(Some(id), &g.categories, !g.feeds.is_empty(), kind));
         for f in &g.feeds {
@@ -1046,7 +1272,8 @@ impl State {
 
     fn view_ungrouped(&self, kind: Option<OrgItem>) -> Element<'_, Msg> {
         let cats = &self.snap.ungrouped;
-        let block = column![style::heading("Ungrouped"), self.view_members(None, cats, false, kind)].spacing(SPACE[0]);
+        let heading = row![style::heading("Ungrouped"), self.fill_label(None)].spacing(SPACE[1]).align_y(Center);
+        let block = column![heading, self.view_members(None, cats, false, kind)].spacing(SPACE[0]);
         match kind {
             // Above Ungrouped is after the last group.
             Some(OrgItem::Group(_)) => self.slot(block, OrgTarget::GroupSlot(None, 0)),
@@ -1054,6 +1281,134 @@ impl State {
             Some(OrgItem::Feed(_)) => self.zone(block, OrgTarget::GroupSlot(None, 0)),
             _ => block.into(),
         }
+    }
+
+    /// A heading's count against its limit, in the attention colour with "Simplify…" when over.
+    fn fill_label(&self, group: Option<GroupId>) -> Element<'_, Msg> {
+        let f = self.snap.fill.of(group);
+        let label = text(count_label(&f)).size(SIZE_SMALL).style(if f.over() { style::danger } else { style::muted });
+        let mut line = row![label].spacing(SPACE[1]).align_y(Center);
+        if f.over() {
+            line =
+                line.push(style::quiet_button(None, "Simplify…", style::quiet, Some(Msg::SimplifyGroups(vec![group]))));
+        }
+        line.into()
+    }
+
+    /// The open ⋯ menu under a group's heading.
+    fn group_menu_list(&self, g: &GroupNode) -> Option<Element<'_, Msg>> {
+        let id = g.group.id;
+        if self.group_menu != Some(id) {
+            return None;
+        }
+        let mut entries = vec![style::menu_entry("Simplify with AI…", false, Msg::SimplifyGroups(vec![Some(id)]))];
+        if g.categories.len() > 1 {
+            entries.push(style::menu_entry("Merge into one category…", false, Msg::AskMergeIntoOne(id)));
+        }
+        entries.push(style::menu_entry("Limit for this group…", false, Msg::StartLimit(id)));
+        Some(container(style::menu_list(entries)).width(Fill).align_x(Right).into())
+    }
+
+    /// A group's own limit as typed: Enter or Save saves, Esc cancels.
+    fn limit_field<'a>(&self, typed: &'a str) -> Element<'a, Msg> {
+        let input = text_input("Use the detail level", typed)
+            .id(NAME_ID)
+            .style(style::text_input)
+            .on_input(Msg::EditLimit)
+            .on_submit(Msg::SaveLimit)
+            .size(SIZE_BODY)
+            .padding(SPACE[0])
+            .width(160);
+        let save = button(text("Save").size(SIZE_SMALL).style(style::accent))
+            .padding([0.0, SPACE[0]])
+            .style(style::row)
+            .on_press(Msg::SaveLimit);
+        let hint = format!("1 to 50, or empty to use the detail level ({}).", self.snap.detail.limit());
+        container(row![input, save, style::note(hint)].spacing(SPACE[1]).align_y(Center))
+            .padding(iced::padding::left(INDENT).top(SPACE[0]).bottom(SPACE[0]))
+            .into()
+    }
+
+    /// The Merge into one question, with the name editable.
+    fn merge_row(&self) -> Element<'_, Msg> {
+        let Some(m) = &self.merging else { return Space::new().into() };
+        let ready = !m.name.trim().is_empty();
+        let input = text_input("Category name", &m.name)
+            .style(style::text_input)
+            .on_input(Msg::EditMergeName)
+            .on_submit(Msg::ConfirmMergeIntoOne)
+            .size(SIZE_BODY)
+            .padding(SPACE[0])
+            .width(260);
+        let actions = row![
+            input,
+            style::quiet_button(None, "Merge", style::quiet, ready.then_some(Msg::ConfirmMergeIntoOne)),
+            style::quiet_button(None, "Cancel", style::quiet, Some(Msg::CancelMerge)),
+        ]
+        .spacing(SPACE[1])
+        .align_y(Center);
+        container(column![text(self.merge_text().unwrap_or_default()).size(SIZE_SMALL), actions].spacing(SPACE[1]))
+            .padding(iced::padding::left(INDENT).top(SPACE[0]).bottom(SPACE[1]))
+            .into()
+    }
+
+    /// A refused move's prompt: the refusal, Simplify… and (for a group) Raise the limit.
+    fn view_full(&self) -> Option<Element<'_, Msg>> {
+        let (group, why) = self.full.as_ref()?;
+        let mut line = row![
+            text(why).size(SIZE_SMALL).style(style::danger),
+            style::quiet_button(None, "Simplify…", style::quiet, Some(Msg::SimplifyGroups(vec![*group]))),
+        ]
+        .spacing(SPACE[1])
+        .align_y(Center);
+        if let Some(g) = group {
+            line = line.push(style::quiet_button(None, "Raise the limit", style::quiet, Some(Msg::RaiseLimit(*g))));
+        }
+        Some(line.into())
+    }
+
+    /// History at the bottom, closed by default: the merges newest first, each with Undo.
+    fn view_history(&self) -> Element<'_, Msg> {
+        let toggle = button(
+            row![
+                text("History").size(SIZE_BODY).font(style::SEMIBOLD),
+                icon(if self.show_history { Icon::ChevronDown } else { Icon::ChevronRight }).size(SIZE_SMALL),
+            ]
+            .spacing(SPACE[0])
+            .align_y(Center),
+        )
+        .padding(0)
+        .style(style::row)
+        .on_press(Msg::ToggleHistory);
+        let mut block = column![toggle].spacing(SPACE[0]);
+        if !self.show_history {
+            return block.into();
+        }
+        if self.snap.history.is_empty() {
+            block = block.push(
+                container(text("Nothing merged yet.").size(SIZE_SMALL).style(style::faint))
+                    .padding(iced::padding::left(INDENT)),
+            );
+        }
+        for e in &self.snap.history {
+            let state: Element<'_, Msg> = match e.undone_at {
+                Some(_) => text(entry_state(e)).size(SIZE_SMALL).style(style::faint).into(),
+                None => style::quiet_button(None, entry_state(e), style::quiet, Some(Msg::Undo(e.id))),
+            };
+            block = block.push(
+                container(
+                    row![
+                        text(&e.summary).size(SIZE_SMALL).width(Fill),
+                        style::note(format::full_date(e.created_at)),
+                        state
+                    ]
+                    .spacing(SPACE[2])
+                    .align_y(Center),
+                )
+                .padding(iced::padding::left(INDENT).top(2.0).bottom(2.0)),
+            );
+        }
+        block.into()
     }
 
     fn view_members<'a>(
@@ -1287,6 +1642,37 @@ impl State {
     }
 }
 
+/// A group's count against its limit: "6 / 8".
+fn count_label(f: &GroupFill) -> String {
+    format!("{} / {}", f.count, f.limit)
+}
+
+/// What "Merge into one category…" asks; the article count once it is known.
+fn merge_question(count: usize, group: &str, name: &str, articles: Option<u64>) -> String {
+    let what = if count == 1 { "1 category".to_string() } else { format!("{count} categories") };
+    let articles = match articles {
+        Some(1) => " 1 article.".to_string(),
+        Some(n) => format!(" {n} articles."),
+        None => String::new(),
+    };
+    format!("Merge {what} in {group} into one called {name}?{articles} You can undo this in History.")
+}
+
+/// A history entry's action: "Undo", or "Undone" once it is.
+fn entry_state(e: &HistoryEntry) -> &'static str {
+    if e.undone_at.is_some() { "Undone" } else { "Undo" }
+}
+
+/// A typed group limit: `Some(None)` for empty (use the detail level), `None` when it is not
+/// a number from 1 to 50.
+fn parse_limit(typed: &str) -> Option<Option<u32>> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Some(None);
+    }
+    typed.parse().ok().filter(|l| (1..=50).contains(l)).map(Some)
+}
+
 /// Whether `typed` is a real change of `name`.
 fn renamed(name: &str, typed: &str) -> bool {
     !typed.trim().is_empty() && typed.trim() != name
@@ -1317,6 +1703,9 @@ fn name_input<'a>(placeholder: &'a str, value: &'a str) -> iced::widget::TextInp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use juttusihti_core::category_history::UndoReport;
+    use juttusihti_core::category_limits::GroupFill;
+    use juttusihti_core::category_simplify::SimplifyReport;
     use juttusihti_core::store::Store;
     use juttusihti_core::{NewArticle, NewFeed, NewTerm};
 
@@ -1331,16 +1720,23 @@ mod tests {
     /// Loads what the screen shows, as the runtime would after `load`.
     fn reload(st: &mut State) {
         let expanded = st.expanded.clone();
-        let snap = with(st, |s| snapshot(s, &expanded)).map_err(|e| e.to_string());
+        let merging = st.merging.as_ref().map(|m| m.group);
+        let snap = with(st, |s| snapshot(s, &expanded, merging)).map_err(|e| e.to_string());
         let _ = st.handle(Msg::Loaded(snap));
     }
 
     /// Sends `msg` and runs any store work it asks for synchronously.
     fn send(st: &mut State, msg: Msg) {
-        match st.handle(msg) {
+        let effect = st.handle(msg);
+        perform(st, effect);
+    }
+
+    /// Does what `effect` asks for, as the runtime would.
+    fn perform(st: &mut State, effect: Effect) {
+        match effect {
             Effect::Run(op) | Effect::RunAndFocus(op) => {
-                let r = with(st, |s| op.apply(s)).map_err(|e| e.to_string());
-                let _ = st.handle(Msg::Done(r));
+                let done = with(st, |s| op.run(s));
+                let _ = st.handle(done);
                 reload(st);
             }
             Effect::Load => reload(st),
@@ -2115,6 +2511,18 @@ mod tests {
     }
 
     #[test]
+    fn a_full_group_refusing_apply_reopens_the_comparison() {
+        let mut st = state();
+        let (draft, _, _) = tech_and_space(&mut st);
+        open_compare(&mut st, &draft);
+        assert!(matches!(st.handle(Msg::Compare(CompareMsg::Apply)), Effect::Run(Op::ApproveDraft(..))));
+        let _ = st.handle(Msg::Full(None, "Ungrouped is full (8 of 8)".into()));
+        assert_eq!(st.full, None, "the comparison shows its own refusal");
+        assert_eq!(st.message, Some(Err("Ungrouped is full (8 of 8)".into())));
+        assert!(matches!(st.handle(Msg::Compare(CompareMsg::Apply)), Effect::Run(Op::ApproveDraft(..))));
+    }
+
+    #[test]
     fn apply_waits_while_a_name_is_taken() {
         let mut st = state();
         let (mut draft, _, _) = tech_and_space(&mut st);
@@ -2210,5 +2618,207 @@ mod tests {
         assert!(st.snap.mine.iter().any(|m| m.id == tech && m.hidden));
         compare_msg(&mut st, CompareMsg::ToggleTerms(1));
         let _ = st.view();
+    }
+
+    // ---- detail level, limits, Merge into one, History ----------------------------------------
+
+    /// A group holding these categories, filed while the default level (8) has room.
+    fn group_of(st: &State, name: &str, cats: &[&str]) -> (GroupId, Vec<CategoryId>) {
+        with(st, |s| {
+            let g = s.create_group(name).unwrap();
+            let ids = cats
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let id = s.create_category(c).unwrap();
+                    s.move_category(id, Some(g), i).unwrap();
+                    id
+                })
+                .collect();
+            (g, ids)
+        })
+    }
+
+    #[test]
+    fn detail_control_sets_the_level() {
+        let mut st = state();
+        let (g, _) = group_of(&st, "Sport", &["Hockey"]);
+        reload(&mut st);
+        assert_eq!(st.snap.detail, Detail::Balanced);
+        assert_eq!(st.snap.fill.of(Some(g)).limit, 8);
+        let effect = st.handle(Msg::Detail(Detail::Simple));
+        assert_eq!(effect, Effect::Run(Op::SetDetail(Detail::Simple)));
+        perform(&mut st, effect);
+        assert_eq!(st.snap.detail, Detail::Simple);
+        assert_eq!(st.snap.fill.of(Some(g)).limit, 4);
+        let _ = st.view();
+    }
+
+    #[test]
+    fn group_heading_shows_count_and_limit() {
+        assert_eq!(count_label(&GroupFill { count: 6, limit: 8, own_limit: None }), "6 / 8");
+        assert_eq!(count_label(&GroupFill { count: 41, limit: 8, own_limit: Some(8) }), "41 / 8");
+    }
+
+    #[test]
+    fn a_full_move_offers_simplify_and_raise() {
+        let mut st = state();
+        let (g, _) = group_of(&st, "Sport", &["A", "B", "C", "D"]);
+        let e = with(&st, |s| {
+            s.set_category_detail(Detail::Simple).unwrap();
+            s.create_category("E").unwrap()
+        });
+        reload(&mut st);
+        drag(&mut st, OrgItem::Category(e), OrgTarget::GroupSlot(Some(g), 4));
+        assert_eq!(st.full, Some((Some(g), "Sport is full (4 of 4)".to_string())));
+        assert_eq!(st.message, None, "the prompt is shown instead of an error line");
+        assert_eq!(st.snap.ungrouped.len(), 1, "nothing moved");
+        let _ = st.view();
+
+        send(&mut st, Msg::RaiseLimit(g));
+        assert_eq!(st.editing, Some(Editing::Limit(g, "4".into())));
+        for bad in ["x", "0", "51"] {
+            send(&mut st, Msg::EditLimit(bad.into()));
+            assert_eq!(st.handle(Msg::SaveLimit), Effect::None, "{bad}");
+            assert_eq!(st.message, Some(Err("The limit is a number from 1 to 50.".into())));
+            assert!(matches!(st.editing, Some(Editing::Limit(..))), "the field stays open");
+        }
+        assert_eq!(with(&st, |s| s.fill()).unwrap().of(Some(g)).own_limit, None, "nothing saved");
+        let _ = st.view();
+
+        send(&mut st, Msg::EditLimit(" 6 ".into()));
+        let effect = st.handle(Msg::SaveLimit);
+        assert_eq!(effect, Effect::Run(Op::SetGroupLimit(g, Some(6))));
+        perform(&mut st, effect);
+        assert_eq!(st.editing, None);
+        assert_eq!(st.full, None);
+        assert_eq!(st.message, None);
+        assert_eq!(st.snap.fill.of(Some(g)).limit, 6);
+
+        // Opened from the menu, the field holds the group's own limit; empty uses the level.
+        send(&mut st, Msg::GroupMenu(g));
+        send(&mut st, Msg::StartLimit(g));
+        assert_eq!(st.group_menu, None);
+        assert_eq!(st.editing, Some(Editing::Limit(g, "6".into())));
+        send(&mut st, Msg::EditLimit(String::new()));
+        let effect = st.handle(Msg::SaveLimit);
+        assert_eq!(effect, Effect::Run(Op::SetGroupLimit(g, None)));
+        perform(&mut st, effect);
+        assert_eq!(st.snap.fill.of(Some(g)).limit, 4);
+    }
+
+    #[test]
+    fn one_menu_is_open_at_a_time() {
+        let mut st = state();
+        let (g, cats) = group_of(&st, "Sport", &["A"]);
+        reload(&mut st);
+        send(&mut st, Msg::Menu(OrgItem::Category(cats[0])));
+        send(&mut st, Msg::GroupMenu(g));
+        assert_eq!((st.menu, st.group_menu), (None, Some(g)));
+        let _ = st.view();
+        send(&mut st, Msg::Menu(OrgItem::Category(cats[0])));
+        assert_eq!((st.menu, st.group_menu), (Some(OrgItem::Category(cats[0])), None));
+        send(&mut st, Msg::GroupMenu(g));
+        send(&mut st, Msg::GroupMenu(g));
+        assert_eq!(st.group_menu, None, "pressing again closes it");
+        send(&mut st, Msg::GroupMenu(g));
+        send(&mut st, Msg::Escape);
+        assert_eq!(st.group_menu, None, "Esc closes it");
+    }
+
+    #[test]
+    fn merge_into_one_confirms_and_reports() {
+        assert_eq!(
+            merge_question(41, "Urheilu", "Urheilu", Some(112)),
+            "Merge 41 categories in Urheilu into one called Urheilu? 112 articles. You can undo this in History."
+        );
+        let mut st = state();
+        add_terms(&st, &["a", "b"]);
+        let (g, cats) = group_of(&st, "Urheilu", &["Jääkiekko", "Jalkapallo", "Hiihto"]);
+        reload(&mut st);
+        let (a, b) = (term_id(&st, "a"), term_id(&st, "b"));
+        with(&st, |s| {
+            s.map_term(a, Some(cats[0])).unwrap();
+            s.map_term(b, Some(cats[1])).unwrap();
+        });
+        send(&mut st, Msg::GroupMenu(g));
+        send(&mut st, Msg::AskMergeIntoOne(g));
+        assert_eq!(st.group_menu, None);
+        // One article in two categories counts once.
+        assert_eq!(
+            st.merge_text().as_deref(),
+            Some("Merge 3 categories in Urheilu into one called Urheilu? 1 article. You can undo this in History.")
+        );
+        let _ = st.view();
+        send(&mut st, Msg::EditMergeName("Talviurheilu".into()));
+        assert!(st.merge_text().unwrap().contains("into one called Talviurheilu?"));
+        send(&mut st, Msg::EditMergeName("Urheilu".into()));
+
+        let effect = st.handle(Msg::ConfirmMergeIntoOne);
+        assert_eq!(effect, Effect::Run(Op::MergeGroupIntoOne(g, "Urheilu".into())));
+        perform(&mut st, effect);
+        let report = SimplifyReport { groups: vec![("Urheilu".into(), 3, 1)], merged: 2, skipped: 0 };
+        assert_eq!(st.message, Some(Ok(simplify_text(&report))));
+        assert!(st.merging.is_none());
+        let names: Vec<&str> = st.snap.groups[0].categories.iter().map(|c| c.category.name.as_str()).collect();
+        assert_eq!(names, ["Urheilu"]);
+
+        // A blank name merges nothing.
+        send(&mut st, Msg::AskMergeIntoOne(g));
+        send(&mut st, Msg::EditMergeName("  ".into()));
+        assert_eq!(st.handle(Msg::ConfirmMergeIntoOne), Effect::None);
+    }
+
+    #[test]
+    fn history_lists_and_undoes() {
+        let mut st = state();
+        let (g, _) = group_of(&st, "Urheilu", &["A", "B"]);
+        reload(&mut st);
+        assert!(!st.show_history, "closed by default");
+        send(&mut st, Msg::AskMergeIntoOne(g));
+        send(&mut st, Msg::ConfirmMergeIntoOne);
+        send(&mut st, Msg::ToggleHistory);
+        assert!(st.show_history);
+        assert_eq!(st.snap.history.len(), 1);
+        assert_eq!(entry_state(&st.snap.history[0]), "Undo");
+        let _ = st.view();
+
+        let id = st.snap.history[0].id;
+        let effect = st.handle(Msg::Undo(id));
+        assert_eq!(effect, Effect::Run(Op::Undo(id)));
+        perform(&mut st, effect);
+        assert_eq!(st.message, Some(Ok(undo_text(&UndoReport { restored: 1, ..Default::default() }))));
+        assert_eq!(entry_state(&st.snap.history[0]), "Undone");
+        assert_eq!(st.snap.groups[0].categories.len(), 2);
+        let _ = st.view();
+    }
+
+    #[test]
+    fn header_counts_over_limit_groups() {
+        let mut st = state();
+        let mut groups = Vec::new();
+        for name in ["X", "Y", "Z"] {
+            let cats: Vec<String> = (0..5).map(|k| format!("{name}{k}")).collect();
+            let cats: Vec<&str> = cats.iter().map(String::as_str).collect();
+            groups.push(group_of(&st, name, &cats).0);
+        }
+        reload(&mut st);
+        assert!(st.over_header().is_none(), "5 of 8 is within the limit");
+
+        with(&st, |s| s.set_category_detail(Detail::Simple)).unwrap();
+        reload(&mut st);
+        let (line, msg) = st.over_header().unwrap();
+        assert_eq!(line, "3 groups are over their limit");
+        let Msg::SimplifyGroups(over) = msg else { panic!("Simplify all… simplifies") };
+        assert_eq!(over, st.snap.fill.over_groups());
+        assert_eq!(over, groups.iter().map(|g| Some(*g)).collect::<Vec<_>>());
+        let _ = st.view();
+
+        with(&st, |s| {
+            s.set_category_detail(Detail::Balanced).unwrap();
+            s.set_group_limit(groups[1], Some(4)).unwrap();
+        });
+        reload(&mut st);
+        assert_eq!(st.over_header().unwrap().0, "1 group is over its limit");
     }
 }
