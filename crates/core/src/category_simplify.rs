@@ -238,7 +238,8 @@ impl ResolvedGroup {
     }
 }
 
-fn resolve(conn: &Connection, draft: &SimplifyDraft) -> Result<Vec<ResolvedGroup>> {
+/// `keep_like`: the name the kept member is found by, instead of each target's own name.
+fn resolve(conn: &Connection, draft: &SimplifyDraft, keep_like: Option<&str>) -> Result<Vec<ResolvedGroup>> {
     let now = current(conn)?;
     let fill = fill_of(conn)?;
     let lives: Vec<Vec<Vec<CategoryId>>> = draft
@@ -277,10 +278,11 @@ fn resolve(conn: &Connection, draft: &SimplifyDraft) -> Result<Vec<ResolvedGroup
         let mut targets = Vec::with_capacity(g.targets.len());
         for (t, live) in g.targets.iter().zip(lives) {
             let wanted = normalize_text(&t.name);
+            let like = keep_like.map_or_else(|| wanted.clone(), normalize_text);
             let kept = live
                 .iter()
                 .copied()
-                .find(|m| normalize_text(&now[m].0) == wanted)
+                .find(|m| normalize_text(&now[m].0) == like)
                 .or_else(|| {
                     live.iter().copied().max_by(|a, b| member_articles[a].cmp(&member_articles[b]).then(b.cmp(a)))
                 })
@@ -374,8 +376,14 @@ pub fn simplify_text(r: &SimplifyReport) -> String {
 }
 
 /// Merges every ticked target of `draft` and records it as one history entry of `kind`.
-fn apply_draft(tx: &Transaction, draft: &SimplifyDraft, kind: HistoryKind) -> Result<SimplifyReport> {
-    let resolved = resolve(tx, draft)?;
+/// `keep_like` as for [`resolve`].
+fn apply_draft(
+    tx: &Transaction,
+    draft: &SimplifyDraft,
+    kind: HistoryKind,
+    keep_like: Option<&str>,
+) -> Result<SimplifyReport> {
+    let resolved = resolve(tx, draft, keep_like)?;
     let ticked = || {
         draft
             .groups
@@ -464,7 +472,7 @@ impl Store {
 
     /// The draft against the database now: members gone or moved since are left out.
     pub fn simplify_preview(&self, draft: &SimplifyDraft) -> Result<Vec<GroupPreview>> {
-        let resolved = resolve(self.conn(), draft)?;
+        let resolved = resolve(self.conn(), draft, None)?;
         Ok(draft
             .groups
             .iter()
@@ -522,20 +530,21 @@ impl Store {
         if !draft_is_pending(&tx, SIMPLIFY_KIND, id)? {
             return Err(Error::NotFound);
         }
-        let report = apply_draft(&tx, draft, HistoryKind::Simplify)?;
+        let report = apply_draft(&tx, draft, HistoryKind::Simplify, None)?;
         confirm_draft(&tx, SIMPLIFY_KIND, id)?;
         tx.commit()?;
         Ok(report)
     }
 
-    /// Merges every category of a group into one called `name`, recorded in the history.
+    /// Merges every category of a group into one called `name`, recorded in the history. The
+    /// kept category is the one named like the group, otherwise the one with the most articles.
     pub fn merge_group_into_one(&mut self, group: GroupId, name: &str) -> Result<SimplifyReport> {
         clean_category_name(name)?;
         let tx = self.conn_mut().transaction()?;
-        let exists = tx.query_row("SELECT 1 FROM category_groups WHERE id = ?1", [group], |_| Ok(())).optional()?;
-        if exists.is_none() {
-            return Err(Error::NotFound);
-        }
+        let group_name: String = tx
+            .query_row("SELECT name FROM category_groups WHERE id = ?1", [group], |r| r.get(0))
+            .optional()?
+            .ok_or(Error::NotFound)?;
         let mut stmt = tx.prepare("SELECT id FROM categories WHERE group_id = ?1 ORDER BY id")?;
         let members: Vec<CategoryId> = stmt.query_map([group], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         drop(stmt);
@@ -546,7 +555,7 @@ impl Store {
                 targets: vec![DraftTarget { name: name.trim().to_string(), members, ticked: true }],
             }],
         };
-        let report = apply_draft(&tx, &draft, HistoryKind::MergeGroup)?;
+        let report = apply_draft(&tx, &draft, HistoryKind::MergeGroup, Some(&group_name))?;
         tx.commit()?;
         Ok(report)
     }

@@ -509,6 +509,19 @@ fn simplify_text_copy() {
 }
 
 #[test]
+fn merge_group_into_one_keeps_the_category_named_like_the_group() {
+    let Sports { mut s, g, urheilu, hiihto, liiga, .. } = sports();
+    s.add_favourite(Favourite::Category(urheilu)).unwrap();
+    let r = s.merge_group_into_one(g, "Sport").unwrap();
+    assert_eq!(r.merged, 2);
+    assert_eq!(name_of(&s, urheilu).as_deref(), Some("Sport"));
+    assert_eq!(name_of(&s, hiihto), None);
+    assert_eq!(name_of(&s, liiga), None);
+    assert_eq!(count(&s, urheilu), 65);
+    assert_eq!(s.category_tree().unwrap().favourites, [Favourite::Category(urheilu)]);
+}
+
+#[test]
 fn a_member_listed_twice_merges_once() {
     let Sports { mut s, g, urheilu, hiihto, liiga, .. } = sports();
     let d = draft(Some(g), vec![target("Urheilu", &[urheilu, hiihto], true), target("Liiga", &[liiga, hiihto], true)]);
