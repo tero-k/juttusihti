@@ -62,6 +62,9 @@ pub struct KeptRef {
     pub created_at: i64,
     pub name_before: String,
     pub name_after: String,
+    /// Whether it was hidden before the merge (a visible member makes it visible).
+    #[serde(default)]
+    pub was_hidden: bool,
 }
 
 /// A merged-away category as it was, and what pointed at it.
@@ -78,6 +81,10 @@ pub struct RemovedCategory {
     pub manual_articles: Vec<ArticleId>,
     pub ai_articles: Vec<ArticleId>,
     pub feed_defaults: Vec<FeedId>,
+    /// Written when the entry is undone: the id the category came back under. `None` while not
+    /// undone, or when it was not restored because its name was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_id: Option<CategoryId>,
 }
 
 /// What an undo did.
@@ -119,8 +126,10 @@ fn ids(conn: &Connection, sql: &str, id: i64) -> Result<Vec<i64>> {
 /// was. Returns the snapshot that undoes it.
 pub(crate) fn merge_set(tx: &Transaction, kept: CategoryId, members: &[CategoryId], name: &str) -> Result<MergeRecord> {
     let (name, normalized) = clean_category_name(name)?;
-    let (name_before, created_at): (String, i64) = tx
-        .query_row("SELECT name, created_at FROM categories WHERE id = ?1", [kept], |r| Ok((r.get(0)?, r.get(1)?)))
+    let (name_before, created_at, was_hidden): (String, i64, bool) = tx
+        .query_row("SELECT name, created_at, hidden FROM categories WHERE id = ?1", [kept], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?
         .ok_or(Error::NotFound)?;
     let mut removed = Vec::new();
@@ -159,6 +168,7 @@ pub(crate) fn merge_set(tx: &Transaction, kept: CategoryId, members: &[CategoryI
                 m,
             )?,
             feed_defaults: ids(tx, "SELECT id FROM feeds WHERE default_category_id = ?1 ORDER BY id", m)?,
+            restored_id: None,
         });
     }
     for &m in &members {
@@ -182,7 +192,7 @@ pub(crate) fn merge_set(tx: &Transaction, kept: CategoryId, members: &[CategoryI
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(MergeRecord { kept: KeptRef { id: kept, created_at, name_before, name_after: name }, removed })
+    Ok(MergeRecord { kept: KeptRef { id: kept, created_at, name_before, name_after: name, was_hidden }, removed })
 }
 
 /// Records merges as one history entry and keeps only the newest [`KEEP`] entries.
@@ -201,8 +211,10 @@ pub(crate) fn save_history(tx: &Transaction, kind: HistoryKind, summary: &str, r
     Ok(id)
 }
 
-/// The category that holds what `kept` held now: `kept` itself while it exists, else the one it
-/// was merged into by a later entry that is not undone, followed to the one that exists.
+/// The category that holds what `kept` held now: `kept` itself while it exists, else, following
+/// the first later entry that merged it away: the one it was merged into, or, when that entry was
+/// undone, the id it came back under (or the one it was merged into, when it was not restored);
+/// followed to the one that exists.
 fn current_of(tx: &Connection, kept: &KeptRef, after: i64) -> Result<Option<CategoryId>> {
     let same: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM categories WHERE id = ?1 AND created_at = ?2)",
@@ -213,15 +225,19 @@ fn current_of(tx: &Connection, kept: &KeptRef, after: i64) -> Result<Option<Cate
         return Ok(Some(kept.id));
     }
     let mut stmt =
-        tx.prepare("SELECT id, snapshot FROM category_history WHERE id > ?1 AND undone_at IS NULL ORDER BY id")?;
-    let later = stmt.query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        tx.prepare("SELECT id, snapshot, undone_at IS NOT NULL FROM category_history WHERE id > ?1 ORDER BY id")?;
+    let later = stmt.query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))?;
     for row in later {
-        let (id, snapshot) = row?;
+        let (id, snapshot, undone) = row?;
         let records: Vec<MergeRecord> = serde_json::from_str(&snapshot)?;
-        if let Some(r) =
-            records.iter().find(|r| r.removed.iter().any(|c| c.id == kept.id && c.created_at == kept.created_at))
-        {
-            return current_of(tx, &r.kept, id);
+        for r in &records {
+            let Some(c) = r.removed.iter().find(|c| c.id == kept.id && c.created_at == kept.created_at) else {
+                continue;
+            };
+            return match (undone, c.restored_id) {
+                (true, Some(new)) => current_of(tx, &KeptRef { id: new, ..kept.clone() }, id),
+                _ => current_of(tx, &r.kept, id),
+            };
         }
     }
     Ok(None)
@@ -271,8 +287,20 @@ fn recreate(tx: &Connection, c: &RemovedCategory) -> Result<Option<CategoryId>> 
 }
 
 /// Undoes one merge record. `entry` is the history entry it belongs to.
-fn undo_record(tx: &Connection, record: &MergeRecord, entry: i64, report: &mut UndoReport) -> Result<()> {
+/// Writes into the record the id each restored category came back under.
+fn undo_record(tx: &Connection, record: &mut MergeRecord, entry: i64, report: &mut UndoReport) -> Result<()> {
     let current = current_of(tx, &record.kept, entry)?;
+    // The merge made a hidden kept category visible: it is hidden again, unless it is no longer
+    // the same category (merged on since) or the user has hidden it already.
+    if record.kept.was_hidden
+        && record.removed.iter().any(|c| !c.hidden)
+        && let Some(k) = current
+    {
+        tx.execute(
+            "UPDATE categories SET hidden = 1 WHERE id = ?1 AND created_at = ?2 AND hidden = 0",
+            params![k, record.kept.created_at],
+        )?;
+    }
     // The kept name goes back first, so a member that had the name can have it again.
     if let Some(k) = current {
         let name: String = tx.query_row("SELECT name FROM categories WHERE id = ?1", [k], |r| r.get(0))?;
@@ -289,11 +317,12 @@ fn undo_record(tx: &Connection, record: &MergeRecord, entry: i64, report: &mut U
             }
         }
     }
-    for c in &record.removed {
+    for c in &mut record.removed {
         let Some(id) = recreate(tx, c)? else {
             report.not_restored.push(c.name.clone());
             continue;
         };
+        c.restored_id = Some(id);
         report.restored += 1;
         let Some(k) = current else {
             report.stayed += c.terms.len();
@@ -363,12 +392,17 @@ impl Store {
             .query_row("SELECT snapshot FROM category_history WHERE id = ?1 AND undone_at IS NULL", [id], |r| r.get(0))
             .optional()?
             .ok_or(Error::NotFound)?;
-        let records: Vec<MergeRecord> = serde_json::from_str(&snapshot)?;
+        let mut records: Vec<MergeRecord> = serde_json::from_str(&snapshot)?;
         let mut report = UndoReport::default();
-        for record in &records {
+        for record in &mut records {
             undo_record(&tx, record, id, &mut report)?;
         }
-        tx.execute("UPDATE category_history SET undone_at = ?1 WHERE id = ?2", params![now(), id])?;
+        // The snapshot keeps the ids the categories came back under, so undoing an older entry
+        // later finds them.
+        tx.execute(
+            "UPDATE category_history SET undone_at = ?1, snapshot = ?2 WHERE id = ?3",
+            params![now(), serde_json::to_string(&records)?, id],
+        )?;
         tx.commit()?;
         Ok(report)
     }

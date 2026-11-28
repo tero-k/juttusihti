@@ -250,6 +250,59 @@ fn undo_follows_later_merges() {
 }
 
 #[test]
+fn undo_follows_a_category_restored_under_a_new_id() {
+    let Setup { mut s, a, b, .. } = setup();
+    let c = s.create_category("C").unwrap();
+    s.merge_categories(b, a).unwrap();
+    s.merge_categories(a, c).unwrap();
+    let h = s.history().unwrap();
+    // A's id is taken by a category made later, so undoing the second merge brings A back
+    // under a new id.
+    s.conn()
+        .execute(
+            "INSERT INTO categories(id, name, normalized, position, created_at) VALUES (?1, 'Taken', 'taken', 99, 5)",
+            [a],
+        )
+        .unwrap();
+    s.undo(h[0].id).unwrap();
+    let a2 = named(&s, "A").unwrap();
+    assert_ne!(a2, a);
+    assert_eq!(term_category(&s, "tb"), Some(a2));
+    let report = s.undo(h[1].id).unwrap();
+    assert_eq!(report, UndoReport { restored: 1, stayed: 0, not_restored: vec![] });
+    assert_eq!(term_category(&s, "tb"), Some(b));
+    assert_eq!(manual(&s, "4"), Some(b));
+    assert_eq!(term_category(&s, "ta"), Some(a2));
+}
+
+#[test]
+fn undo_hides_the_kept_category_again() {
+    let Setup { mut s, a, b, .. } = setup();
+    s.set_category_hidden(a, true).unwrap();
+    s.merge_categories(b, a).unwrap();
+    assert!(!node(&s, a).hidden);
+    s.undo(s.history().unwrap()[0].id).unwrap();
+    assert!(node(&s, a).hidden);
+    assert!(!node(&s, b).hidden);
+
+    // Hidden again by the user before the undo: it stays hidden.
+    let Setup { mut s, a, b, .. } = setup();
+    s.set_category_hidden(a, true).unwrap();
+    s.merge_categories(b, a).unwrap();
+    s.set_category_hidden(a, true).unwrap();
+    s.undo(s.history().unwrap()[0].id).unwrap();
+    assert!(node(&s, a).hidden);
+
+    // A visible kept category stays visible.
+    let Setup { mut s, a, b, .. } = setup();
+    s.set_category_hidden(b, true).unwrap();
+    s.merge_categories(b, a).unwrap();
+    s.undo(s.history().unwrap()[0].id).unwrap();
+    assert!(!node(&s, a).hidden);
+    assert!(node(&s, b).hidden);
+}
+
+#[test]
 fn reused_id_is_not_the_kept_category() {
     let Setup { mut s, a, b, .. } = setup();
     // A was made long ago, so a category made now is told apart from it even with its id.
