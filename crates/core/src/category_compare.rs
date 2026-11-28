@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow, insert_category};
@@ -189,57 +190,105 @@ impl Store {
     }
 
     pub fn save_compare_draft(&self, draft: &CompareDraft, provider: Provider, model: &str) -> Result<i64> {
-        let provider = serde_json::to_value(provider)?;
-        self.record_suggestion(&NewSuggestion {
-            session_id: None,
-            kind: COMPARE_KIND.into(),
-            payload: serde_json::to_value(draft)?,
-            provider: provider.as_str().unwrap_or_default().into(),
-            model: model.into(),
-            prompt_version: COMPARE_PROMPT_VERSION.into(),
-            confidence: None,
-            evidence: None,
-        })
+        save_draft(self, COMPARE_KIND, COMPARE_PROMPT_VERSION, draft, provider, model)
     }
 
     pub fn pending_compare_draft(&self) -> Result<Option<(i64, CompareDraft)>> {
-        let row: Option<(i64, String)> = self
-            .conn()
-            .query_row(
-                "SELECT id, payload_json FROM ai_suggestions WHERE kind = ?1 AND status = 'suggested'
-                 ORDER BY id DESC LIMIT 1",
-                [COMPARE_KIND],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((id, json)) = row else { return Ok(None) };
-        match serde_json::from_str(&json) {
-            Ok(draft) => Ok(Some((id, draft))),
-            // Unreadable (e.g. from another version): set it aside rather than break the screen.
-            Err(e) => {
-                tracing::warn!(id, error = %e, "unreadable compare draft, setting it aside");
-                self.discard_compare_draft(id)?;
-                Ok(None)
-            }
-        }
+        pending_draft(self, COMPARE_KIND)
     }
 
     pub fn update_compare_draft(&self, id: i64, draft: &CompareDraft) -> Result<()> {
-        let n = self.conn().execute(
-            "UPDATE ai_suggestions SET payload_json = ?1 WHERE id = ?2 AND kind = ?3 AND status = 'suggested'",
-            params![serde_json::to_string(draft)?, id, COMPARE_KIND],
-        )?;
-        if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+        update_draft(self.conn(), COMPARE_KIND, id, draft)
     }
 
     pub fn discard_compare_draft(&self, id: i64) -> Result<()> {
-        let n = self.conn().execute(
-            "UPDATE ai_suggestions SET status = 'rejected', decided_at = ?1
-             WHERE id = ?2 AND kind = ?3 AND status = 'suggested'",
-            params![now(), id, COMPARE_KIND],
-        )?;
-        if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+        discard_draft(self.conn(), COMPARE_KIND, id)
     }
+}
+
+// ---- drafts in `ai_suggestions`, shared with Simplify ----------------------------------------
+
+/// Stores a draft of `kind` as a pending suggestion.
+pub(crate) fn save_draft<T: Serialize>(
+    store: &Store,
+    kind: &str,
+    prompt_version: &str,
+    draft: &T,
+    provider: Provider,
+    model: &str,
+) -> Result<i64> {
+    let provider = serde_json::to_value(provider)?;
+    store.record_suggestion(&NewSuggestion {
+        session_id: None,
+        kind: kind.into(),
+        payload: serde_json::to_value(draft)?,
+        provider: provider.as_str().unwrap_or_default().into(),
+        model: model.into(),
+        prompt_version: prompt_version.into(),
+        confidence: None,
+        evidence: None,
+    })
+}
+
+/// The newest pending draft of `kind`.
+pub(crate) fn pending_draft<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Option<(i64, T)>> {
+    let row: Option<(i64, String)> = store
+        .conn()
+        .query_row(
+            "SELECT id, payload_json FROM ai_suggestions WHERE kind = ?1 AND status = 'suggested'
+             ORDER BY id DESC LIMIT 1",
+            [kind],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, json)) = row else { return Ok(None) };
+    match serde_json::from_str(&json) {
+        Ok(draft) => Ok(Some((id, draft))),
+        // Unreadable (e.g. from another version): set it aside rather than break the screen.
+        Err(e) => {
+            tracing::warn!(id, kind, error = %e, "unreadable draft, setting it aside");
+            discard_draft(store.conn(), kind, id)?;
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn update_draft<T: Serialize>(conn: &Connection, kind: &str, id: i64, draft: &T) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE ai_suggestions SET payload_json = ?1 WHERE id = ?2 AND kind = ?3 AND status = 'suggested'",
+        params![serde_json::to_string(draft)?, id, kind],
+    )?;
+    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+pub(crate) fn discard_draft(conn: &Connection, kind: &str, id: i64) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE ai_suggestions SET status = 'rejected', decided_at = ?1
+         WHERE id = ?2 AND kind = ?3 AND status = 'suggested'",
+        params![now(), id, kind],
+    )?;
+    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+/// Whether the draft `id` of `kind` is still pending.
+pub(crate) fn draft_is_pending(conn: &Connection, kind: &str, id: i64) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM ai_suggestions WHERE id = ?1 AND kind = ?2 AND status = 'suggested'",
+            params![id, kind],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Marks the draft `id` of `kind` as applied.
+pub(crate) fn confirm_draft(conn: &Connection, kind: &str, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE ai_suggestions SET status = 'confirmed', decided_at = ?1 WHERE id = ?2 AND kind = ?3",
+        params![now(), id, kind],
+    )?;
+    Ok(())
 }
 
 /// An AI category pairs with one of yours when they share at least this many terms.
@@ -691,15 +740,7 @@ impl Store {
     pub fn apply_compare_draft(&mut self, id: i64, draft: &CompareDraft) -> Result<CompareReport> {
         let tx = self.conn_mut().transaction()?;
         // Only a pending draft applies: a second Apply, or one after Cancel, changes nothing.
-        let pending = tx
-            .query_row(
-                "SELECT 1 FROM ai_suggestions WHERE id = ?1 AND kind = ?2 AND status = 'suggested'",
-                params![id, COMPARE_KIND],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !pending {
+        if !draft_is_pending(&tx, COMPARE_KIND, id)? {
             return Err(Error::NotFound);
         }
         let mine = mine_of(&tx)?;
@@ -831,10 +872,7 @@ impl Store {
             }
         }
 
-        tx.execute(
-            "UPDATE ai_suggestions SET status = 'confirmed', decided_at = ?1 WHERE id = ?2 AND kind = ?3",
-            params![now(), id, COMPARE_KIND],
-        )?;
+        confirm_draft(&tx, COMPARE_KIND, id)?;
         tx.commit()?;
         Ok(report)
     }

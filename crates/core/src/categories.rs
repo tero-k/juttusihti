@@ -256,6 +256,42 @@ fn exists(conn: &Connection, sql: &str, id: i64) -> Result<bool> {
     Ok(conn.query_row(sql, [id], |_| Ok(())).optional()?.is_some())
 }
 
+/// The `manual`, `termed`, `defaulted` and `member(article_id, category_id)` parts of a `WITH`
+/// clause: which category each article is in (a manual choice; else its mapped terms; else its
+/// feed's default; else the AI's choice). `term_feeds` and `own_feeds` narrow the terms and
+/// feeds (`" AND ft.feed_id = …"`, `" AND f.id = …"`), or are empty.
+pub(crate) fn membership(term_feeds: &str, own_feeds: &str) -> String {
+    format!(
+        "manual(article_id, category_id) AS MATERIALIZED (
+               SELECT article_id, user_category_id FROM article_categories WHERE user_category_id IS NOT NULL
+             ),
+             termed(article_id, category_id) AS MATERIALIZED (
+               SELECT DISTINCT t.article_id, ft.category_id FROM feed_terms ft
+               JOIN article_terms t ON t.term_id = ft.id
+               WHERE ft.category_id IS NOT NULL{term_feeds}
+             ),
+             defaulted(article_id, category_id) AS MATERIALIZED (
+               SELECT a.id, f.default_category_id FROM feeds f JOIN articles a ON a.feed_id = f.id
+               WHERE f.default_category_id IS NOT NULL{own_feeds}
+             ),
+             member(article_id, category_id) AS (
+               SELECT article_id, category_id FROM manual
+               UNION ALL
+               SELECT article_id, category_id FROM termed
+               WHERE article_id NOT IN (SELECT article_id FROM manual)
+               UNION ALL
+               SELECT article_id, category_id FROM defaulted
+               WHERE article_id NOT IN (SELECT article_id FROM manual)
+                 AND article_id NOT IN (SELECT article_id FROM termed)
+               UNION ALL
+               SELECT article_id, ai_category_id FROM article_categories
+               WHERE user_category_id IS NULL AND ai_category_id IS NOT NULL
+                 AND article_id NOT IN (SELECT article_id FROM termed)
+                 AND article_id NOT IN (SELECT article_id FROM defaulted)
+             )"
+    )
+}
+
 impl Store {
     pub fn category_tree(&self) -> Result<CategoryTree> {
         let conn = self.conn();
@@ -754,33 +790,7 @@ impl Store {
             |col: &str| if filtered { format!(" AND {col} IN (SELECT id FROM scope_ids)") } else { String::new() };
         let sql = format!(
             "WITH {scope}
-             manual(article_id, category_id) AS MATERIALIZED (
-               SELECT article_id, user_category_id FROM article_categories WHERE user_category_id IS NOT NULL
-             ),
-             termed(article_id, category_id) AS MATERIALIZED (
-               SELECT DISTINCT t.article_id, ft.category_id FROM feed_terms ft
-               JOIN article_terms t ON t.term_id = ft.id
-               WHERE ft.category_id IS NOT NULL{term_feeds}
-             ),
-             defaulted(article_id, category_id) AS MATERIALIZED (
-               SELECT a.id, f.default_category_id FROM feeds f JOIN articles a ON a.feed_id = f.id
-               WHERE f.default_category_id IS NOT NULL{own_feeds}
-             ),
-             member(article_id, category_id) AS (
-               SELECT article_id, category_id FROM manual
-               UNION ALL
-               SELECT article_id, category_id FROM termed
-               WHERE article_id NOT IN (SELECT article_id FROM manual)
-               UNION ALL
-               SELECT article_id, category_id FROM defaulted
-               WHERE article_id NOT IN (SELECT article_id FROM manual)
-                 AND article_id NOT IN (SELECT article_id FROM termed)
-               UNION ALL
-               SELECT article_id, ai_category_id FROM article_categories
-               WHERE user_category_id IS NULL AND ai_category_id IS NOT NULL
-                 AND article_id NOT IN (SELECT article_id FROM termed)
-                 AND article_id NOT IN (SELECT article_id FROM defaulted)
-             ),
+             {members},
              scoped(article_id, category_id) AS MATERIALIZED (
                SELECT article_id, category_id FROM member WHERE 1{scoped}
              ),
@@ -801,7 +811,7 @@ impl Store {
              SELECT {UNCATEGORIZED}, 0, {total} - (SELECT COUNT(DISTINCT article_id) FROM scoped)
              UNION ALL
              SELECT {FEED}, feed_id, COUNT(*) FROM group_feed GROUP BY feed_id",
-            term_feeds = feed_is("ft.feed_id"),
+            members = membership(&feed_is("ft.feed_id"), &feed_is("f.id")),
             own_feeds = feed_is("f.id"),
             scoped = in_scope("article_id"),
             group_scoped = in_scope("a.id"),

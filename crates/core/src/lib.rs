@@ -10,6 +10,7 @@ pub mod categories;
 pub mod category_compare;
 pub mod category_history;
 pub mod category_limits;
+pub mod category_simplify;
 pub mod db;
 pub mod discovery;
 pub mod estimate;
