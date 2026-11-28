@@ -11,6 +11,7 @@ use iced::{Center, Element, Fill, Point, Right, Subscription, Task as Cmd, event
 use juttusihti_core::FeedId;
 use juttusihti_core::categories::{CategoryId, CategoryNode, Group, GroupFeed, GroupId, GroupNode, TermId, TermRow};
 use juttusihti_core::category_compare::{CompareDraft, Mine, report_text};
+use juttusihti_core::category_limits::{Detail, Fill as Room};
 use juttusihti_core::pricing::Catalog;
 use juttusihti_core::store::Store;
 
@@ -149,6 +150,9 @@ pub struct Snapshot {
     /// Your categories with their terms, as the comparison sees them (loaded only while one
     /// is pending).
     pub(crate) mine: Vec<Mine>,
+    /// How full the groups are and the detail level, for the comparison (loaded only while one is pending).
+    fill: Room,
+    detail: Detail,
     /// The AI comparison waiting for Apply or Cancel.
     pending: Option<Box<(i64, CompareDraft)>>,
     /// Names of the terms the comparison may show (loaded only while one is pending).
@@ -165,12 +169,17 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
     let unsorted = s.unsorted_terms()?;
     let pending = s.pending_compare_draft()?;
     // Names for exactly the terms the pending draft holds, and yours to compare them with.
-    let (compare_terms, mine) = match &pending {
+    let (compare_terms, mine, fill, detail) = match &pending {
         Some((_, d)) => {
             let ids: Vec<TermId> = d.proposal.categories.iter().flat_map(|c| c.terms.iter().copied()).collect();
-            (s.term_rows(&ids)?.into_iter().map(|t| (t.id, t)).collect(), s.compare_mine()?)
+            (
+                s.term_rows(&ids)?.into_iter().map(|t| (t.id, t)).collect(),
+                s.compare_mine()?,
+                s.fill()?,
+                s.category_detail()?,
+            )
         }
-        None => (HashMap::new(), Vec::new()),
+        None => (HashMap::new(), Vec::new(), Room::empty(Detail::Detailed), Detail::Detailed),
     };
     Ok(Box::new(Snapshot {
         groups: tree.groups,
@@ -181,6 +190,8 @@ fn snapshot(s: &Store, expanded: &BTreeSet<CategoryId>) -> juttusihti_core::Resu
         unsorted,
         ignored: s.ignored_terms()?,
         mine,
+        fill,
+        detail,
         pending: pending.map(Box::new),
         compare_terms,
     }))
@@ -456,6 +467,9 @@ impl State {
             Msg::Loaded(Ok(mut snap)) => {
                 self.sync_draft(snap.pending.take().map(|p| *p));
                 self.snap = *snap;
+                if let Some(d) = self.compare.as_mut() {
+                    d.set_limits(self.snap.fill.clone(), self.snap.detail);
+                }
                 self.loaded = true;
                 let gone: Vec<CategoryId> =
                     self.expanded.iter().copied().filter(|id| self.category(*id).is_none()).collect();

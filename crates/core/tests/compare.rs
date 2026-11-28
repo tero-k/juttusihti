@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use juttusihti_core::category_compare::*;
+use juttusihti_core::category_limits::{Detail, Fill};
 use juttusihti_core::pricing::Provider;
 use juttusihti_core::store::Store;
 use juttusihti_core::*;
@@ -256,7 +257,7 @@ fn ai_renames_and_takes_terms_only_from_released_rows() {
         &[(1, pick(Choice::Ai)), (2, pick(Choice::Ai))],
     );
     let mine = s.compare_mine().unwrap();
-    let r = rows(&d, &mine);
+    let r = rows(&d, &mine, &Fill::empty(Detail::Detailed), Detail::Detailed);
     assert!(r.rows.contains(&Row::Pair { ai: 1, mine: env, shared: 2, choice: Choice::Ai }));
     assert!(r.rows.contains(&Row::Kept { mine: economy }));
     let (mv, stay) = moves(&d, &mine, &r);
@@ -523,7 +524,7 @@ fn a_term_listed_twice_moves_once() {
     let mut s = store_with(&["a"]);
     let d = compare(vec![], vec![ai_cat(&s, 1, "One", None, &["a", "a"]), ai_cat(&s, 2, "Two", None, &["a"])], &[]);
     let mine = s.compare_mine().unwrap();
-    let (mv, _) = moves(&d, &mine, &rows(&d, &mine));
+    let (mv, _) = moves(&d, &mine, &rows(&d, &mine, &Fill::empty(Detail::Detailed), Detail::Detailed));
     assert_eq!(mv.len(), 1);
     let r = save_and_apply(&mut s, &d).unwrap();
     assert_eq!(filed(&s, "a"), cat_by_name(&s, "One"));

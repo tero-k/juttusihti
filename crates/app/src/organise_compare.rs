@@ -17,6 +17,7 @@ use juttusihti_core::category_compare::{
     AiProposal, Choice, CompareDraft, CompareInput, GroupEdit, GroupRef, MAX_HEADLINES, Mine, Move, Pairing, Row, Rows,
     Stay, Target, ai_name, moves, rows,
 };
+use juttusihti_core::category_limits::{Detail, Fill as Room};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 
 use crate::db::Db;
@@ -280,6 +281,8 @@ pub struct Compare {
     expanded: BTreeSet<u32>,
     /// Apply or Cancel was pressed: the draft takes no more edits.
     closing: bool,
+    fill: Room,
+    detail: Detail,
     /// A save is in flight; only one runs at a time.
     saving: bool,
     /// The draft changed while a save was in flight.
@@ -314,7 +317,7 @@ fn frozen(draft: &CompareDraft, shown: &Rows) -> CompareDraft {
 
 /// Whether Apply must wait: a new category would repeat a name.
 fn apply_blocked(r: &Rows) -> bool {
-    !r.name_taken.is_empty() || !r.name_clash.is_empty()
+    !r.name_taken.is_empty() || !r.name_clash.is_empty() || !r.full.is_empty()
 }
 
 impl Compare {
@@ -329,7 +332,19 @@ impl Compare {
             closing: false,
             saving: false,
             dirty: false,
+            fill: Room::empty(Detail::Detailed),
+            detail: Detail::Detailed,
         }
+    }
+
+    /// How full the groups are, which decides the rows that would overfill one.
+    pub fn set_limits(&mut self, fill: Room, detail: Detail) {
+        self.fill = fill;
+        self.detail = detail;
+    }
+
+    fn rows(&self, mine: &[Mine]) -> Rows {
+        rows(&self.draft, mine, &self.fill, self.detail)
     }
 
     /// Whether Apply or Cancel is running.
@@ -446,7 +461,7 @@ impl Compare {
                     return Outcome::None;
                 }
                 // Picking what the row already shows changes nothing (and keeps its choice).
-                if shown_pairing(&rows(&self.draft, mine), temp) == Some(p) {
+                if shown_pairing(&self.rows(mine), temp) == Some(p) {
                     return Outcome::None;
                 }
                 let e = self.draft.edits.entry(temp).or_default();
@@ -467,7 +482,7 @@ impl Compare {
             CompareMsg::Apply => {
                 // A name still being typed is part of what is applied.
                 let saved = self.save_typed();
-                let shown = rows(&self.draft, mine);
+                let shown = self.rows(mine);
                 if apply_blocked(&shown) {
                     return changed(saved);
                 }
@@ -484,7 +499,7 @@ impl Compare {
     /// Sets every pair row to `choice`; true when any changed.
     fn choose_pairs(&mut self, choice: Choice, mine: &[Mine]) -> bool {
         let mut any = false;
-        for r in rows(&self.draft, mine).rows {
+        for r in self.rows(mine).rows {
             if let Row::Pair { ai, choice: now, .. } = r
                 && now != choice
             {
@@ -525,7 +540,7 @@ impl Compare {
         terms: &'a HashMap<TermId, TermRow>,
         message: Option<&'a Result<String, String>>,
     ) -> Element<'a, CompareMsg> {
-        let r = rows(&self.draft, mine);
+        let r = self.rows(mine);
         let (to_move, stays) = moves(&self.draft, mine, &r);
         let has_pairs = r.rows.iter().any(|x| matches!(x, Row::Pair { .. }));
         let groups = self.group_picks(groups).into();
@@ -706,6 +721,8 @@ impl Compare {
             col = col.push(text(format!("Same name as your {name}")).size(SIZE_SMALL).style(style::danger));
         } else if ctx.rows.name_clash.contains(&temp) {
             col = col.push(text("Same name as another new category").size(SIZE_SMALL).style(style::danger));
+        } else if let Some(group) = ctx.rows.full.get(&temp) {
+            col = col.push(text(format!("{group} is full")).size(SIZE_SMALL).style(style::danger));
         }
         if expanded {
             for t in unique {
@@ -889,7 +906,7 @@ fn name_field(value: &str) -> Element<'_, CompareMsg> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use juttusihti_core::category_compare::{AiCategory, AiProposal, RowEdit, rows};
+    use juttusihti_core::category_compare::{AiCategory, AiProposal, RowEdit};
     use juttusihti_core::pricing::Billing;
 
     fn input(terms: usize, headlines: usize) -> CompareInput {
@@ -974,7 +991,7 @@ mod tests {
     fn all_ai_and_all_mine_flip_only_pairs() {
         let (mut c, m) = compare();
         let choices = |c: &Compare| {
-            rows(&c.draft, &m)
+            c.rows(&m)
                 .rows
                 .iter()
                 .filter_map(|r| match r {
@@ -999,7 +1016,7 @@ mod tests {
         c.draft
             .edits
             .insert(1, RowEdit { choice: Some(Choice::Both), name: Some("technology".into()), ..RowEdit::default() });
-        assert!(!rows(&c.draft, &m).name_taken.is_empty());
+        assert!(!c.rows(&m).name_taken.is_empty());
         assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
         assert!(!c.closing());
         // Renamed, it applies.
@@ -1011,11 +1028,24 @@ mod tests {
     }
 
     #[test]
+    fn apply_is_blocked_while_a_group_is_full() {
+        let (mut c, m) = compare();
+        let mut fill = Room::empty(Detail::Detailed);
+        fill.groups.insert(7, juttusihti_core::category_limits::GroupFill { count: 8, limit: 8, own_limit: None });
+        c.set_limits(fill, Detail::Detailed);
+        c.draft.edits.insert(3, RowEdit { group: GroupEdit::Set(Some(GroupRef::Existing(7))), ..RowEdit::default() });
+        assert!(c.rows(&m).full.contains_key(&3));
+        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
+        assert_eq!(c.update(CompareMsg::Choose(3, Choice::Skip), &m), Outcome::Changed);
+        assert!(matches!(c.update(CompareMsg::Apply, &m), Outcome::Approve(_)));
+    }
+
+    #[test]
     fn apply_is_blocked_while_two_new_names_clash() {
         let (mut c, m) = compare();
         c.draft.edits.insert(3, RowEdit { name: Some("Climate".into()), ..RowEdit::default() });
         c.draft.edits.insert(1, RowEdit { pairing: Pairing::None, ..RowEdit::default() });
-        assert!(!rows(&c.draft, &m).name_clash.is_empty());
+        assert!(!c.rows(&m).name_clash.is_empty());
         assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
         assert_eq!(c.update(CompareMsg::Choose(3, Choice::Skip), &m), Outcome::Changed);
         assert!(matches!(c.update(CompareMsg::Apply, &m), Outcome::Approve(_)));
@@ -1027,7 +1057,7 @@ mod tests {
         let (c, m) = compare();
         assert!(shows_yours(&m));
         assert!(!shows_yours(&[]));
-        assert!(rows(&c.draft, &[]).rows.iter().all(|r| matches!(r, Row::New { .. })), "all rows are new");
+        assert!(c.rows(&[]).rows.iter().all(|r| matches!(r, Row::New { .. })), "all rows are new");
         let _ = c.view(&[], &[], &HashMap::new(), None);
     }
 

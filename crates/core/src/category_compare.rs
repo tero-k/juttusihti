@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow, insert_category};
+use crate::category_limits::{Detail, Fill, fill_of};
 use crate::normalize::normalize_text;
 use crate::pricing::Provider;
 use crate::research::NewSuggestion;
@@ -261,6 +262,17 @@ pub struct Rows {
     pub name_taken: BTreeMap<u32, CategoryId>,
     /// Both/Add rows (AI temps) whose name an earlier Both/Add row already has.
     pub name_clash: BTreeSet<u32>,
+    /// AI temp -> name of the full group the row would add to.
+    pub full: BTreeMap<u32, String>,
+}
+
+/// A row that would add a category to a group with no room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Overfull {
+    pub group: Option<GroupId>,
+    pub name: String,
+    pub count: usize,
+    pub limit: usize,
 }
 
 fn shared_terms(a: &AiCategory, m: &Mine) -> usize {
@@ -326,7 +338,7 @@ pub fn ai_name(draft: &CompareDraft, temp: u32) -> &str {
 }
 
 /// The comparison lines: pairs and new categories in the AI's order, then yours that nothing pairs with.
-pub fn rows(draft: &CompareDraft, mine: &[Mine]) -> Rows {
+pub fn rows(draft: &CompareDraft, mine: &[Mine], fill: &Fill, detail: Detail) -> Rows {
     let ai = &draft.proposal.categories;
     let pairing = |temp: u32| draft.edits.get(&temp).map(|e| e.pairing).unwrap_or_default();
     let mut pairs: BTreeMap<u32, CategoryId> = BTreeMap::new();
@@ -387,7 +399,78 @@ pub fn rows(draft: &CompareDraft, mine: &[Mine]) -> Rows {
             }
         }
     }
-    Rows { rows: out, matches_yours, name_taken, name_clash }
+    let full = overfull(draft, mine, fill, detail, &out).into_iter().map(|(t, f)| (t, f.name)).collect();
+    Rows { rows: out, matches_yours, name_taken, name_clash, full }
+}
+
+/// Which rows would add to a group that is already full, counting the additions of the rows
+/// before them in the order Apply makes them: yours placed in a group first, then new categories.
+/// The group of each is worked out as Apply does ([`row_group`], then the group's own existence).
+pub(crate) fn overfull(
+    draft: &CompareDraft,
+    mine: &[Mine],
+    fill: &Fill,
+    detail: Detail,
+    rows: &[Row],
+) -> BTreeMap<u32, Overfull> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+    enum Key {
+        Group(GroupId),
+        New(u32),
+        Ungrouped,
+    }
+    let key_of = |r: Option<GroupRef>| match r {
+        Some(GroupRef::Existing(g)) if fill.groups.contains_key(&g) => Key::Group(g),
+        Some(GroupRef::New(t)) => Key::New(t),
+        _ => Key::Ungrouped,
+    };
+    let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
+    let mut out = BTreeMap::new();
+    let mut add = |key: Key, temp: u32, out: &mut BTreeMap<u32, Overfull>| {
+        let (count, limit, group) = match key {
+            Key::Group(g) => (fill.of(Some(g)).count, fill.of(Some(g)).limit, Some(g)),
+            Key::New(_) => (0, detail.limit(), None),
+            Key::Ungrouped => (fill.ungrouped.count, detail.limit(), None),
+        };
+        let now = counts.entry(key).or_insert(count);
+        if *now >= limit {
+            let name = match key {
+                Key::New(t) => {
+                    draft.proposal.groups.iter().find(|g| g.temp == t).map(|g| g.name.clone()).unwrap_or_default()
+                }
+                _ => fill.name_of(group).to_string(),
+            };
+            out.entry(temp).or_insert(Overfull { group, name, count: *now, limit });
+        }
+        *now += 1;
+    };
+    // Where each of yours stands once the first pass has placed it.
+    let mut placed: HashMap<CategoryId, Key> = HashMap::new();
+    for row in rows {
+        let Row::Pair { ai, mine: cat, .. } = *row else { continue };
+        let Some(m) = mine.iter().find(|m| m.id == cat) else { continue };
+        let key = match m.group_id {
+            Some(g) => Key::Group(g),
+            None => match key_of(row_group(draft, ai)) {
+                Key::Ungrouped => Key::Ungrouped,
+                key => {
+                    add(key, ai, &mut out);
+                    key
+                }
+            },
+        };
+        placed.insert(cat, key);
+    }
+    for row in rows {
+        match *row {
+            Row::Pair { ai, mine: cat, choice: Choice::Both, .. } => {
+                add(placed.get(&cat).copied().unwrap_or(Key::Ungrouped), ai, &mut out)
+            }
+            Row::New { ai, choice: Choice::Add } => add(key_of(row_group(draft, ai)), ai, &mut out),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Where a moved term goes: one of yours, or the category made from an AI category.
@@ -620,7 +703,9 @@ impl Store {
             return Err(Error::NotFound);
         }
         let mine = mine_of(&tx)?;
-        let rows = rows(draft, &mine);
+        let fill = fill_of(&tx)?;
+        let detail = crate::category_limits::detail_of(&tx)?;
+        let rows = rows(draft, &mine, &fill, detail);
         if let Some((&temp, _)) = rows.name_taken.iter().next() {
             return Err(Error::Invalid(format!(
                 "name taken: \"{}\" is already one of your categories",
@@ -632,6 +717,13 @@ impl Store {
                 "name taken: two new categories are called \"{}\"",
                 ai_name(draft, temp).trim()
             )));
+        }
+        let full = overfull(draft, &mine, &fill, detail, &rows.rows);
+        for row in &rows.rows {
+            let (Row::Pair { ai: temp, .. } | Row::New { ai: temp, .. }) = *row else { continue };
+            if let Some(f) = full.get(&temp) {
+                return Err(Error::GroupFull { group: f.group, name: f.name.clone(), count: f.count, limit: f.limit });
+            }
         }
         let mut report = CompareReport::default();
         let mut groups = Groups { draft, made: HashMap::new() };
@@ -752,6 +844,10 @@ impl Store {
 mod tests {
     use super::*;
 
+    fn roomy() -> Fill {
+        Fill::empty(Detail::Detailed)
+    }
+
     fn ai(temp: u32, name: &str, terms: &[i64]) -> AiCategory {
         AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
     }
@@ -805,16 +901,16 @@ mod tests {
         let a = [ai(1, "Climate", &[1, 2, 3])];
         let m = [mine(10, "Environment", &[1, 2, 3]), mine(11, "Other", &[])];
         let d = draft(a.to_vec(), &[(1, edit(Pairing::With(11), None))]);
-        let r = rows(&d, &m);
+        let r = rows(&d, &m, &roomy(), Detail::Detailed);
         assert_eq!(r.rows[0], Row::Pair { ai: 1, mine: 11, shared: 0, choice: Choice::Yours });
         assert_eq!(r.rows[1], Row::Kept { mine: 10 });
         let d = draft(a.to_vec(), &[(1, edit(Pairing::None, None))]);
-        let r = rows(&d, &m);
+        let r = rows(&d, &m, &roomy(), Detail::Detailed);
         assert_eq!(r.rows[0], Row::New { ai: 1, choice: Choice::Add });
         assert!(r.rows.contains(&Row::Kept { mine: 10 }));
         // A With to a category that is gone falls back to auto.
         let d = draft(a.to_vec(), &[(1, edit(Pairing::With(99), None))]);
-        assert!(matches!(rows(&d, &m).rows[0], Row::Pair { mine: 10, shared: 3, .. }));
+        assert!(matches!(rows(&d, &m, &roomy(), Detail::Detailed).rows[0], Row::Pair { mine: 10, shared: 3, .. }));
     }
 
     #[test]
@@ -822,7 +918,7 @@ mod tests {
         let a = [ai(1, "A", &[1, 2, 3]), ai(2, "B", &[7])];
         let m = [mine(10, "X", &[1, 2, 3, 7])];
         let d = draft(a.to_vec(), &[(2, edit(Pairing::With(10), None))]);
-        let r = rows(&d, &m);
+        let r = rows(&d, &m, &roomy(), Detail::Detailed);
         assert!(matches!(r.rows[0], Row::New { ai: 1, .. }));
         assert!(matches!(r.rows[1], Row::Pair { ai: 2, mine: 10, .. }));
     }
@@ -831,7 +927,7 @@ mod tests {
     fn defaults_are_yours_and_add() {
         let a = [ai(1, "A", &[1, 2]), ai(2, "Zzz", &[50])];
         let m = [mine(10, "X", &[1, 2])];
-        let r = rows(&draft(a.to_vec(), &[]), &m);
+        let r = rows(&draft(a.to_vec(), &[]), &m, &roomy(), Detail::Detailed);
         assert_eq!(r.rows[0], Row::Pair { ai: 1, mine: 10, shared: 2, choice: Choice::Yours });
         assert_eq!(r.rows[1], Row::New { ai: 2, choice: Choice::Add });
     }
@@ -844,14 +940,14 @@ mod tests {
             a.to_vec(),
             &[(1, edit(Pairing::Auto, Some(Choice::Add))), (2, edit(Pairing::Auto, Some(Choice::Ai)))],
         );
-        let r = rows(&d, &m);
+        let r = rows(&d, &m, &roomy(), Detail::Detailed);
         assert!(matches!(r.rows[0], Row::Pair { choice: Choice::Yours, .. }));
         assert!(matches!(r.rows[1], Row::New { choice: Choice::Add, .. }));
         let d = draft(
             a.to_vec(),
             &[(1, edit(Pairing::Auto, Some(Choice::Both))), (2, edit(Pairing::Auto, Some(Choice::Skip)))],
         );
-        let r = rows(&d, &m);
+        let r = rows(&d, &m, &roomy(), Detail::Detailed);
         assert!(matches!(r.rows[0], Row::Pair { choice: Choice::Both, .. }));
         assert!(matches!(r.rows[1], Row::New { choice: Choice::Skip, .. }));
     }
@@ -860,11 +956,11 @@ mod tests {
     fn matches_yours_when_all_pairs_share_names() {
         let m = [mine(10, "Sport", &[1, 2]), mine(11, "Extra", &[])];
         let same = draft(vec![ai(1, "sport", &[1, 2])], &[]);
-        assert!(rows(&same, &m).matches_yours);
+        assert!(rows(&same, &m, &roomy(), Detail::Detailed).matches_yours);
         let diff = draft(vec![ai(1, "Games", &[1, 2])], &[]);
-        assert!(!rows(&diff, &m).matches_yours);
+        assert!(!rows(&diff, &m, &roomy(), Detail::Detailed).matches_yours);
         let with_new = draft(vec![ai(1, "sport", &[1, 2]), ai(2, "Zzz", &[50])], &[]);
-        assert!(!rows(&with_new, &m).matches_yours);
+        assert!(!rows(&with_new, &m, &roomy(), Detail::Detailed).matches_yours);
     }
 
     #[test]
@@ -879,10 +975,10 @@ mod tests {
     fn both_or_add_with_a_taken_name_is_flagged() {
         let m = [mine(10, "tech", &[])];
         let d = draft(vec![ai(1, "Tech", &[50])], &[(1, edit(Pairing::None, None))]);
-        let r = rows(&d, &m);
+        let r = rows(&d, &m, &roomy(), Detail::Detailed);
         assert_eq!(r.name_taken, BTreeMap::from([(1, 10)]));
         let d = draft(vec![ai(1, "Tech", &[50])], &[(1, edit(Pairing::None, Some(Choice::Skip)))]);
-        assert!(rows(&d, &m).name_taken.is_empty());
+        assert!(rows(&d, &m, &roomy(), Detail::Detailed).name_taken.is_empty());
     }
 
     #[test]
@@ -892,15 +988,25 @@ mod tests {
             vec![ai(1, "Science", &[50]), ai(2, "Games", &[1, 2]), ai(3, "science ", &[51]), ai(4, "Science", &[52])];
         // 2 pairs with Sport and is set to Both under a name that clashes with 1 once edited.
         let both = RowEdit { choice: Some(Choice::Both), name: Some("SCIENCE".into()), ..RowEdit::default() };
-        let r = rows(&draft(cats.clone(), &[(2, both.clone())]), &m);
+        let r = rows(&draft(cats.clone(), &[(2, both.clone())]), &m, &roomy(), Detail::Detailed);
         assert_eq!(r.name_clash, BTreeSet::from([2, 3, 4]), "every later row of the name, in row order");
         assert!(r.name_taken.is_empty());
         // A skipped row and a Yours row do not count.
         let skip = edit(Pairing::Auto, Some(Choice::Skip));
-        let r = rows(&draft(cats.clone(), &[(1, skip.clone()), (2, both.clone()), (3, skip)]), &m);
+        let r = rows(
+            &draft(cats.clone(), &[(1, skip.clone()), (2, both.clone()), (3, skip)]),
+            &m,
+            &roomy(),
+            Detail::Detailed,
+        );
         assert_eq!(r.name_clash, BTreeSet::from([4]));
         let yours = RowEdit { choice: Some(Choice::Yours), ..both };
-        let r = rows(&draft(vec![ai(1, "Science", &[50]), ai(2, "Games", &[1, 2])], &[(2, yours)]), &m);
+        let r = rows(
+            &draft(vec![ai(1, "Science", &[50]), ai(2, "Games", &[1, 2])], &[(2, yours)]),
+            &m,
+            &roomy(),
+            Detail::Detailed,
+        );
         assert!(r.name_clash.is_empty());
     }
 
@@ -927,5 +1033,53 @@ mod tests {
         let id = s.save_compare_draft(&d, Provider::Openai, "m").unwrap();
         assert!(matches!(s.apply_compare_draft(id, &d), Err(Error::Invalid(_))));
         assert_eq!(s.compare_mine().unwrap(), vec![], "nothing was made");
+    }
+
+    fn group_fill(count: usize, limit: usize) -> Fill {
+        let mut f = Fill::empty(Detail::Detailed);
+        f.groups.insert(1, crate::category_limits::GroupFill { count, limit, own_limit: None });
+        f
+    }
+
+    fn into(g: GroupRef) -> RowEdit {
+        RowEdit { group: GroupEdit::Set(Some(g)), ..RowEdit::default() }
+    }
+
+    #[test]
+    fn adding_past_the_limit_flags_later_rows() {
+        let cats: Vec<_> = (1..=4).map(|t| ai(t, &format!("N{t}"), &[])).collect();
+        let into1 = |extra: Option<(u32, Choice)>| {
+            let mut edits: Vec<(u32, RowEdit)> = (1..=4).map(|t| (t, into(GroupRef::Existing(1)))).collect();
+            if let Some((t, c)) = extra {
+                edits[t as usize - 1].1.choice = Some(c);
+            }
+            edits
+        };
+        let fill = group_fill(6, 8);
+        let r = rows(&draft(cats.clone(), &into1(None)), &[], &fill, Detail::Detailed);
+        assert_eq!(r.full.keys().copied().collect::<Vec<_>>(), vec![3, 4]);
+        let r = rows(&draft(cats, &into1(Some((3, Choice::Skip)))), &[], &fill, Detail::Detailed);
+        assert_eq!(r.full.keys().copied().collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn an_ungrouped_pair_counts_when_it_takes_a_full_group() {
+        let a = [ai(1, "Climate", &[1, 2])];
+        let m = [mine(10, "Environment", &[1, 2])];
+        let fill = group_fill(8, 8);
+        let d = draft(a.to_vec(), &[(1, into(GroupRef::Existing(1)))]);
+        assert!(rows(&d, &m, &fill, Detail::Detailed).full.contains_key(&1));
+        let d = draft(a.to_vec(), &[(1, RowEdit { group: GroupEdit::Set(None), ..RowEdit::default() })]);
+        assert!(rows(&d, &m, &fill, Detail::Detailed).full.is_empty());
+    }
+
+    #[test]
+    fn a_new_group_starts_empty() {
+        let cats: Vec<_> = (1..=5).map(|t| ai(t, &format!("N{t}"), &[])).collect();
+        let edits: Vec<_> = (1..=5).map(|t| (t, into(GroupRef::New(1)))).collect();
+        let mut d = draft(cats, &edits);
+        d.proposal.groups.push(AiGroup { temp: 1, name: "Sport".into() });
+        let r = rows(&d, &[], &Fill::empty(Detail::Simple), Detail::Simple);
+        assert_eq!(r.full, BTreeMap::from([(5, "Sport".to_string())]));
     }
 }

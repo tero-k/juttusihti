@@ -58,9 +58,31 @@ pub struct Fill {
     pub ungrouped: GroupFill,
     /// The groups in tree order, for [`Fill::over_groups`].
     order: Vec<GroupId>,
+    names: HashMap<GroupId, String>,
+}
+
+impl Default for Fill {
+    fn default() -> Self {
+        Fill::empty(Detail::default())
+    }
 }
 
 impl Fill {
+    /// No groups and nothing in Ungrouped, at this detail level.
+    pub fn empty(detail: Detail) -> Fill {
+        Fill {
+            groups: HashMap::new(),
+            ungrouped: GroupFill { count: 0, limit: detail.limit(), own_limit: None },
+            order: Vec::new(),
+            names: HashMap::new(),
+        }
+    }
+
+    /// The name of a group, or "Ungrouped".
+    pub fn name_of(&self, group: Option<GroupId>) -> &str {
+        group.and_then(|g| self.names.get(&g)).map_or("Ungrouped", String::as_str)
+    }
+
     pub fn of(&self, group: Option<GroupId>) -> GroupFill {
         match group {
             Some(g) => self.groups.get(&g).copied().unwrap_or(self.ungrouped),
@@ -79,7 +101,7 @@ impl Fill {
     }
 }
 
-fn detail_of(conn: &Connection) -> Result<Detail> {
+pub(crate) fn detail_of(conn: &Connection) -> Result<Detail> {
     let value: Option<String> =
         conn.query_row("SELECT value FROM settings WHERE key = ?1", [DETAIL_KEY], |r| r.get(0)).optional()?;
     Ok(value.and_then(|v| serde_json::from_value(serde_json::Value::String(v)).ok()).unwrap_or_default())
@@ -88,22 +110,25 @@ fn detail_of(conn: &Connection) -> Result<Detail> {
 pub(crate) fn fill_of(conn: &Connection) -> Result<Fill> {
     let level = detail_of(conn)?.limit();
     let mut stmt = conn.prepare(
-        "SELECT g.id, g.category_limit, COUNT(c.id)
+        "SELECT g.id, g.category_limit, COUNT(c.id), g.name
          FROM category_groups g LEFT JOIN categories c ON c.group_id = g.id
          GROUP BY g.id ORDER BY g.position, g.name COLLATE NOCASE, g.id",
     )?;
     let mut groups = HashMap::new();
     let mut order = Vec::new();
-    let rows =
-        stmt.query_map([], |r| Ok((r.get::<_, GroupId>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, i64>(2)?)))?;
+    let mut names = HashMap::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, GroupId>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+    })?;
     for row in rows {
-        let (id, own_limit, count) = row?;
+        let (id, own_limit, count, name) = row?;
+        names.insert(id, name);
         let limit = own_limit.map_or(level, |l| l as usize);
         groups.insert(id, GroupFill { count: count as usize, limit, own_limit });
         order.push(id);
     }
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM categories WHERE group_id IS NULL", [], |r| r.get(0))?;
-    Ok(Fill { groups, ungrouped: GroupFill { count: count as usize, limit: level, own_limit: None }, order })
+    Ok(Fill { groups, ungrouped: GroupFill { count: count as usize, limit: level, own_limit: None }, order, names })
 }
 
 /// Refuses with [`Error::GroupFull`] when the group has no room for one more category.
