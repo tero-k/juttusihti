@@ -44,6 +44,9 @@ debug = false
 # Security fixes Servo 0.8's exact pins do not allow yet; see vendor/README.md. Remove each once
 # Servo depends on a fixed version.
 [patch.crates-io]
+# cookie 0.16.2 (pinned by Servo's webdriver) with the private-cookie nonce from the OS, as in
+# cookie 0.18.3 (RUSTSEC-2026-0594). Only the 0.16 requirement uses it; cookie 0.18 comes from crates.io.
+cookie = { path = "vendor/cookie" }
 # The released rsa 0.10.0 (Marvin timing fix, RUSTSEC-2023-0071) under the rc.19 version Servo pins.
 rsa = { path = "vendor/rsa" }
 # Servo's WebCrypto, with one line adapted to rsa 0.10.0's `primes()` returning `Odd<BoxedUint>`.
