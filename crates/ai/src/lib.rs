@@ -15,6 +15,7 @@ pub mod factcheck;
 pub mod prompts;
 mod providers;
 pub mod runner;
+pub mod simplify;
 pub mod sources;
 
 use std::sync::Arc;
