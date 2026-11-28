@@ -568,3 +568,29 @@ fn term_rows_names_exactly_the_given_terms() {
     assert!(!rows.iter().any(|t| t.id == b));
     assert!(s.term_rows(&[]).unwrap().is_empty());
 }
+
+#[test]
+fn apply_refuses_a_full_group() {
+    let mut s = store_with(&["a", "b"]);
+    let sport = s.create_group("Sport").unwrap();
+    s.set_group_limit(sport, Some(1)).unwrap();
+    let held = s.create_category("Tennis").unwrap();
+    s.conn().execute("UPDATE categories SET group_id = ?1 WHERE id = ?2", [sport, held]).unwrap();
+    let before = count_categories(&s);
+    let d = compare(
+        vec![],
+        vec![
+            ai_cat(&s, 1, "Golf", Some(GroupRef::Existing(sport)), &["a"]),
+            ai_cat(&s, 2, "Chess", Some(GroupRef::Existing(sport)), &["b"]),
+        ],
+        &[],
+    );
+    let id = s.save_compare_draft(&d, Provider::Anthropic, "m").unwrap();
+    assert!(matches!(
+        s.apply_compare_draft(id, &d),
+        Err(Error::GroupFull { name, count: 1, limit: 1, .. }) if name == "Sport"
+    ));
+    assert_eq!(count_categories(&s), before);
+    assert_eq!(filed(&s, "a"), None);
+    assert_eq!(s.pending_compare_draft().unwrap().map(|p| p.0), Some(id));
+}
