@@ -9,6 +9,14 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+### Added
+
+- **AI suggestions fit your group limits.** Compare with AI is now told each group's limit and
+  your categories, and plans around them: it files its categories into similar ones of yours,
+  proposes merging your categories to make room (shown under **Make room**, with Merge or Skip,
+  undoable from History), and only last proposes a new group. The consent panel now says that
+  your category names and group limits are sent; article text never is.
+
 ## [0.8.0] - 2026-11-29
 
 Choose exactly how many categories each group holds. Dependencies are up to date, and a secret

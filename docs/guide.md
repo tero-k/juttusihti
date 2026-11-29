@@ -98,11 +98,21 @@ your own, so you can take the parts you like.
 
 It first shows what will be sent and an estimate, and sends only when you consent. It sends the
 publisher terms with their feed titles, up to 150 headlines from feeds that give no publisher
-categories, and your group names. It never sends your category names or article text.
+categories, your group names with their limits, and your category names with the publisher terms
+filed under them. It never sends article text.
 
-The AI proposes its own set of categories. Juttusihti pairs them with yours by shared publisher
-terms (or the same name), and you can change a pairing with **Pair with…**. You then see both
-sides next to each other:
+The AI proposes its own set of categories that fits your group limits. When one of its categories
+is one of yours, it says so and the two are paired; Juttusihti pairs the rest with yours by shared
+publisher terms (or the same name), and you can change a pairing with **Pair with…**. When a group
+would hold more than its limit, the AI tries, in this order:
+
+1. Filing its category into a similar one of yours, so nothing is added.
+2. Merging some of your categories in that group to make room. These show at the top under
+   **Make room in …**: change the name if you like, and choose **Merge** or **Skip**. Merges go
+   into History, so **Undo** brings the categories back.
+3. Only last, a new group for it.
+
+You then see both sides next to each other:
 
 - For each pair, choose **Yours**, **AI** or **Both**.
 - For each new AI category, choose **Add** or **Skip**.
@@ -136,8 +146,9 @@ A full group takes no more:
 
 - Moving a category into it is refused (**Simplify…** or **Raise the limit** is offered).
 - ✨ on Uncategorized does not create categories there.
-- **Compare with AI** waits until the rows that would overfill a group are skipped or sent
-  elsewhere.
+- **Compare with AI** plans its suggestions to fit, merging your categories to make room where
+  needed; if a row would still overfill a group (for example after you skip a merge), **Apply**
+  waits until it is skipped or sent elsewhere.
 
 What you do yourself in Ungrouped is never limited, and a category you create starts there.
 
