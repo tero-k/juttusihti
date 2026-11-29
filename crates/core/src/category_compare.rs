@@ -8,7 +8,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow, insert_category};
-use crate::category_compare_merge::merge_name;
+use crate::category_compare_merge::{merge_name, merged_view};
+use crate::category_history::{HistoryKind, merge_set, save_history};
 use crate::category_limits::{Detail, Fill, fill_of};
 use crate::normalize::normalize_text;
 use crate::pricing::Provider;
@@ -675,6 +676,9 @@ pub fn moves(draft: &CompareDraft, mine: &[Mine], rows: &Rows) -> (Vec<Move>, Ve
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CompareReport {
     pub renamed: usize,
+    /// Merges run, and how many of your categories went into them.
+    pub merged: usize,
+    pub merged_from: usize,
     pub added: usize,
     /// Ungrouped categories of yours put into a group.
     pub grouped: usize,
@@ -690,6 +694,9 @@ pub fn report_text(r: &CompareReport) -> String {
     let mut parts = Vec::new();
     if r.renamed > 0 {
         parts.push(format!("renamed {}", r.renamed));
+    }
+    if r.merged > 0 {
+        parts.push(format!("merged {} categories into {}", r.merged_from, r.merged));
     }
     if r.added > 0 {
         parts.push(format!("added {}", plural(r.added, "category", "categories")));
@@ -810,9 +817,39 @@ impl Store {
         if !draft_is_pending(&tx, COMPARE_KIND, id)? {
             return Err(Error::NotFound);
         }
+        let detail = crate::category_limits::detail_of(&tx)?;
+        let mut report = CompareReport::default();
+
+        // The merges first, so the rest sees the room they make. A merge whose categories
+        // changed meanwhile is skipped.
+        let view = merged_view(draft, &mine_of(&tx)?, &fill_of(&tx)?);
+        let planned = rows(&view.draft, &view.mine, &view.fill, detail);
+        if let Some(temp) = planned.merge_name_taken.first() {
+            let merge = view.draft.proposal.merges.iter().find(|m| m.temp == *temp).expect("a merge of the view");
+            return Err(Error::Invalid(format!(
+                "name taken: \"{}\" is already one of your categories",
+                merge_name(&view.draft, merge, &view.mine)
+            )));
+        }
+        let wanted =
+            draft.proposal.merges.iter().filter(|m| !draft.merges.get(&m.temp).is_some_and(|e| e.skip)).count();
+        report.skipped += wanted - view.draft.proposal.merges.len();
+        let before = mine_of(&tx)?;
+        let mut records = Vec::new();
+        for merge in &view.draft.proposal.merges {
+            let name = merge_name(draft, merge, &before);
+            records.push(merge_set(&tx, merge.kept, &merge.members, &name)?);
+            report.merged += 1;
+            report.merged_from += merge.members.iter().collect::<BTreeSet<_>>().len();
+        }
+        if !records.is_empty() {
+            let summary = format!("AI suggestions: merged {} categories into {}.", report.merged_from, report.merged);
+            save_history(&tx, HistoryKind::Simplify, &summary, &records)?;
+        }
+        let draft = &view.draft;
+
         let mine = mine_of(&tx)?;
         let fill = fill_of(&tx)?;
-        let detail = crate::category_limits::detail_of(&tx)?;
         let rows = rows(draft, &mine, &fill, detail);
         if let Some((&temp, _)) = rows.name_taken.iter().next() {
             return Err(Error::Invalid(format!(
@@ -833,7 +870,6 @@ impl Store {
                 return Err(Error::GroupFull { group: f.group, name: f.name.clone(), count: f.count, limit: f.limit });
             }
         }
-        let mut report = CompareReport::default();
         let mut groups = Groups { draft, made: HashMap::new() };
         // The group of each of yours, as it stands after placing.
         let mut group_of: HashMap<CategoryId, Option<GroupId>> = mine.iter().map(|m| (m.id, m.group_id)).collect();

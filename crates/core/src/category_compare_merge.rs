@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn an_empty_name_falls_back_to_the_kept() {
-        let (mut draft, mine, fill) = setup();
+        let (mut draft, mine, _) = setup();
         draft.proposal.merges[0].name = " ".into();
         assert_eq!(merge_name(&draft, &draft.proposal.merges[0], &mine), "A");
     }
