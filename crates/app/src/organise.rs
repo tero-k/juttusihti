@@ -2691,7 +2691,7 @@ mod tests {
         let plan = compare_plan(&st, Ok(()));
         assert_eq!(
             plan.sends_line(),
-            "Sends 2 publisher terms with their feed names and your group names to OpenAI. Not your category names."
+            "Sends 2 publisher terms with their feed names and your group names and limits to OpenAI."
         );
         assert_eq!(plan.blocker(), None);
         assert_eq!(st.handle(Msg::Planned(st.generation, Ok(plan.clone()))), Effect::None);
