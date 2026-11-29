@@ -16,7 +16,7 @@ use juttusihti_core::categories::{CategoryId, Group, TermId, TermRow};
 use juttusihti_core::category_compare::{AiMerge, MergeEdit};
 use juttusihti_core::category_compare::{
     AiProposal, Choice, CompareDraft, CompareInput, GroupEdit, GroupRef, MAX_HEADLINES, Mine, Move, Pairing, Row, Rows,
-    Stay, Target, ai_name, moves, rows,
+    Stay, Target, ai_name, moves,
 };
 use juttusihti_core::category_compare_merge::{mergeable, merged_rows};
 use juttusihti_core::category_limits::{Detail, Fill as Room};

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::categories::CategoryId;
 use crate::category_compare::{AiMerge, Choice, CompareDraft, Mine, Pairing, Rows, rows};
 use crate::category_limits::{Detail, Fill};
 use crate::normalize::normalize_text;
@@ -80,20 +81,37 @@ pub fn merged_view(draft: &CompareDraft, mine: &[Mine], fill: &Fill) -> MergedVi
     out_draft.proposal.merges = applied.iter().map(|(m, _)| m.clone()).collect();
     // Pairings to a merged category go to the kept one. Only the first (in the AI's order) can
     // pair with it; the others become new categories, skipped unless the user adds them.
-    let mut claimed = BTreeSet::new();
+    // A pairing straight to a kept category holds it before any redirected one.
+    let mut claimed: BTreeSet<_> = out_draft
+        .edits
+        .values()
+        .filter_map(|e| match e.pairing {
+            Pairing::With(id) if applied.iter().any(|(m, _)| m.kept == id) => Some(id),
+            _ => None,
+        })
+        .collect();
     for edit in out_draft.edits.values_mut() {
         if let Pairing::With(id) = edit.pairing
+            && id_redirects(id, &applied)
             && let Some((m, _)) = applied.iter().find(|(_, members)| members.contains(&id))
         {
             if claimed.insert(m.kept) {
                 edit.pairing = Pairing::With(m.kept);
             } else {
                 edit.pairing = Pairing::None;
-                edit.choice = Some(Choice::Skip);
+                // The user's own Add (or Skip) on the new row stands.
+                if !matches!(edit.choice, Some(Choice::Add | Choice::Skip)) {
+                    edit.choice = Some(Choice::Skip);
+                }
             }
         }
     }
     MergedView { draft: out_draft, mine: out_mine, fill: out_fill }
+}
+
+/// Whether a pairing to `id` must move: `id` is a merged-away member, not a kept category.
+fn id_redirects(id: CategoryId, applied: &[(AiMerge, BTreeSet<CategoryId>)]) -> bool {
+    applied.iter().any(|(m, members)| members.contains(&id) && m.kept != id)
 }
 
 /// The merged view and its rows. A merge's name also counts as taken when a category outside
@@ -229,6 +247,28 @@ mod tests {
         assert!(r.rows.iter().any(|row| matches!(row, Row::Pair { ai: 1, mine: 10, .. })), "{:?}", r.rows);
         assert!(r.rows.contains(&Row::New { ai: 2, choice: Choice::Skip }), "{:?}", r.rows);
         assert!(r.full.is_empty());
+        // Choosing Add on that row sticks (and the group is full again).
+        draft.edits.get_mut(&2).unwrap().choice = Some(Choice::Add);
+        let r = rows_of(&merged_view(&draft, &mine, &fill));
+        assert!(r.rows.contains(&Row::New { ai: 2, choice: Choice::Add }), "{:?}", r.rows);
+    }
+
+    #[test]
+    fn a_direct_pairing_to_the_kept_wins_over_a_redirected_one() {
+        let (mut draft, mine, fill) = setup();
+        draft.proposal.categories.push(AiCategory {
+            temp: 2,
+            name: "A2".into(),
+            group: None,
+            terms: vec![],
+            into: None,
+        });
+        let yours = |id| RowEdit { pairing: Pairing::With(id), choice: Some(Choice::Yours), ..RowEdit::default() };
+        draft.edits.insert(1, yours(11));
+        draft.edits.insert(2, yours(10));
+        let r = rows_of(&merged_view(&draft, &mine, &fill));
+        assert!(r.rows.iter().any(|row| matches!(row, Row::Pair { ai: 2, mine: 10, .. })), "{:?}", r.rows);
+        assert!(r.rows.contains(&Row::New { ai: 1, choice: Choice::Skip }), "{:?}", r.rows);
     }
 
     #[test]
