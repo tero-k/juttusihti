@@ -701,3 +701,17 @@ fn apply_refuses_a_taken_merge_name() {
     assert!(matches!(save_and_apply(&mut s, &d), Err(Error::Invalid(m)) if m.contains("name taken")));
     assert_eq!(cat_by_name(&s, "Hockey"), Some(hockey), "nothing changed");
 }
+
+#[test]
+fn ai_on_the_kept_row_keeps_the_merge_name() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    let mut d = merge_and_golf(&s, sport, hockey, jaakiekko, "Pallopelit");
+    d.proposal.categories.push(ai_cat(&s, 2, "Ice hockey", Some(GroupRef::Existing(sport)), &["nhl"]));
+    d.edits.insert(2, RowEdit { pairing: Pairing::With(jaakiekko), choice: Some(Choice::Ai), ..RowEdit::default() });
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(cat_name(&s, jaakiekko), "Pallopelit");
+    assert_eq!(r.renamed, 0);
+    let entry = s.history().unwrap().into_iter().next().unwrap();
+    s.undo(entry.id).unwrap();
+    assert_eq!(cat_name(&s, jaakiekko), "Jääkiekko", "Undo restores the name");
+}

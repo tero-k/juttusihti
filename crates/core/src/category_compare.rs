@@ -916,9 +916,14 @@ impl Store {
 
         // Ai on a pair: yours takes the AI's name unless another category has it. Repeated so a
         // name freed by another rename can still be taken.
+        // A category a merge just named keeps the merge's name.
+        let merged_into: BTreeSet<CategoryId> = draft.proposal.merges.iter().map(|m| m.kept).collect();
         let mut renames: Vec<(CategoryId, &str, String)> = Vec::new();
         for row in &rows.rows {
             let Row::Pair { ai, mine: cat, choice: Choice::Ai, .. } = *row else { continue };
+            if merged_into.contains(&cat) {
+                continue;
+            }
             let name = ai_name(draft, ai).trim();
             let current = &mine.iter().find(|m| m.id == cat).expect("paired with a known category").name;
             if name == current {
