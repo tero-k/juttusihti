@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow, insert_category};
-use crate::category_compare_merge::{merge_name, merged_view};
+use crate::category_compare_merge::{merge_name, merged_rows};
 use crate::category_history::{HistoryKind, merge_set, save_history};
 use crate::category_limits::{Detail, Fill, fill_of};
 use crate::normalize::normalize_text;
@@ -822,8 +822,7 @@ impl Store {
 
         // The merges first, so the rest sees the room they make. A merge whose categories
         // changed meanwhile is skipped.
-        let view = merged_view(draft, &mine_of(&tx)?, &fill_of(&tx)?);
-        let planned = rows(&view.draft, &view.mine, &view.fill, detail);
+        let (view, planned) = merged_rows(draft, &mine_of(&tx)?, &fill_of(&tx)?, detail);
         if let Some(temp) = planned.merge_name_taken.first() {
             let merge = view.draft.proposal.merges.iter().find(|m| m.temp == *temp).expect("a merge of the view");
             return Err(Error::Invalid(format!(

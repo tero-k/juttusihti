@@ -3,8 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::category_compare::{AiMerge, CompareDraft, Mine, Pairing};
-use crate::category_limits::Fill;
+use crate::category_compare::{AiMerge, Choice, CompareDraft, Mine, Pairing, Rows, rows};
+use crate::category_limits::{Detail, Fill};
+use crate::normalize::normalize_text;
 
 /// The draft, your categories and the fill after the accepted merges.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,11 +19,12 @@ pub struct MergedView {
 
 /// The name a merge gives: the edited name, else the AI's, else the kept category's.
 pub fn merge_name(draft: &CompareDraft, merge: &AiMerge, mine: &[Mine]) -> String {
+    // A name without letters or digits could not be saved: it counts as none.
+    let usable = |n: &&str| !normalize_text(n).is_empty();
     let edited = draft.merges.get(&merge.temp).and_then(|e| e.name.as_deref()).map(str::trim);
-    let ai = Some(merge.name.trim());
     edited
-        .filter(|n| !n.is_empty())
-        .or(ai.filter(|n| !n.is_empty()))
+        .filter(usable)
+        .or(Some(merge.name.trim()).filter(usable))
         .map(str::to_string)
         .or_else(|| mine.iter().find(|m| m.id == merge.kept).map(|m| m.name.clone()))
         .unwrap_or_default()
@@ -76,14 +78,37 @@ pub fn merged_view(draft: &CompareDraft, mine: &[Mine], fill: &Fill) -> MergedVi
     }
     let mut out_draft = draft.clone();
     out_draft.proposal.merges = applied.iter().map(|(m, _)| m.clone()).collect();
+    // Pairings to a merged category go to the kept one. Only the first (in the AI's order) can
+    // pair with it; the others become new categories, skipped unless the user adds them.
+    let mut claimed = BTreeSet::new();
     for edit in out_draft.edits.values_mut() {
         if let Pairing::With(id) = edit.pairing
             && let Some((m, _)) = applied.iter().find(|(_, members)| members.contains(&id))
         {
-            edit.pairing = Pairing::With(m.kept);
+            if claimed.insert(m.kept) {
+                edit.pairing = Pairing::With(m.kept);
+            } else {
+                edit.pairing = Pairing::None;
+                edit.choice = Some(Choice::Skip);
+            }
         }
     }
     MergedView { draft: out_draft, mine: out_mine, fill: out_fill }
+}
+
+/// The merged view and its rows. A merge's name also counts as taken when a category outside
+/// the merge holds it now, even if another merge renames or removes that category: Apply runs
+/// the merges one by one, so the name is still taken when this merge renames its kept one.
+pub fn merged_rows(draft: &CompareDraft, mine: &[Mine], fill: &Fill, detail: Detail) -> (MergedView, Rows) {
+    let v = merged_view(draft, mine, fill);
+    let mut r = rows(&v.draft, &v.mine, &v.fill, detail);
+    for merge in &v.draft.proposal.merges {
+        let name = normalize_text(&merge_name(&v.draft, merge, mine));
+        if mine.iter().any(|m| !merge.members.contains(&m.id) && normalize_text(&m.name) == name) {
+            r.merge_name_taken.insert(merge.temp);
+        }
+    }
+    (v, r)
 }
 
 #[cfg(test)]
@@ -184,6 +209,50 @@ mod tests {
     fn an_empty_name_falls_back_to_the_kept() {
         let (mut draft, mine, _) = setup();
         draft.proposal.merges[0].name = " ".into();
+        assert_eq!(merge_name(&draft, &draft.proposal.merges[0], &mine), "A");
+    }
+    #[test]
+    fn two_intos_landing_in_one_merge_keep_the_first_and_skip_the_rest() {
+        let (mut draft, mine, fill) = setup();
+        draft.proposal.categories.push(AiCategory {
+            temp: 2,
+            name: "B2".into(),
+            group: None,
+            terms: vec![],
+            into: None,
+        });
+        let yours = |id| RowEdit { pairing: Pairing::With(id), choice: Some(Choice::Yours), ..RowEdit::default() };
+        draft.edits.insert(1, yours(10));
+        draft.edits.insert(2, yours(11));
+        let v = merged_view(&draft, &mine, &fill);
+        let r = rows_of(&v);
+        assert!(r.rows.iter().any(|row| matches!(row, Row::Pair { ai: 1, mine: 10, .. })), "{:?}", r.rows);
+        assert!(r.rows.contains(&Row::New { ai: 2, choice: Choice::Skip }), "{:?}", r.rows);
+        assert!(r.full.is_empty());
+    }
+
+    #[test]
+    fn a_merge_name_held_now_by_a_category_another_merge_changes_is_flagged() {
+        let (mut draft, mut mine, mut fill) = setup();
+        mine.push(Mine { id: 13, name: "D".into(), group_id: Some(1), hidden: false, terms: vec![] });
+        fill.groups.get_mut(&1).unwrap().count = 4;
+        // Merge 1 renames A to "C" while C still holds it; merge 2 renames C to "CD".
+        draft.proposal.merges[0].name = "C".into();
+        draft.proposal.merges.push(AiMerge { temp: 2, name: "CD".into(), kept: 12, members: vec![12, 13] });
+        let (_, r) = merged_rows(&draft, &mine, &fill, Detail::Detailed);
+        assert_eq!(r.merge_name_taken, BTreeSet::from([1]));
+        // Merge 1 named "D", a member merge 2 removes.
+        draft.proposal.merges[0].name = "D".into();
+        let (_, r) = merged_rows(&draft, &mine, &fill, Detail::Detailed);
+        assert_eq!(r.merge_name_taken, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn a_name_without_letters_falls_back() {
+        let (mut draft, mine, _) = setup();
+        draft.merges.insert(1, MergeEdit { skip: false, name: Some("!!!".into()) });
+        assert_eq!(merge_name(&draft, &draft.proposal.merges[0], &mine), "AB");
+        draft.proposal.merges[0].name = "—".into();
         assert_eq!(merge_name(&draft, &draft.proposal.merges[0], &mine), "A");
     }
 }

@@ -18,7 +18,7 @@ use juttusihti_core::category_compare::{
     AiProposal, Choice, CompareDraft, CompareInput, GroupEdit, GroupRef, MAX_HEADLINES, Mine, Move, Pairing, Row, Rows,
     Stay, Target, ai_name, moves, rows,
 };
-use juttusihti_core::category_compare_merge::{mergeable, merged_view};
+use juttusihti_core::category_compare_merge::{mergeable, merged_rows};
 use juttusihti_core::category_limits::{Detail, Fill as Room};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 
@@ -91,10 +91,10 @@ impl ComparePlan {
         match self.input.mine.len() {
             0 => format!("Sends {terms}{headlines} and your group names and limits to {provider}."),
             1 => format!(
-                "Sends {terms}{headlines}, your group names and limits, and your 1 category name to {provider}."
+                "Sends {terms}{headlines}, your group names and limits, and your 1 category name with its group and terms to {provider}."
             ),
             n => format!(
-                "Sends {terms}{headlines}, your group names and limits, and your {n} category names to {provider}."
+                "Sends {terms}{headlines}, your group names and limits, and your {n} category names with their groups and terms to {provider}."
             ),
         }
     }
@@ -359,8 +359,7 @@ impl Compare {
 
     /// The rows as they stand once the accepted merges ran.
     fn rows(&self, mine: &[Mine]) -> Rows {
-        let v = merged_view(&self.draft, mine, &self.fill);
-        rows(&v.draft, &v.mine, &v.fill, self.detail)
+        merged_rows(&self.draft, mine, &self.fill, self.detail).1
     }
 
     /// Whether Apply or Cancel is running.
@@ -612,9 +611,7 @@ impl Compare {
                 text(value).size(SIZE_BODY).into()
             };
             let pick: Element<'a, CompareMsg> = if open {
-                style::segmented([(true, "Merge"), (false, "Skip")], !skip, move |b| {
-                    CompareMsg::MergeChoice(temp, b)
-                })
+                style::segmented([(true, "Merge"), (false, "Skip")], !skip, move |b| CompareMsg::MergeChoice(temp, b))
             } else {
                 style::note(if skip { "Skip" } else { "Merge" }).into()
             };
@@ -648,8 +645,7 @@ impl Compare {
         terms: &'a HashMap<TermId, TermRow>,
         message: Option<&'a Result<String, String>>,
     ) -> Element<'a, CompareMsg> {
-        let v = merged_view(&self.draft, mine, &self.fill);
-        let r = rows(&v.draft, &v.mine, &v.fill, self.detail);
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
         let (to_move, stays) = moves(&v.draft, &v.mine, &r);
         let has_pairs = r.rows.iter().any(|x| matches!(x, Row::Pair { .. }));
         let make_room = self.view_merges(mine, groups, &r.merge_name_taken);
@@ -1051,14 +1047,14 @@ mod tests {
             plan(i).sends_line(),
             concat!(
                 "Sends 12 publisher terms with their feed names, 30 headlines, your group names and limits, ",
-                "and your 2 category names to OpenAI."
+                "and your 2 category names with their groups and terms to OpenAI."
             )
         );
         let mut i = input(1, 0);
         i.mine = vec![mine(10, "A", &[])];
         assert_eq!(
             plan(i).sends_line(),
-            "Sends 1 publisher term with its feed name, your group names and limits, and your 1 category name to OpenAI."
+            "Sends 1 publisher term with its feed name, your group names and limits, and your 1 category name with its group and terms to OpenAI."
         );
         assert_eq!(
             plan(input(1, 0)).sends_line(),
