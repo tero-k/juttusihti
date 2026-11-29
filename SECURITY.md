@@ -90,7 +90,7 @@ Valuables:
 CI audits both lock files. Re-run `cargo audit` and `cargo audit --file crates/browser/Cargo.lock`
 before each release.
 
-**App workspace** (`Cargo.lock`, 633 crates): no vulnerabilities. On 2026-11-29 the dependencies
+**App workspace** (`Cargo.lock`, 631 crates): no vulnerabilities. On 2026-11-29 the dependencies
 were updated to their latest compatible releases, with rusqlite raised to 0.43 and the secret
 store moved to keyring-core 1 with its zbus Secret Service store, so the libdbus-based crates
 and the second copy of zvariant (4.x) are gone. `arrow` was updated to 60.1.0

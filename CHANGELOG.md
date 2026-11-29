@@ -9,6 +9,11 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-29
+
+Choose exactly how many categories each group holds. Dependencies are up to date, and a secret
+store that was not ready at first is found on the next try.
+
 ### Added
 
 - **Custom detail level.** Next to Simple, Balanced and Detailed, Custom lets you choose how many
@@ -19,6 +24,11 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - Dependencies updated, including rusqlite 0.43 and feed-rs 3.1. The secret store now uses
   keyring-core 1 with the Windows and Secret Service stores. Saved API keys are still found under
   the same names, and if the secret store is not ready at first use, the next try finds it.
+
+### Known issues
+
+- A feed date with a time-zone name outside RFC 822, such as `EET`, is read as UTC. Before 0.8.0
+  such an entry got no date. Numeric offsets like `+0200` are read correctly.
 
 ## [0.7.9] - 2026-11-29
 
@@ -457,7 +467,8 @@ for Windows and Linux.
 - FTS5 has no Finnish stemmer: search inflected words with a prefix, such as
   `työttömyysturva*`.
 
-[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.7.9...HEAD
+[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/tero-k/juttusihti/compare/v0.7.9...v0.8.0
 [0.7.9]: https://github.com/tero-k/juttusihti/compare/v0.7.8...v0.7.9
 [0.7.8]: https://github.com/tero-k/juttusihti/compare/v0.7.7...v0.7.8
 [0.7.7]: https://github.com/tero-k/juttusihti/compare/v0.7.6...v0.7.7
