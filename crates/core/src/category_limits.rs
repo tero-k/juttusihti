@@ -2,9 +2,9 @@
 //! every limited path makes before it adds a category to a group.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 
 use crate::categories::GroupId;
 use crate::store::Store;
@@ -13,14 +13,18 @@ use crate::{Error, Result};
 /// The settings key that holds the detail level.
 pub const DETAIL_KEY: &str = "category_detail";
 
+/// The numbers a group limit or a custom detail level may take.
+pub const LIMIT_RANGE: RangeInclusive<u32> = 1..=50;
+
 /// How many categories a group holds unless it has a limit of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Detail {
     Simple,
     #[default]
     Balanced,
     Detailed,
+    /// A number of the user's own, in [`LIMIT_RANGE`].
+    Custom(u32),
 }
 
 impl Detail {
@@ -29,6 +33,27 @@ impl Detail {
             Detail::Simple => 4,
             Detail::Balanced => 8,
             Detail::Detailed => 12,
+            Detail::Custom(n) => n as usize,
+        }
+    }
+
+    /// The settings value: `simple`, `balanced`, `detailed`, or the custom number.
+    pub fn to_setting(self) -> String {
+        match self {
+            Detail::Simple => "simple".into(),
+            Detail::Balanced => "balanced".into(),
+            Detail::Detailed => "detailed".into(),
+            Detail::Custom(n) => n.to_string(),
+        }
+    }
+
+    /// Reads a settings value; `None` for anything unknown or out of range.
+    pub fn from_setting(value: &str) -> Option<Detail> {
+        match value {
+            "simple" => Some(Detail::Simple),
+            "balanced" => Some(Detail::Balanced),
+            "detailed" => Some(Detail::Detailed),
+            n => n.parse().ok().filter(|n| LIMIT_RANGE.contains(n)).map(Detail::Custom),
         }
     }
 }
@@ -104,7 +129,7 @@ impl Fill {
 pub(crate) fn detail_of(conn: &Connection) -> Result<Detail> {
     let value: Option<String> =
         conn.query_row("SELECT value FROM settings WHERE key = ?1", [DETAIL_KEY], |r| r.get(0)).optional()?;
-    Ok(value.and_then(|v| serde_json::from_value(serde_json::Value::String(v)).ok()).unwrap_or_default())
+    Ok(value.and_then(|v| Detail::from_setting(&v)).unwrap_or_default())
 }
 
 pub(crate) fn fill_of(conn: &Connection) -> Result<Fill> {
@@ -155,15 +180,20 @@ impl Store {
         detail_of(self.conn())
     }
 
+    /// Sets the detail level; a custom number outside 1 to 50 is refused.
     pub fn set_category_detail(&self, detail: Detail) -> Result<()> {
-        let value = serde_json::to_value(detail)?;
-        self.set_setting(DETAIL_KEY, value.as_str().unwrap_or("balanced"))
+        if let Detail::Custom(n) = detail
+            && !LIMIT_RANGE.contains(&n)
+        {
+            return Err(Error::Invalid(format!("a detail level is 1 to 50, not {n}")));
+        }
+        self.set_setting(DETAIL_KEY, &detail.to_setting())
     }
 
     /// Sets a group's own limit (1 to 50), or `None` to follow the detail level.
     pub fn set_group_limit(&self, group: GroupId, limit: Option<u32>) -> Result<()> {
         if let Some(l) = limit
-            && !(1..=50).contains(&l)
+            && !LIMIT_RANGE.contains(&l)
         {
             return Err(Error::Invalid(format!("a group limit is 1 to 50, not {l}")));
         }

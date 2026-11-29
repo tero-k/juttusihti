@@ -28,6 +28,35 @@ fn detail_defaults_to_balanced_and_round_trips() {
 }
 
 #[test]
+fn custom_detail_round_trips_and_is_checked() {
+    let s = Store::open_in_memory().unwrap();
+    s.set_category_detail(Detail::Custom(10)).unwrap();
+    assert_eq!(s.category_detail().unwrap(), Detail::Custom(10));
+    assert_eq!(s.category_detail().unwrap().limit(), 10);
+    assert_eq!(s.fill().unwrap().ungrouped.limit, 10);
+    for bad in [0, 51] {
+        assert!(matches!(s.set_category_detail(Detail::Custom(bad)), Err(Error::Invalid(_))), "{bad}");
+    }
+    assert_eq!(s.category_detail().unwrap(), Detail::Custom(10), "a refused value saves nothing");
+    for raw in ["0", "99", "-3", ""] {
+        s.set_setting("category_detail", raw).unwrap();
+        assert_eq!(s.category_detail().unwrap(), Detail::Balanced, "{raw:?}");
+    }
+    s.set_setting("category_detail", "simple").unwrap();
+    assert_eq!(s.category_detail().unwrap(), Detail::Simple);
+}
+
+#[test]
+fn a_custom_level_limits_moves() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.set_category_detail(Detail::Custom(3)).unwrap();
+    let (g, _) = group_with(&mut s, "Sport", 3);
+    let extra = s.create_category("Extra").unwrap();
+    let err = s.move_category(extra, Some(g), 0).unwrap_err();
+    assert!(matches!(err, Error::GroupFull { count: 3, limit: 3, .. }), "{err:?}");
+}
+
+#[test]
 fn group_limit_overrides_detail() {
     let s = Store::open_in_memory().unwrap();
     let g = s.create_group("Sport").unwrap();

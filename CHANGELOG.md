@@ -9,6 +9,15 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+### Added
+
+- **Custom detail level.** Next to Simple, Balanced and Detailed, Custom lets you choose how many
+  categories each group holds, from 1 to 50. The control then reads Custom (n).
+
+### Changed
+
+- Dependencies updated.
+
 ## [0.7.9] - 2026-11-29
 
 A shorter category list that stays short: choose how detailed it is, let AI propose merges you
