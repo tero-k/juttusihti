@@ -17,6 +17,11 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   undoable from History), and only last proposes a new group. The consent panel now says that
   your category names and group limits are sent; article text never is.
 
+### Changed
+
+- **No upper cap on category limits.** A custom detail level and a group's own limit can now be
+  any number from 1 up; the old maximum of 50 is gone.
+
 ## [0.8.0] - 2026-11-29
 
 Choose exactly how many categories each group holds. Dependencies are up to date, and a secret

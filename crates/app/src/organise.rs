@@ -829,7 +829,7 @@ impl State {
             Msg::SaveDetail => {
                 let Some(Editing::Detail(typed)) = &self.editing else { return Effect::None };
                 let Some(Some(n)) = parse_limit(typed) else {
-                    self.message = Some(Err("The detail level is a number from 1 to 50.".into()));
+                    self.message = Some(Err("The detail level is a whole number, 1 or more.".into()));
                     return Effect::None;
                 };
                 self.editing = None;
@@ -856,7 +856,7 @@ impl State {
             Msg::SaveLimit => {
                 let Some(Editing::Limit(g, typed)) = &self.editing else { return Effect::None };
                 let Some(limit) = parse_limit(typed) else {
-                    self.message = Some(Err("The limit is a number from 1 to 50.".into()));
+                    self.message = Some(Err("The limit is a whole number, 1 or more.".into()));
                     return Effect::None;
                 };
                 let g = *g;
@@ -1367,7 +1367,7 @@ impl State {
         let mut page = column![header].spacing(SPACE[3]).max_width(720.0);
         if let Some(Editing::Detail(typed)) = &self.editing {
             let field = number_field(typed, "Categories per group", Msg::EditDetail, Msg::SaveDetail, 160.0);
-            let hint = style::note("1 to 50 categories in each group without a limit of its own.");
+            let hint = style::note("1 or more categories in each group without a limit of its own.");
             page = page.push(container(row![field, hint].spacing(SPACE[1]).align_y(Center)).align_right(Fill));
         }
         if let Some((line, simplify)) = self.over_header() {
@@ -1597,7 +1597,7 @@ impl State {
     /// A group's own limit as typed: Enter or Save saves, Esc cancels.
     fn limit_field<'a>(&self, typed: &'a str) -> Element<'a, Msg> {
         let field = number_field(typed, "Use the detail level", Msg::EditLimit, Msg::SaveLimit, 160.0);
-        let hint = format!("1 to 50, or empty to use the detail level ({}).", self.snap.detail.limit());
+        let hint = format!("1 or more, or empty to use the detail level ({}).", self.snap.detail.limit());
         container(row![field, style::note(hint)].spacing(SPACE[1]).align_y(Center))
             .padding(iced::padding::left(INDENT).top(SPACE[0]).bottom(SPACE[0]))
             .into()
@@ -1986,7 +1986,7 @@ fn number_field<'a>(
 }
 
 /// A typed group limit: `Some(None)` for empty (use the detail level), `None` when it is not
-/// a number from 1 to 50.
+/// a whole number of 1 or more.
 fn parse_limit(typed: &str) -> Option<Option<u32>> {
     let typed = typed.trim();
     if typed.is_empty() {
@@ -2994,10 +2994,10 @@ mod tests {
         send(&mut st, Msg::StartCustomDetail);
         assert_eq!(st.editing, Some(Editing::Detail("8".into())));
         let _ = st.view();
-        for bad in ["x", "0", "51", ""] {
+        for bad in ["x", "0", "-3", "1.5", ""] {
             send(&mut st, Msg::EditDetail(bad.into()));
             assert_eq!(st.handle(Msg::SaveDetail), Effect::None, "{bad:?}");
-            assert_eq!(st.message, Some(Err("The detail level is a number from 1 to 50.".into())));
+            assert_eq!(st.message, Some(Err("The detail level is a whole number, 1 or more.".into())));
             assert!(matches!(st.editing, Some(Editing::Detail(_))), "the field stays open");
         }
         assert_eq!(with(&st, |s| s.category_detail()).unwrap(), Detail::Balanced, "nothing saved");
@@ -3071,10 +3071,10 @@ mod tests {
 
         send(&mut st, Msg::RaiseLimit(g));
         assert_eq!(st.editing, Some(Editing::Limit(g, "4".into())));
-        for bad in ["x", "0", "51"] {
+        for bad in ["x", "0", "-3"] {
             send(&mut st, Msg::EditLimit(bad.into()));
             assert_eq!(st.handle(Msg::SaveLimit), Effect::None, "{bad}");
-            assert_eq!(st.message, Some(Err("The limit is a number from 1 to 50.".into())));
+            assert_eq!(st.message, Some(Err("The limit is a whole number, 1 or more.".into())));
             assert!(matches!(st.editing, Some(Editing::Limit(..))), "the field stays open");
         }
         assert_eq!(with(&st, |s| s.fill()).unwrap().of(Some(g)).own_limit, None, "nothing saved");

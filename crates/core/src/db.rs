@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0012_hidden_categories.sql"),
     include_str!("../migrations/0013_category_compare.sql"),
     include_str!("../migrations/0014_category_limits.sql"),
+    include_str!("../migrations/0015_uncapped_group_limit.sql"),
 ];
 
 /// The schema version a fully migrated database reports.
@@ -170,7 +171,7 @@ mod tests {
         let store = crate::store::Store::open(&path).unwrap();
         let conn = store.conn();
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((v, SCHEMA_VERSION), (14, 14));
+        assert_eq!((v, SCHEMA_VERSION), (15, 15));
         let labels: Vec<(i64, String, Option<String>)> = conn
             .prepare("SELECT id, name, color FROM labels ORDER BY id")
             .unwrap()
@@ -342,6 +343,35 @@ mod tests {
         assert_eq!(limit, None);
         let history: i64 = conn.query_row("SELECT COUNT(*) FROM category_history", [], |r| r.get(0)).unwrap();
         assert_eq!(history, 0);
+    }
+
+    #[test]
+    fn migration_15_keeps_group_limits_and_drops_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("juttusihti.db");
+        file_at_version(&path, 14);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "INSERT INTO category_groups(id, name, normalized, position, created_at, category_limit) VALUES (1, 'Sport', 'sport', 0, 0, 7);
+             INSERT INTO category_groups(id, name, normalized, position, created_at) VALUES (2, 'News', 'news', 1, 0);
+             INSERT INTO categories(name, normalized, group_id, position, created_at) VALUES ('Hockey', 'hockey', 1, 0, 0);",
+        )
+        .unwrap();
+        drop(old);
+        let conn = open(&path).unwrap();
+        let limits: Vec<Option<i64>> = conn
+            .prepare("SELECT category_limit FROM category_groups ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(limits, vec![Some(7), None]);
+        let group: i64 =
+            conn.query_row("SELECT group_id FROM categories WHERE normalized = 'hockey'", [], |r| r.get(0)).unwrap();
+        assert_eq!(group, 1, "categories keep their group");
+        conn.execute("UPDATE category_groups SET category_limit = 500 WHERE id = 1", []).unwrap();
+        assert!(conn.execute("UPDATE category_groups SET category_limit = 0 WHERE id = 1", []).is_err());
     }
 
     #[test]

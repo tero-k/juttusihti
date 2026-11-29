@@ -135,8 +135,8 @@ setup. The ✨ on Uncategorized is separate and works as before.
 ### How many categories a group holds
 
 Each group holds only so many categories, so the list stays short. The **Detail** control at the
-top of the Categories screen sets how many: **Simple** 4, **Balanced** 8 or **Detailed** 12. A
-group's menu has **Limit for this group…** for a number of its own, from 1 to 50, or the detail
+top of the Categories screen sets how many: **Simple** 4, **Balanced** 8, **Detailed** 12 or **Custom** for any number you choose. A
+group's menu has **Limit for this group…** for a number of its own, or the detail
 level again. Each heading shows its count against its limit, like 6 / 8; when it is over, the count
 is shown in the attention colour with **Simplify…** next to it (Ungrouped offers **Simplify…**
 whenever it holds two or more categories). Lowering the level changes nothing by itself:
