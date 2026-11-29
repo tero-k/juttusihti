@@ -54,10 +54,13 @@ fn sample() -> CompareDraft {
                 name: "Hockey".into(),
                 group: Some(GroupRef::New(1)),
                 terms: vec![1, 2],
+                into: None,
             }],
             vague: vec![3],
+            merges: vec![],
         },
         edits: BTreeMap::new(),
+        merges: BTreeMap::new(),
     }
 }
 
@@ -94,6 +97,25 @@ fn headlines_come_only_from_feeds_without_terms() {
     ingest_unsorted(&mut s, b, &[entry("2", "Beta", &[])]);
     assert_eq!(s.compare_input(400, 150).unwrap().headlines, vec!["Beta"]);
     assert!(s.compare_input(400, 0).unwrap().headlines.is_empty());
+}
+
+#[test]
+fn input_sends_categories_limits_and_fill() {
+    let mut s = Store::open_in_memory().unwrap();
+    let f = feed(&mut s, "https://a.example/rss");
+    ingest_unsorted(&mut s, f, &[entry("1", "T", &["jääkiekko"])]);
+    let sport = s.create_group("Sport").unwrap();
+    s.set_group_limit(sport, Some(3)).unwrap();
+    let hockey = category(&s, "Hockey");
+    s.move_category(hockey, Some(sport), 0).unwrap();
+    let t = term_id(&s, "jääkiekko");
+    s.map_term(t, Some(hockey)).unwrap();
+    let input = s.compare_input(400, 150).unwrap();
+    let m = input.mine.iter().find(|m| m.id == hockey).unwrap();
+    assert_eq!((m.group_id, m.terms.clone()), (Some(sport), vec![t]));
+    let fill = input.fill.of(Some(sport));
+    assert_eq!((fill.count, fill.limit, fill.own_limit), (1, 3, Some(3)));
+    assert_eq!(input.detail, Detail::Balanced);
 }
 
 #[test]
@@ -212,11 +234,15 @@ fn count_categories(s: &Store) -> i64 {
 }
 
 fn ai_cat(s: &Store, temp: u32, name: &str, group: Option<GroupRef>, terms: &[&str]) -> AiCategory {
-    AiCategory { temp, name: name.into(), group, terms: terms.iter().map(|t| term_id(s, t)).collect() }
+    AiCategory { temp, name: name.into(), group, terms: terms.iter().map(|t| term_id(s, t)).collect(), into: None }
 }
 
 fn compare(groups: Vec<AiGroup>, categories: Vec<AiCategory>, edits: &[(u32, RowEdit)]) -> CompareDraft {
-    CompareDraft { proposal: AiProposal { groups, categories, vague: vec![] }, edits: edits.iter().cloned().collect() }
+    CompareDraft {
+        proposal: AiProposal { groups, categories, ..Default::default() },
+        edits: edits.iter().cloned().collect(),
+        ..Default::default()
+    }
 }
 
 fn pick(choice: Choice) -> RowEdit {

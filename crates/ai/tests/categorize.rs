@@ -26,6 +26,7 @@ fn input() -> CompareInput {
         terms: vec![term(5, "OpenAI"), term(6, "NASA"), term(9, "Misc")],
         headlines: vec!["Rocket launch delayed".into()],
         more_terms: 0,
+        ..Default::default()
     }
 }
 
@@ -156,8 +157,14 @@ fn parse_merges_duplicate_names_and_skips_empty_ones() {
     assert_eq!(
         p.categories,
         vec![
-            AiCategory { temp: 1, name: "Space".into(), group: Some(GroupRef::Existing(3)), terms: vec![5, 6, 9] },
-            AiCategory { temp: 2, name: "Other".into(), group: None, terms: vec![] },
+            AiCategory {
+                temp: 1,
+                name: "Space".into(),
+                group: Some(GroupRef::Existing(3)),
+                terms: vec![5, 6, 9],
+                into: None
+            },
+            AiCategory { temp: 2, name: "Other".into(), group: None, terms: vec![], into: None },
         ]
     );
     assert!(p.vague.is_empty());
@@ -197,10 +204,17 @@ async fn propose_round_trips_through_the_mock() {
         AiProposal {
             groups: vec![],
             categories: vec![
-                AiCategory { temp: 1, name: "Space".into(), group: Some(GroupRef::Existing(3)), terms: vec![6] },
-                AiCategory { temp: 2, name: "AI".into(), group: None, terms: vec![5] },
+                AiCategory {
+                    temp: 1,
+                    name: "Space".into(),
+                    group: Some(GroupRef::Existing(3)),
+                    terms: vec![6],
+                    into: None
+                },
+                AiCategory { temp: 2, name: "AI".into(), group: None, terms: vec![5], into: None },
             ],
             vague: vec![9],
+            merges: vec![],
         }
     );
     assert_eq!(server.count(), 1);

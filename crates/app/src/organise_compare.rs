@@ -183,7 +183,7 @@ pub async fn run(db: Db, plan: ComparePlan) -> Result<Proposed, String> {
         categorize::propose(&client, &plan.model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
             .await
             .map_err(|e| e.to_string())?;
-    let draft = CompareDraft { proposal: nonempty(proposal)?, edits: Default::default() };
+    let draft = CompareDraft::from_proposal(nonempty(proposal)?);
     let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
     let (id, mine) = db
         .call(move |s| {
@@ -917,6 +917,7 @@ mod tests {
                 .collect(),
             headlines: (0..headlines).map(|i| format!("h{i}")).collect(),
             more_terms: 0,
+            ..Default::default()
         }
     }
 
@@ -950,14 +951,14 @@ mod tests {
         assert_eq!(nonempty(AiProposal::default()), Err(NO_CATEGORIES.to_string()));
         assert_eq!(NO_CATEGORIES, "The AI suggested no categories. Nothing was saved.");
         let p = AiProposal {
-            categories: vec![AiCategory { temp: 1, name: "A".into(), group: None, terms: vec![] }],
+            categories: vec![AiCategory { temp: 1, name: "A".into(), group: None, terms: vec![], into: None }],
             ..Default::default()
         };
         assert_eq!(nonempty(p.clone()), Ok(p));
     }
 
     fn ai(temp: u32, name: &str, terms: &[i64]) -> AiCategory {
-        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec(), into: None }
     }
 
     fn mine(id: i64, name: &str, terms: &[i64]) -> Mine {
@@ -970,9 +971,9 @@ mod tests {
             proposal: AiProposal {
                 groups: vec![],
                 categories: vec![ai(1, "Climate", &[1, 2]), ai(2, "Tech", &[3, 4]), ai(3, "Games", &[5])],
-                vague: vec![],
+                ..Default::default()
             },
-            edits: Default::default(),
+            ..Default::default()
         };
         (Compare::new(7, draft, 0), vec![mine(10, "Environment", &[1, 2]), mine(11, "Technology", &[3, 4])])
     }
@@ -1097,10 +1098,7 @@ mod tests {
     fn big_compare() -> (Compare, Vec<Mine>) {
         let mine: Vec<Mine> = (0..2000).map(|i| self::mine(10_000 + i, &format!("Mine {i}"), &[i])).collect();
         let categories = (0..500u32).map(|i| ai(i + 1, &format!("AI {i}"), &[i64::from(i) * 4])).collect();
-        let draft = CompareDraft {
-            proposal: AiProposal { groups: vec![], categories, vague: vec![] },
-            edits: Default::default(),
-        };
+        let draft = CompareDraft { proposal: AiProposal { categories, ..Default::default() }, ..Default::default() };
         (Compare::new(7, draft, 0), mine)
     }
 

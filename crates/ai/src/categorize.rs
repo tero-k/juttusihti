@@ -199,7 +199,7 @@ pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
             }
             None => {
                 by_name.insert(normalize_text(&name), out.len());
-                out.push(AiCategory { temp: out.len() as u32 + 1, name, group: group(&c["group"]), terms });
+                out.push(AiCategory { temp: out.len() as u32 + 1, name, group: group(&c["group"]), terms, into: None });
             }
         }
     }
@@ -213,7 +213,7 @@ pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
         .collect();
     new_groups.retain(|g| used.contains(&g.temp));
     let vague = input.terms.iter().map(|t| t.id).filter(|t| !placed.contains(t)).collect();
-    Ok(AiProposal { groups: new_groups, categories: out, vague })
+    Ok(AiProposal { groups: new_groups, categories: out, vague, merges: vec![] })
 }
 
 fn failed_in(label: &str, what: &str) -> AiError {

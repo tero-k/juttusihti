@@ -2658,11 +2658,11 @@ mod tests {
     }
 
     fn ai_cat(temp: u32, name: &str, terms: &[TermId]) -> AiCategory {
-        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec(), into: None }
     }
 
     fn proposal(categories: Vec<AiCategory>) -> CompareDraft {
-        CompareDraft { proposal: AiProposal { categories, ..Default::default() }, edits: Default::default() }
+        CompareDraft { proposal: AiProposal { categories, ..Default::default() }, ..Default::default() }
     }
 
     /// Terms "Tekoäly" and "Robotit" filed in your "Tech", "Avaruus" unsorted; the AI pairs
