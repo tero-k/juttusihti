@@ -373,3 +373,20 @@ async fn propose_sends_nothing_when_the_reservation_is_refused() {
     assert!(propose(&client, "gpt-test", &input(), None, limits, db).await.is_err());
     assert_eq!(server.count(), 0);
 }
+
+#[test]
+fn merges_stop_once_the_group_fits() {
+    // Sports holds 4 of 4; Golf makes it one over, so one merge is enough.
+    let mut i = full_input();
+    i.mine.push(mine(10, "Tennis", Some(3), &[]));
+    i.mine.push(mine(11, "Padel", Some(3), &[]));
+    i.fill.groups.get_mut(&3).unwrap().count = 4;
+    i.fill.groups.get_mut(&3).unwrap().limit = 4;
+    let v = full_answer(
+        vec![cat("Golf", "id:3", &[9])],
+        vec![merge("Ball games", &["mine:7", "mine:8"]), merge("Racket", &["mine:10", "mine:11"])],
+    );
+    let p = parse(&v, &i).unwrap();
+    assert_eq!(p.merges.len(), 1);
+    assert_eq!(p.merges[0].name, "Ball games");
+}

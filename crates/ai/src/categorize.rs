@@ -173,7 +173,8 @@ fn number(v: &Value, prefix: &str) -> Option<i64> {
 /// * `into` must name one of `input.mine` that no earlier category claimed, else it is `None`.
 /// * A merge needs two or more of `input.mine`, all in one group, none in an earlier merge, in a
 ///   group the answer would otherwise overfill (its count plus the categories filed there
-///   without `into` is over its limit). The kept member has the most terms (ties: lowest id).
+///   without `into` is over its limit), and only until the merges kept so far make it fit.
+///   The kept member has the most terms (ties: lowest id).
 /// * `vague` is every sent term that ended up in no category.
 pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
     if !v.is_object() {
@@ -271,6 +272,7 @@ fn merges(v: &Value, input: &CompareInput, mine: &HashMap<CategoryId, &Mine>, ou
         }
     }
     let mut used: HashSet<CategoryId> = HashSet::new();
+    let mut over: HashMap<Option<GroupId>, usize> = HashMap::new();
     let mut found = Vec::new();
     for m in v["merges"].as_array().into_iter().flatten() {
         let mut members: Vec<CategoryId> = Vec::new();
@@ -284,10 +286,15 @@ fn merges(v: &Value, input: &CompareInput, mine: &HashMap<CategoryId, &Mine>, ou
         }
         let groups: HashSet<Option<GroupId>> = members.iter().map(|id| mine[id].group_id).collect();
         let [group] = groups.into_iter().collect::<Vec<_>>()[..] else { continue };
+        // How far over the group still is, after the merges already kept for it.
         let fill = input.fill.of(group);
-        if fill.count + adds.get(&group).copied().unwrap_or(0) <= fill.limit {
+        let over = over
+            .entry(group)
+            .or_insert_with(|| (fill.count + adds.get(&group).copied().unwrap_or(0)).saturating_sub(fill.limit));
+        if *over == 0 {
             continue;
         }
+        *over = over.saturating_sub(members.len() - 1);
         let kept =
             *members.iter().max_by_key(|id| (mine[id].terms.len(), std::cmp::Reverse(**id))).expect("two members");
         used.extend(members.iter().copied());
