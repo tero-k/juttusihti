@@ -90,7 +90,7 @@ Valuables:
 CI audits both lock files. Re-run `cargo audit` and `cargo audit --file crates/browser/Cargo.lock`
 before each release.
 
-**App workspace** (`Cargo.lock`, 659 crates): no vulnerabilities. `arrow` was updated to 60.1.0
+**App workspace** (`Cargo.lock`, 633 crates): no vulnerabilities. On 2026-11-29 the dependencies were updated to their latest compatible releases, with rusqlite raised to 0.43 and keyring to 4. keyring 4 uses only the zbus Secret Service store, so the libdbus-based crates and the second copy of zvariant (4.x) are gone. `arrow` was updated to 60.1.0
 for RUSTSEC-2026-0442 (out-of-bounds read on malformed RunEndEncoded arrays), `rustix` to
 1.1.6 for RUSTSEC-2026-0486 (unsound xattr functions), and `url` to 2.5.9 for
 RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs). Warnings, all
@@ -104,7 +104,7 @@ from transitive dependencies except `chrono`, which the app also uses directly:
 | RUSTSEC-2024-0436 | paste 1.0.15 | unmaintained | build-time proc macro | No runtime exposure. |
 | RUSTSEC-2026-0543 | chrono 0.4.45 | unmaintained | the app's own dates; feed-rs, Arrow, rusqlite | No known vulnerability. Re-check when a maintained fork or replacement settles. |
 
-**Full-article helper** (`crates/browser/Cargo.lock`, 847 crates, mostly Servo 0.8): no
+**Full-article helper** (`crates/browser/Cargo.lock`, 852 crates, mostly Servo 0.8): no
 vulnerabilities. `url` was updated to 2.5.9 (RUSTSEC-2026-0592) and `cookie` 0.18 to 0.18.3
 (RUSTSEC-2026-0594). Servo pins versions of three crates with advisories, so the helper builds
 patched copies of them instead (details and upkeep in

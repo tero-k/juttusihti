@@ -63,7 +63,7 @@ pub fn parse(bytes: &[u8], source_url: Option<&str>) -> Result<ParsedFeed> {
             }
             let terms = extract_terms(&e.categories);
             let author = e.authors.into_iter().filter_map(|p| p.name).next();
-            let published_at = e.published.or(e.updated).map(|d| d.timestamp());
+            let published_at = e.published.or(e.updated).map(|d| d.timestamp().as_second());
             let guid = if e.id.trim().is_empty() {
                 url.clone().unwrap_or_else(|| crate::normalize::sha256_hex(&title))
             } else {

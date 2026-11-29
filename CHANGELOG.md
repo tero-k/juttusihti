@@ -16,7 +16,8 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ### Changed
 
-- Dependencies updated.
+- Dependencies updated, including rusqlite 0.43, keyring 4 and feed-rs 3.1. Saved API keys are
+  still found: keyring 4 looks them up under the same names as before.
 
 ## [0.7.9] - 2026-11-29
 

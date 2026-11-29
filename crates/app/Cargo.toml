@@ -55,7 +55,7 @@ directories = "6"
 url = "2"
 open = "5"
 rfd = "0.18"
-keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
+keyring = "4.2"
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
