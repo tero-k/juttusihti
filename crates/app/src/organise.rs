@@ -14,7 +14,7 @@ use juttusihti_core::FeedId;
 use juttusihti_core::categories::{CategoryId, CategoryNode, Group, GroupFeed, GroupId, GroupNode, TermId, TermRow};
 use juttusihti_core::category_compare::{COMPARE_KIND, CompareDraft, Mine, report_text};
 use juttusihti_core::category_history::{HistoryEntry, undo_text};
-use juttusihti_core::category_limits::{Detail, Fill as Room, GroupFill};
+use juttusihti_core::category_limits::{Detail, Fill as Room, GroupFill, LIMIT_RANGE};
 use juttusihti_core::category_simplify::{
     DraftGroup, DraftTarget, GroupPreview, SIMPLIFY_KIND, SimplifyDraft, simplify_text,
 };
@@ -144,6 +144,8 @@ enum Editing {
     Category(CategoryId, String),
     /// A group's own limit, as typed; empty means "use the detail level".
     Limit(GroupId, String),
+    /// The header's custom detail level, as typed.
+    Detail(String),
 }
 
 /// "Merge into one category…" waiting for confirmation, with the name typed so far.
@@ -400,6 +402,10 @@ pub enum Msg {
     DraftSaved(Result<(), String>),
     /// The header's detail level.
     Detail(Detail),
+    /// "Custom" on the detail control: the field holds the level's number now.
+    StartCustomDetail,
+    EditDetail(String),
+    SaveDetail,
     /// Opens or closes a group's ⋯ menu (one menu is open at a time, with "Move to…").
     GroupMenu(GroupId),
     /// "Limit for this group…": the field holds the group's own limit.
@@ -729,6 +735,10 @@ impl State {
                 self.group_menu = None;
                 self.merging = None;
                 self.full = None;
+                // A number field's own error goes with it.
+                if matches!(self.editing, Some(Editing::Limit(..) | Editing::Detail(_))) && self.message.is_some() {
+                    self.message = None;
+                }
                 self.editing = None;
                 self.confirm = None;
             }
@@ -769,6 +779,9 @@ impl State {
             | Msg::Compare(_)
             | Msg::DraftSaved(_) => return self.handle_ai(msg),
             Msg::Detail(_)
+            | Msg::StartCustomDetail
+            | Msg::EditDetail(_)
+            | Msg::SaveDetail
             | Msg::GroupMenu(_)
             | Msg::StartLimit(_)
             | Msg::EditLimit(_)
@@ -794,7 +807,34 @@ impl State {
     /// The detail level, group limits, Merge into one and History.
     fn handle_limits(&mut self, msg: Msg) -> Effect {
         match msg {
-            Msg::Detail(detail) => return Effect::Run(Op::SetDetail(detail)),
+            Msg::Detail(detail) => {
+                if matches!(self.editing, Some(Editing::Detail(_))) {
+                    self.editing = None;
+                }
+                return Effect::Run(Op::SetDetail(detail));
+            }
+            Msg::StartCustomDetail => {
+                // Already open: keep what is typed.
+                if matches!(self.editing, Some(Editing::Detail(_))) {
+                    return Effect::Focus;
+                }
+                let now = self.snap.detail.limit();
+                return self.open_field(Some(Editing::Detail(now.to_string())));
+            }
+            Msg::EditDetail(typed) => {
+                if let Some(Editing::Detail(n)) = &mut self.editing {
+                    *n = typed;
+                }
+            }
+            Msg::SaveDetail => {
+                let Some(Editing::Detail(typed)) = &self.editing else { return Effect::None };
+                let Some(Some(n)) = parse_limit(typed) else {
+                    self.message = Some(Err("The detail level is a number from 1 to 50.".into()));
+                    return Effect::None;
+                };
+                self.editing = None;
+                return Effect::Run(Op::SetDetail(Detail::Custom(n)));
+            }
             Msg::GroupMenu(g) => {
                 self.menu = None;
                 self.group_menu = if self.group_menu == Some(g) { None } else { Some(g) };
@@ -1114,6 +1154,11 @@ impl State {
             Editing::Category(id, n) if self.category(id).is_some_and(|c| renamed(&c.category.name, &n)) => {
                 Some(Op::RenameCategory(id, n.trim().into()))
             }
+            // A valid custom level is saved like a typed name; an unchanged or invalid one is not.
+            Editing::Detail(n) => parse_limit(&n)
+                .flatten()
+                .filter(|&l| l as usize != self.snap.detail.limit())
+                .map(|l| Op::SetDetail(Detail::Custom(l))),
             _ => None,
         }
     }
@@ -1307,17 +1352,24 @@ impl State {
         }
         body = body.push(self.view_history());
 
-        let levels = [(Detail::Simple, "Simple"), (Detail::Balanced, "Balanced"), (Detail::Detailed, "Detailed")];
         let header = row![
             style::title("Categories"),
             Space::new().width(Fill),
             style::note("Detail:"),
-            style::segmented(levels, self.snap.detail, Msg::Detail),
+            style::segmented(detail_levels(self.snap.detail), self.snap.detail, |d| match d {
+                Detail::Custom(_) => Msg::StartCustomDetail,
+                d => Msg::Detail(d),
+            }),
             self.compare_button(),
         ]
         .spacing(SPACE[1])
         .align_y(Center);
         let mut page = column![header].spacing(SPACE[3]).max_width(720.0);
+        if let Some(Editing::Detail(typed)) = &self.editing {
+            let field = number_field(typed, "Categories per group", Msg::EditDetail, Msg::SaveDetail, 160.0);
+            let hint = style::note("1 to 50 categories in each group without a limit of its own.");
+            page = page.push(container(row![field, hint].spacing(SPACE[1]).align_y(Center)).align_right(Fill));
+        }
         if let Some((line, simplify)) = self.over_header() {
             page =
                 page.push(
@@ -1544,20 +1596,9 @@ impl State {
 
     /// A group's own limit as typed: Enter or Save saves, Esc cancels.
     fn limit_field<'a>(&self, typed: &'a str) -> Element<'a, Msg> {
-        let input = text_input("Use the detail level", typed)
-            .id(NAME_ID)
-            .style(style::text_input)
-            .on_input(Msg::EditLimit)
-            .on_submit(Msg::SaveLimit)
-            .size(SIZE_BODY)
-            .padding(SPACE[0])
-            .width(160);
-        let save = button(text("Save").size(SIZE_SMALL).style(style::accent))
-            .padding([0.0, SPACE[0]])
-            .style(style::row)
-            .on_press(Msg::SaveLimit);
+        let field = number_field(typed, "Use the detail level", Msg::EditLimit, Msg::SaveLimit, 160.0);
         let hint = format!("1 to 50, or empty to use the detail level ({}).", self.snap.detail.limit());
-        container(row![input, save, style::note(hint)].spacing(SPACE[1]).align_y(Center))
+        container(row![field, style::note(hint)].spacing(SPACE[1]).align_y(Center))
             .padding(iced::padding::left(INDENT).top(SPACE[0]).bottom(SPACE[0]))
             .into()
     }
@@ -1906,6 +1947,44 @@ fn entry_state(e: &HistoryEntry) -> &'static str {
     if e.undone_at.is_some() { "Undone" } else { "Undo" }
 }
 
+/// The detail control's options. Custom carries the level's number while it is chosen, so it
+/// shows as selected, and reads "Custom (n)".
+fn detail_levels(now: Detail) -> [(Detail, String); 4] {
+    let custom = match now {
+        Detail::Custom(n) => (Detail::Custom(n), format!("Custom ({n})")),
+        _ => (Detail::Custom(0), "Custom".to_string()),
+    };
+    [
+        (Detail::Simple, "Simple".to_string()),
+        (Detail::Balanced, "Balanced".to_string()),
+        (Detail::Detailed, "Detailed".to_string()),
+        custom,
+    ]
+}
+
+/// A number field with its Save button: Enter or Save saves, Esc cancels.
+fn number_field<'a>(
+    typed: &'a str,
+    placeholder: &'a str,
+    on_input: fn(String) -> Msg,
+    save: Msg,
+    width: f32,
+) -> Element<'a, Msg> {
+    let input = text_input(placeholder, typed)
+        .id(NAME_ID)
+        .style(style::text_input)
+        .on_input(on_input)
+        .on_submit(save.clone())
+        .size(SIZE_BODY)
+        .padding(SPACE[0])
+        .width(width);
+    let button = button(text("Save").size(SIZE_SMALL).style(style::accent))
+        .padding([0.0, SPACE[0]])
+        .style(style::row)
+        .on_press(save);
+    row![input, button].spacing(SPACE[1]).align_y(Center).into()
+}
+
 /// A typed group limit: `Some(None)` for empty (use the detail level), `None` when it is not
 /// a number from 1 to 50.
 fn parse_limit(typed: &str) -> Option<Option<u32>> {
@@ -1913,7 +1992,7 @@ fn parse_limit(typed: &str) -> Option<Option<u32>> {
     if typed.is_empty() {
         return Some(None);
     }
-    typed.parse().ok().filter(|l| (1..=50).contains(l)).map(Some)
+    typed.parse().ok().filter(|l| LIMIT_RANGE.contains(l)).map(Some)
 }
 
 /// Whether `typed` is a real change of `name`.
@@ -2904,6 +2983,69 @@ mod tests {
         assert_eq!(st.snap.detail, Detail::Simple);
         assert_eq!(st.snap.fill.of(Some(g)).limit, 4);
         let _ = st.view();
+    }
+
+    #[test]
+    fn custom_detail_takes_a_number() {
+        let mut st = state();
+        let (g, _) = group_of(&st, "Sport", &["Hockey"]);
+        reload(&mut st);
+        assert_eq!(detail_levels(st.snap.detail)[3].1, "Custom");
+        send(&mut st, Msg::StartCustomDetail);
+        assert_eq!(st.editing, Some(Editing::Detail("8".into())));
+        let _ = st.view();
+        for bad in ["x", "0", "51", ""] {
+            send(&mut st, Msg::EditDetail(bad.into()));
+            assert_eq!(st.handle(Msg::SaveDetail), Effect::None, "{bad:?}");
+            assert_eq!(st.message, Some(Err("The detail level is a number from 1 to 50.".into())));
+            assert!(matches!(st.editing, Some(Editing::Detail(_))), "the field stays open");
+        }
+        assert_eq!(with(&st, |s| s.category_detail()).unwrap(), Detail::Balanced, "nothing saved");
+        send(&mut st, Msg::EditDetail(" 10 ".into()));
+        let effect = st.handle(Msg::SaveDetail);
+        assert_eq!(effect, Effect::Run(Op::SetDetail(Detail::Custom(10))));
+        assert_eq!(st.editing, None);
+        perform(&mut st, effect);
+        assert_eq!(st.snap.detail, Detail::Custom(10));
+        assert_eq!(st.snap.fill.of(Some(g)).limit, 10);
+        assert_eq!(detail_levels(st.snap.detail)[3], (Detail::Custom(10), "Custom (10)".to_string()));
+        let _ = st.view();
+
+        // Choosing a named level again closes an open custom field.
+        send(&mut st, Msg::StartCustomDetail);
+        assert_eq!(st.editing, Some(Editing::Detail("10".into())));
+        let effect = st.handle(Msg::Detail(Detail::Simple));
+        assert_eq!(st.editing, None);
+        perform(&mut st, effect);
+        assert_eq!(st.snap.detail, Detail::Simple);
+    }
+
+    #[test]
+    fn custom_detail_field_keeps_what_is_typed() {
+        let mut st = state();
+        let (g, _) = group_of(&st, "Sport", &["Hockey"]);
+        reload(&mut st);
+        send(&mut st, Msg::StartCustomDetail);
+        send(&mut st, Msg::EditDetail("20".into()));
+        assert_eq!(st.handle(Msg::StartCustomDetail), Effect::Focus);
+        assert_eq!(st.editing, Some(Editing::Detail("20".into())), "clicking Custom again keeps it");
+
+        // Opening another field saves a valid, changed number.
+        let effect = st.handle(Msg::StartLimit(g));
+        assert_eq!(effect, Effect::RunAndFocus(Op::SetDetail(Detail::Custom(20))));
+        assert!(matches!(st.editing, Some(Editing::Limit(..))));
+
+        // An unchanged number is not saved; Esc takes the field's error with it.
+        send(&mut st, Msg::Escape);
+        send(&mut st, Msg::StartCustomDetail);
+        assert_eq!(st.handle(Msg::StartLimit(g)), Effect::Focus);
+        send(&mut st, Msg::Escape);
+        send(&mut st, Msg::StartCustomDetail);
+        send(&mut st, Msg::EditDetail("x".into()));
+        let _ = st.handle(Msg::SaveDetail);
+        assert!(st.message.is_some());
+        send(&mut st, Msg::Escape);
+        assert_eq!((&st.editing, &st.message), (&None, &None));
     }
 
     #[test]

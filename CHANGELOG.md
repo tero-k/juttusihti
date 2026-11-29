@@ -9,6 +9,17 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+### Added
+
+- **Custom detail level.** Next to Simple, Balanced and Detailed, Custom lets you choose how many
+  categories each group holds, from 1 to 50. The control then reads Custom (n).
+
+### Changed
+
+- Dependencies updated, including rusqlite 0.43 and feed-rs 3.1. The secret store now uses
+  keyring-core 1 with the Windows and Secret Service stores. Saved API keys are still found under
+  the same names, and if the secret store is not ready at first use, the next try finds it.
+
 ## [0.7.9] - 2026-11-29
 
 A shorter category list that stays short: choose how detailed it is, let AI propose merges you
