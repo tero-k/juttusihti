@@ -1,15 +1,18 @@
-//! "Compare with AI": one blind request asks the model for its own category set. It is sent the
-//! user's publisher terms (with their feed titles), headlines from feeds without terms and the
-//! names of the user's groups, never the user's category names and never article text. Whatever
-//! comes back is validated against what was sent and becomes an [`AiProposal`] that the user
-//! compares with their own categories.
+//! "Compare with AI": one request asks the model for its own category set that fits the user's
+//! group limits. It is sent the user's publisher terms (with their feed titles), headlines from
+//! feeds without terms, the user's groups with their limits and counts, and the user's category
+//! names with their group and terms, never article text. The model may say one of its categories
+//! is one of the user's (`into`), merge the user's categories to make room, and, last, propose
+//! new groups. Whatever comes back is validated against what was sent and becomes an
+//! [`AiProposal`] that the user compares with their own categories.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use juttusihti_core::budget::{Guard, Limits, Totals};
+use juttusihti_core::categories::CategoryId;
 use juttusihti_core::categories::{GroupId, TermId};
-use juttusihti_core::category_compare::{AiCategory, AiGroup, AiProposal, CompareInput, GroupRef};
+use juttusihti_core::category_compare::{AiCategory, AiGroup, AiMerge, AiProposal, CompareInput, GroupRef, Mine};
 use juttusihti_core::estimate::approx_tokens;
 use juttusihti_core::normalize::normalize_text;
 use juttusihti_core::pricing::{Price, Usage};
@@ -35,15 +38,25 @@ narrow term. Put each listed term id in at most one category, in term_ids, and o
 that are too vague to file out of every category. Name each category in the language of the terms it holds. \
 Headlines only show which topics exist: do not put them in term_ids.";
 
-const GROUPS_LISTED: &str = " The user has groups, listed in the data with a \"ref\" such as \"id:3\". File each \
-category under the group where a reader would look for it by giving that ref in its \"group\", or \"\" when no listed \
-group fits. Do not invent groups: \"groups\" must be an empty list. Give each category a \"ref\" of the form \
-\"cat:<n>\" with a number of your choosing.";
+const GROUPS_LISTED: &str = " The user has groups, listed in the data with a \"ref\" such as \"id:3\", each with \
+its \"limit\" (the most categories it may hold) and \"count\" (how many it holds now); \"ungrouped\" gives the same \
+for categories in no group. The user's own categories are listed in \"categories\" with refs such as \"mine:7\", \
+their group and the term ids filed under them. File each of your categories under the group where a reader would \
+look for it by giving that ref in its \"group\", or \"\" for none. No group may end up with more categories than its \
+limit. When one would, in this order of preference: first, when one of your categories is the same topic as one of \
+the user's, give that ref in its \"into\" (it then adds nothing to the group); second, make room by proposing in \
+\"merges\" that two or more of the user's categories in the same group become one, with a \"name\" and their refs in \
+\"members\", only as many as needed; last, only when a category fits no listed group even so, propose a new group in \
+\"groups\" as {\"ref\": \"new:<n>\", \"name\": ...} with a number of your choosing, named in the language of the \
+terms, and file it there. Otherwise \"groups\" and \"merges\" are empty lists and \"into\" is \"\". Give each \
+category a \"ref\" of the form \"cat:<n>\" with a number of your choosing.";
 
 const GROUPS_NONE: &str = " The user has no groups yet. Propose broad groups, like the sections of a newspaper, \
 in \"groups\" as {\"ref\": \"new:<n>\", \"name\": ...} with a number of your choosing, name them in the language of \
-the terms, and file each category under one by giving its ref in \"group\", or \"\" for none. Give each category a \
-\"ref\" of the form \"cat:<n>\" with a number of your choosing.";
+the terms, and file each category under one by giving its ref in \"group\", or \"\" for none. When one of your \
+categories is the same topic as one of the user's (listed in \"categories\" with refs such as \"mine:7\"), give that \
+ref in its \"into\", else \"\". \"merges\" must be an empty list. Give each category a \"ref\" of the form \
+\"cat:<n>\" with a number of your choosing.";
 
 pub(crate) fn obj(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
@@ -59,11 +72,12 @@ fn schema() -> Value {
         json!({
             "groups": arr(obj(json!({"ref": s, "name": s}), &["ref", "name"])),
             "categories": arr(obj(
-                json!({"ref": s, "name": s, "group": s, "term_ids": arr(i)}),
-                &["ref", "name", "group", "term_ids"],
+                json!({"ref": s, "name": s, "group": s, "into": s, "term_ids": arr(i)}),
+                &["ref", "name", "group", "into", "term_ids"],
             )),
+            "merges": arr(obj(json!({"name": s, "members": arr(s.clone())}), &["name", "members"])),
         }),
-        &["groups", "categories"],
+        &["groups", "categories", "merges"],
     )
 }
 
@@ -78,9 +92,24 @@ fn system(input: &CompareInput) -> String {
     format!("{SYSTEM}{groups} {UNTRUSTED}")
 }
 
+fn group_ref(g: Option<GroupId>) -> String {
+    g.map_or_else(String::new, |g| format!("id:{g}"))
+}
+
 fn message(input: &CompareInput) -> String {
+    let sent: HashSet<TermId> = input.terms.iter().map(|t| t.id).collect();
+    let groups = input.groups.iter().map(|g| {
+        let f = input.fill.of(Some(g.id));
+        json!({"ref": group_ref(Some(g.id)), "name": g.name, "limit": f.limit, "count": f.count})
+    });
+    let mine = input.mine.iter().map(|m| {
+        let terms: Vec<TermId> = m.terms.iter().copied().filter(|t| sent.contains(t)).collect();
+        json!({"ref": format!("mine:{}", m.id), "name": m.name, "group": group_ref(m.group_id), "term_ids": terms})
+    });
     wrap(json!({
-        "groups": input.groups.iter().map(|g| json!({"ref": format!("id:{}", g.id), "name": g.name})).collect::<Vec<_>>(),
+        "groups": groups.collect::<Vec<_>>(),
+        "ungrouped": {"limit": input.fill.ungrouped.limit, "count": input.fill.ungrouped.count},
+        "categories": mine.collect::<Vec<_>>(),
         "terms": input.terms.iter()
             .map(|t| json!({"id": t.id, "name": t.name, "feed": t.feed_title}))
             .collect::<Vec<_>>(),
@@ -94,7 +123,7 @@ pub(crate) fn worst_input(system: &str, user: &str, schema: &Value) -> u64 {
 }
 
 fn output_budget(input: &CompareInput) -> u64 {
-    (4_000 + 30 * input.terms.len() as u64 + 60 * BUDGET_CATEGORIES).min(32_000)
+    (4_000 + 30 * input.terms.len() as u64 + 60 * BUDGET_CATEGORIES + 40 * input.mine.len() as u64).min(32_000)
 }
 
 /// Worst-case input tokens and output limit of the request.
@@ -130,46 +159,51 @@ fn number(v: &Value, prefix: &str) -> Option<i64> {
     v.as_str()?.trim().strip_prefix(prefix)?.trim().parse().ok()
 }
 
-/// Validates a response to [`request`] against what was sent.
+/// Validates a response to [`request`] against what was sent. Only a non-object answer or a
+/// missing `categories` list is an error: the answer of a model that was only told the schema
+/// (Anthropic) may lack the other keys, and those count as empty.
 ///
 /// * Only term ids that were in `input.terms` survive, each in the first category that lists it;
 ///   a category without terms (headline-only) is kept; one with no name is dropped. Apply relies on this to touch only sent terms.
 /// * Category temps are our own numbering, 1.. in answer order, so they are unique whatever
 ///   refs the model chose. Categories with the same name (ignoring case and accents) merge.
 /// * A group ref `"id:<n>"` must name a group in `input.groups`, else the category is ungrouped.
-///   `"new:<n>"` groups are accepted only when no groups were sent; their temp is `n`, groups
-///   with the same name merge and groups no category uses are dropped.
+///   `"new:<n>"` groups have temp `n`; groups with the same name merge and groups no category
+///   uses are dropped.
+/// * `into` must name one of `input.mine` that no earlier category claimed, else it is `None`.
+/// * A merge needs two or more of `input.mine`, all in one group, none in an earlier merge, in a
+///   group the answer would otherwise overfill (its count plus the categories filed there
+///   without `into` is over its limit). The kept member has the most terms (ties: lowest id).
 /// * `vague` is every sent term that ended up in no category.
 pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
     if !v.is_object() {
         return Err(bad("not an object"));
     }
-    let groups = v["groups"].as_array().ok_or_else(|| bad("missing groups"))?;
     let categories = v["categories"].as_array().ok_or_else(|| bad("missing categories"))?;
+    let groups = v["groups"].as_array().map_or(&[][..], Vec::as_slice);
 
     let known_groups: HashSet<GroupId> = input.groups.iter().map(|g| g.id).collect();
     let sent: HashSet<TermId> = input.terms.iter().map(|t| t.id).collect();
+    let mine: HashMap<CategoryId, &Mine> = input.mine.iter().map(|m| (m.id, m)).collect();
 
     // What each `new:<n>` ref resolves to (the first group of that name).
     let mut new_groups: Vec<AiGroup> = Vec::new();
     let mut by_ref: HashMap<u32, u32> = HashMap::new();
-    if input.groups.is_empty() {
-        let mut by_name: HashMap<String, u32> = HashMap::new();
-        for g in groups {
-            let (Some(n), Some(name)) =
-                (number(&g["ref"], "new:").and_then(|n| u32::try_from(n).ok()), name_of(&g["name"]))
-            else {
-                continue;
-            };
-            if by_ref.contains_key(&n) {
-                continue;
-            }
-            let temp = *by_name.entry(normalize_text(&name)).or_insert_with(|| {
-                new_groups.push(AiGroup { temp: n, name });
-                n
-            });
-            by_ref.insert(n, temp);
+    let mut by_name: HashMap<String, u32> = HashMap::new();
+    for g in groups {
+        let (Some(n), Some(name)) =
+            (number(&g["ref"], "new:").and_then(|n| u32::try_from(n).ok()), name_of(&g["name"]))
+        else {
+            continue;
+        };
+        if by_ref.contains_key(&n) {
+            continue;
         }
+        let temp = *by_name.entry(normalize_text(&name)).or_insert_with(|| {
+            new_groups.push(AiGroup { temp: n, name });
+            n
+        });
+        by_ref.insert(n, temp);
     }
     let group = |r: &Value| -> Option<GroupRef> {
         if let Some(id) = number(r, "id:") {
@@ -178,6 +212,10 @@ pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
         by_ref.get(&u32::try_from(number(r, "new:")?).ok()?).map(|t| GroupRef::New(*t))
     };
 
+    let mut claimed: HashSet<CategoryId> = HashSet::new();
+    let mut into = |r: &Value| -> Option<CategoryId> {
+        number(r, "mine:").filter(|id| mine.contains_key(id) && claimed.insert(*id))
+    };
     let mut placed: HashSet<TermId> = HashSet::new();
     let mut out: Vec<AiCategory> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -196,10 +234,14 @@ pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
                 if out[at].group.is_none() {
                     out[at].group = group(&c["group"]);
                 }
+                if out[at].into.is_none() {
+                    out[at].into = into(&c["into"]);
+                }
             }
             None => {
                 by_name.insert(normalize_text(&name), out.len());
-                out.push(AiCategory { temp: out.len() as u32 + 1, name, group: group(&c["group"]), terms, into: None });
+                let (group, into) = (group(&c["group"]), into(&c["into"]));
+                out.push(AiCategory { temp: out.len() as u32 + 1, name, group, terms, into });
             }
         }
     }
@@ -212,8 +254,47 @@ pub fn parse(v: &Value, input: &CompareInput) -> Result<AiProposal, AiError> {
         })
         .collect();
     new_groups.retain(|g| used.contains(&g.temp));
+    let merges = merges(v, input, &mine, &out);
     let vague = input.terms.iter().map(|t| t.id).filter(|t| !placed.contains(t)).collect();
-    Ok(AiProposal { groups: new_groups, categories: out, vague, merges: vec![] })
+    Ok(AiProposal { groups: new_groups, categories: out, vague, merges })
+}
+
+/// The answer's merges that pass the rules in [`parse`].
+fn merges(v: &Value, input: &CompareInput, mine: &HashMap<CategoryId, &Mine>, out: &[AiCategory]) -> Vec<AiMerge> {
+    // Categories the answer adds to each existing group (`None`: Ungrouped).
+    let mut adds: HashMap<Option<GroupId>, usize> = HashMap::new();
+    for c in out.iter().filter(|c| c.into.is_none()) {
+        match c.group {
+            Some(GroupRef::Existing(g)) => *adds.entry(Some(g)).or_default() += 1,
+            None => *adds.entry(None).or_default() += 1,
+            Some(GroupRef::New(_)) => {}
+        }
+    }
+    let mut used: HashSet<CategoryId> = HashSet::new();
+    let mut found = Vec::new();
+    for m in v["merges"].as_array().into_iter().flatten() {
+        let mut members: Vec<CategoryId> = Vec::new();
+        for id in m["members"].as_array().into_iter().flatten().filter_map(|r| number(r, "mine:")) {
+            if mine.contains_key(&id) && !members.contains(&id) {
+                members.push(id);
+            }
+        }
+        if members.len() < 2 || members.iter().any(|id| used.contains(id)) {
+            continue;
+        }
+        let groups: HashSet<Option<GroupId>> = members.iter().map(|id| mine[id].group_id).collect();
+        let [group] = groups.into_iter().collect::<Vec<_>>()[..] else { continue };
+        let fill = input.fill.of(group);
+        if fill.count + adds.get(&group).copied().unwrap_or(0) <= fill.limit {
+            continue;
+        }
+        let kept =
+            *members.iter().max_by_key(|id| (mine[id].terms.len(), std::cmp::Reverse(**id))).expect("two members");
+        used.extend(members.iter().copied());
+        let name = name_of(&m["name"]).unwrap_or_default();
+        found.push(AiMerge { temp: found.len() as u32 + 1, name, kept, members });
+    }
+    found
 }
 
 fn failed_in(label: &str, what: &str) -> AiError {
