@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow, insert_category};
+use crate::category_compare_merge::merge_name;
 use crate::category_limits::{Detail, Fill, fill_of};
 use crate::normalize::normalize_text;
 use crate::pricing::Provider;
@@ -363,6 +364,8 @@ pub struct Rows {
     pub name_clash: BTreeSet<u32>,
     /// AI temp -> name of the full group the row would add to.
     pub full: BTreeMap<u32, String>,
+    /// Merges (temps) whose name another of your categories, or an earlier merge, already has.
+    pub merge_name_taken: BTreeSet<u32>,
 }
 
 /// A row that would add a category to a group with no room.
@@ -499,7 +502,21 @@ pub fn rows(draft: &CompareDraft, mine: &[Mine], fill: &Fill, detail: Detail) ->
         }
     }
     let full = overfull(draft, mine, fill, detail, &out).into_iter().map(|(t, f)| (t, f.name)).collect();
-    Rows { rows: out, matches_yours, name_taken, name_clash, full }
+    // The merges in `draft` already ran on `mine` (see `merged_view`): each kept one has its new name.
+    let mut merge_name_taken = BTreeSet::new();
+    let mut merge_names = BTreeSet::new();
+    let accepted: Vec<&AiMerge> =
+        draft.proposal.merges.iter().filter(|m| !draft.merges.get(&m.temp).is_some_and(|e| e.skip)).collect();
+    let kept: BTreeSet<CategoryId> = accepted.iter().map(|m| m.kept).collect();
+    for merge in accepted {
+        let name = normalize_text(&merge_name(draft, merge, mine));
+        // Another merge's kept category carries that merge's name: the name check below covers it.
+        let taken = mine.iter().any(|m| !kept.contains(&m.id) && normalize_text(&m.name) == name);
+        if taken || !merge_names.insert(name) {
+            merge_name_taken.insert(merge.temp);
+        }
+    }
+    Rows { rows: out, matches_yours, name_taken, name_clash, full, merge_name_taken }
 }
 
 /// Which rows would add to a group that is already full, counting the additions of the rows
