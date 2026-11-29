@@ -2658,11 +2658,11 @@ mod tests {
     }
 
     fn ai_cat(temp: u32, name: &str, terms: &[TermId]) -> AiCategory {
-        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec(), into: None }
     }
 
     fn proposal(categories: Vec<AiCategory>) -> CompareDraft {
-        CompareDraft { proposal: AiProposal { categories, ..Default::default() }, edits: Default::default() }
+        CompareDraft { proposal: AiProposal { categories, ..Default::default() }, ..Default::default() }
     }
 
     /// Terms "Tekoäly" and "Robotit" filed in your "Tech", "Avaruus" unsorted; the AI pairs
@@ -2691,7 +2691,7 @@ mod tests {
         let plan = compare_plan(&st, Ok(()));
         assert_eq!(
             plan.sends_line(),
-            "Sends 2 publisher terms with their feed names and your group names to OpenAI. Not your category names."
+            "Sends 2 publisher terms with their feed names and your group names and limits to OpenAI."
         );
         assert_eq!(plan.blocker(), None);
         assert_eq!(st.handle(Msg::Planned(st.generation, Ok(plan.clone()))), Effect::None);

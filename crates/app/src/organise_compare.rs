@@ -13,10 +13,12 @@ use juttusihti_ai::{Client, RetryPolicy};
 use juttusihti_core::ai_defaults::AiDefaults;
 use juttusihti_core::budget::Limits;
 use juttusihti_core::categories::{CategoryId, Group, TermId, TermRow};
+use juttusihti_core::category_compare::{AiMerge, MergeEdit};
 use juttusihti_core::category_compare::{
     AiProposal, Choice, CompareDraft, CompareInput, GroupEdit, GroupRef, MAX_HEADLINES, Mine, Move, Pairing, Row, Rows,
-    Stay, Target, ai_name, moves, rows,
+    Stay, Target, ai_name, moves,
 };
+use juttusihti_core::category_compare_merge::{merge_name, mergeable, merged_rows};
 use juttusihti_core::category_limits::{Detail, Fill as Room};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 
@@ -85,7 +87,16 @@ impl ComparePlan {
             1 => ", 1 headline".into(),
             n => format!(", {n} headlines"),
         };
-        format!("Sends {terms}{headlines} and your group names to {}. Not your category names.", self.provider)
+        let provider = self.provider;
+        match self.input.mine.len() {
+            0 => format!("Sends {terms}{headlines} and your group names and limits to {provider}."),
+            1 => format!(
+                "Sends {terms}{headlines}, your group names and limits, and your 1 category name with its group and terms to {provider}."
+            ),
+            n => format!(
+                "Sends {terms}{headlines}, your group names and limits, and your {n} category names with their groups and terms to {provider}."
+            ),
+        }
     }
 
     pub fn estimate_line(&self) -> String {
@@ -183,7 +194,7 @@ pub async fn run(db: Db, plan: ComparePlan) -> Result<Proposed, String> {
         categorize::propose(&client, &plan.model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
             .await
             .map_err(|e| e.to_string())?;
-    let draft = CompareDraft { proposal: nonempty(proposal)?, edits: Default::default() };
+    let draft = CompareDraft::from_proposal(nonempty(proposal)?);
     let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
     let (id, mine) = db
         .call(move |s| {
@@ -250,6 +261,9 @@ pub enum CompareMsg {
     PairMenu(u32),
     PairWith(u32, Pairing),
     ToggleTerms(u32),
+    /// Merge (true) or Skip (false) one of the AI's merges.
+    MergeChoice(u32, bool),
+    EditMergeName(u32, String),
     Apply,
     Cancel,
 }
@@ -309,7 +323,17 @@ fn frozen(draft: &CompareDraft, shown: &Rows) -> CompareDraft {
             Row::Kept { .. } => continue,
         };
         let e = out.edits.entry(temp).or_default();
-        e.pairing = pairing;
+        // A pairing to a merged-away category shows as its merge's kept one; keep the original,
+        // so a merge that cannot run at Apply does not move the row onto the kept category.
+        let redirected = match (e.pairing, pairing) {
+            (Pairing::With(from), Pairing::With(to)) => {
+                from != to && draft.proposal.merges.iter().any(|m| m.kept == to && m.members.contains(&from))
+            }
+            _ => false,
+        };
+        if !redirected {
+            e.pairing = pairing;
+        }
         e.choice = Some(choice);
     }
     out
@@ -317,7 +341,7 @@ fn frozen(draft: &CompareDraft, shown: &Rows) -> CompareDraft {
 
 /// Whether Apply must wait: a new category would repeat a name.
 fn apply_blocked(r: &Rows) -> bool {
-    !r.name_taken.is_empty() || !r.name_clash.is_empty() || !r.full.is_empty()
+    !r.name_taken.is_empty() || !r.name_clash.is_empty() || !r.full.is_empty() || !r.merge_name_taken.is_empty()
 }
 
 impl Compare {
@@ -343,8 +367,9 @@ impl Compare {
         self.detail = detail;
     }
 
+    /// The rows as they stand once the accepted merges ran.
     fn rows(&self, mine: &[Mine]) -> Rows {
-        rows(&self.draft, mine, &self.fill, self.detail)
+        merged_rows(&self.draft, mine, &self.fill, self.detail).1
     }
 
     /// Whether Apply or Cancel is running.
@@ -479,6 +504,19 @@ impl Compare {
                 }
                 Outcome::None
             }
+            CompareMsg::MergeChoice(temp, merge) => {
+                if !self.draft.proposal.merges.iter().any(|m| m.temp == temp) {
+                    return Outcome::None;
+                }
+                let e = self.draft.merges.entry(temp).or_default();
+                changed(std::mem::replace(&mut e.skip, !merge) == merge)
+            }
+            CompareMsg::EditMergeName(temp, typed) => {
+                let Some(m) = self.draft.proposal.merges.iter().find(|m| m.temp == temp) else { return Outcome::None };
+                let name = (typed != m.name).then_some(typed);
+                let e: &mut MergeEdit = self.draft.merges.entry(temp).or_default();
+                changed(std::mem::replace(&mut e.name, name.clone()) != name)
+            }
             CompareMsg::Apply => {
                 // A name still being typed is part of what is applied.
                 let saved = self.save_typed();
@@ -531,6 +569,98 @@ impl Compare {
         }
     }
 
+    /// The "Make room" lines: for each merge that can still run on `mine`, its heading
+    /// ("Make room in Tiede") and its members ("A + B").
+    pub(crate) fn merge_lines(&self, mine: &[Mine], groups: &[Group]) -> Vec<(String, String)> {
+        self.shown_merges(mine)
+            .map(|m| {
+                let names: Vec<&str> = m
+                    .members
+                    .iter()
+                    .filter_map(|id| mine.iter().find(|x| x.id == *id).map(|x| x.name.as_str()))
+                    .collect();
+                let group = mine.iter().find(|x| x.id == m.kept).and_then(|x| x.group_id);
+                let group =
+                    group.and_then(|g| groups.iter().find(|x| x.id == g)).map_or("Ungrouped", |g| g.name.as_str());
+                (format!("Make room in {group}"), names.join(" + "))
+            })
+            .collect()
+    }
+
+    fn shown_merges<'s>(&'s self, mine: &'s [Mine]) -> impl Iterator<Item = &'s AiMerge> + 's {
+        self.draft.proposal.merges.iter().filter(move |m| mergeable(m, mine))
+    }
+
+    /// One "Make room" line: heading, members, the name field and Merge / Skip.
+    fn view_merges<'a>(
+        &'a self,
+        mine: &[Mine],
+        groups: &[Group],
+        taken: &BTreeSet<u32>,
+    ) -> Option<Element<'a, CompareMsg>> {
+        let open = !self.closing;
+        let lines = self.merge_lines(mine, groups);
+        if lines.is_empty() {
+            return None;
+        }
+        let mut col = column![].spacing(SPACE[1]);
+        for (merge, (heading, members)) in self.shown_merges(mine).zip(lines) {
+            let temp = merge.temp;
+            let edit = self.draft.merges.get(&temp);
+            let skip = edit.is_some_and(|e| e.skip);
+            let (placeholder, value) = self.merge_field(merge, mine);
+            let name: Element<'a, CompareMsg> = if open {
+                text_input(&placeholder, &value)
+                    .style(style::text_input)
+                    .on_input(move |s| CompareMsg::EditMergeName(temp, s))
+                    .size(SIZE_BODY)
+                    .padding(SPACE[0])
+                    .width(220)
+                    .into()
+            } else {
+                text(merge_name(&self.draft, merge, mine)).size(SIZE_BODY).into()
+            };
+            let pick: Element<'a, CompareMsg> = if open {
+                style::segmented([(true, "Merge"), (false, "Skip")], !skip, move |b| CompareMsg::MergeChoice(temp, b))
+            } else {
+                style::note(if skip { "Skip" } else { "Merge" }).into()
+            };
+            let mut line = column![
+                style::note(heading),
+                row![
+                    text(members).size(SIZE_BODY).style(style::body),
+                    text("→").size(SIZE_BODY),
+                    name,
+                    Space::new().width(Fill),
+                    pick
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            ]
+            .spacing(2.0);
+            if taken.contains(&temp) && !skip {
+                line = line.push(text("Same name as one of your categories").size(SIZE_SMALL).style(style::danger));
+            }
+            col = col.push(line);
+        }
+        Some(col.into())
+    }
+
+    /// The notes under a row (text, whether it is an error), for tests.
+    #[cfg(test)]
+    pub(crate) fn notes_for(&self, mine: &[Mine], temp: u32) -> Vec<(String, bool)> {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        let kept: BTreeSet<CategoryId> = v.draft.proposal.merges.iter().map(|m| m.kept).collect();
+        row_notes(&r, mine, &kept, temp)
+    }
+
+    /// A merge's name field: the placeholder (the name used when the field is blank) and the value.
+    pub(crate) fn merge_field(&self, merge: &AiMerge, mine: &[Mine]) -> (String, String) {
+        let edit = self.draft.merges.get(&merge.temp);
+        let value = edit.and_then(|e| e.name.clone()).unwrap_or_else(|| merge.name.clone());
+        (merge_name(&self.draft, merge, mine), value)
+    }
+
     // ---- view ----------------------------------------------------------
 
     pub fn view<'a>(
@@ -540,11 +670,13 @@ impl Compare {
         terms: &'a HashMap<TermId, TermRow>,
         message: Option<&'a Result<String, String>>,
     ) -> Element<'a, CompareMsg> {
-        let r = self.rows(mine);
-        let (to_move, stays) = moves(&self.draft, mine, &r);
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        let (to_move, stays) = moves(&v.draft, &v.mine, &r);
         let has_pairs = r.rows.iter().any(|x| matches!(x, Row::Pair { .. }));
+        let make_room = self.view_merges(mine, groups, &r.merge_name_taken);
         let groups = self.group_picks(groups).into();
-        let ctx = Ctx { mine, terms, rows: &r, to_move: &to_move, stays: &stays, groups };
+        let kept: BTreeSet<CategoryId> = v.draft.proposal.merges.iter().map(|m| m.kept).collect();
+        let ctx = Ctx { mine, merged: &v.mine, kept: &kept, terms, rows: &r, to_move: &to_move, stays: &stays, groups };
         let open = !self.closing;
 
         let mut header = column![
@@ -568,6 +700,9 @@ impl Compare {
         }
 
         let mut body = column![].spacing(SPACE[2]);
+        if let Some(m) = make_room {
+            body = body.push(m);
+        }
         if r.matches_yours {
             body = body.push(text("The AI's categories match yours.").size(SIZE_BODY).style(style::success));
         }
@@ -694,7 +829,7 @@ impl Compare {
         }
         col = col.push(pairing);
         if menu_open && !ctx.mine.is_empty() {
-            let entries = pair_picks(ctx.mine)
+            let entries = pair_picks(ctx.merged)
                 .into_iter()
                 .map(|p| style::menu_entry(p.1, Some(p.0) == now, CompareMsg::PairWith(temp, p.0)))
                 .collect();
@@ -716,13 +851,8 @@ impl Compare {
             };
             col = col.push(row![style::note("→ group:"), group].spacing(SPACE[1]).align_y(Center));
         }
-        if let Some(id) = ctx.rows.name_taken.get(&temp) {
-            let name = ctx.mine_of(*id).map_or("", |m| m.name.as_str());
-            col = col.push(text(format!("Same name as your {name}")).size(SIZE_SMALL).style(style::danger));
-        } else if ctx.rows.name_clash.contains(&temp) {
-            col = col.push(text("Same name as another new category").size(SIZE_SMALL).style(style::danger));
-        } else if let Some(group) = ctx.rows.full.get(&temp) {
-            col = col.push(text(format!("{group} is full")).size(SIZE_SMALL).style(style::danger));
+        for (note, error) in row_notes(ctx.rows, ctx.mine, ctx.kept, temp) {
+            col = col.push(text(note).size(SIZE_SMALL).style(if error { style::danger } else { style::muted }));
         }
         if expanded {
             for t in unique {
@@ -747,9 +877,41 @@ impl Compare {
     }
 }
 
+/// The notes under a row: an error that blocks Apply, or a hint (text, whether it is an error).
+fn row_notes(rows: &Rows, shown: &[Mine], kept: &BTreeSet<CategoryId>, temp: u32) -> Vec<(String, bool)> {
+    let mut notes = Vec::new();
+    if let Some(id) = rows.name_taken.get(&temp) {
+        // A merge's kept category carries the merge's new name.
+        let text = if kept.contains(id) {
+            "Same name as the merge above".to_string()
+        } else {
+            let name = shown.iter().find(|m| m.id == *id).map_or("", |m| m.name.as_str());
+            format!("Same name as your {name}")
+        };
+        notes.push((text, true));
+    } else if rows.name_clash.contains(&temp) {
+        notes.push(("Same name as another new category".to_string(), true));
+    } else if let Some(group) = rows.full.get(&temp) {
+        notes.push((format!("{group} is full"), true));
+    }
+    let ai_on_merged = rows
+        .rows
+        .iter()
+        .any(|r| matches!(*r, Row::Pair { ai, mine, choice: Choice::Ai, .. } if ai == temp && kept.contains(&mine)));
+    if ai_on_merged {
+        notes.push(("Keeps the name from the merge above".to_string(), false));
+    }
+    notes
+}
+
 /// What a row view needs besides the draft.
 struct Ctx<'a, 'r> {
+    /// Your categories as they are now (shown on the Yours side).
     mine: &'a [Mine],
+    /// Your categories once the accepted merges ran (what can be paired with).
+    merged: &'r [Mine],
+    /// The categories the accepted merges keep (they take the merge's name).
+    kept: &'r BTreeSet<CategoryId>,
     terms: &'a HashMap<TermId, TermRow>,
     rows: &'r Rows,
     to_move: &'r [Move],
@@ -906,7 +1068,7 @@ fn name_field(value: &str) -> Element<'_, CompareMsg> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use juttusihti_core::category_compare::{AiCategory, AiProposal, RowEdit};
+    use juttusihti_core::category_compare::{AiCategory, AiMerge, AiProposal, RowEdit};
     use juttusihti_core::pricing::Billing;
 
     fn input(terms: usize, headlines: usize) -> CompareInput {
@@ -917,6 +1079,7 @@ mod tests {
                 .collect(),
             headlines: (0..headlines).map(|i| format!("h{i}")).collect(),
             more_terms: 0,
+            ..Default::default()
         }
     }
 
@@ -927,15 +1090,76 @@ mod tests {
     }
 
     #[test]
-    fn consent_line_names_terms_headlines_and_groups_not_categories() {
+    fn sends_line_names_categories_and_limits() {
+        let mut i = input(12, 30);
+        i.mine = vec![mine(10, "A", &[]), mine(11, "B", &[])];
         assert_eq!(
-            plan(input(12, 30)).sends_line(),
-            "Sends 12 publisher terms with their feed names, 30 headlines and your group names to OpenAI. \
-             Not your category names."
+            plan(i).sends_line(),
+            concat!(
+                "Sends 12 publisher terms with their feed names, 30 headlines, your group names and limits, ",
+                "and your 2 category names with their groups and terms to OpenAI."
+            )
+        );
+        let mut i = input(1, 0);
+        i.mine = vec![mine(10, "A", &[])];
+        assert_eq!(
+            plan(i).sends_line(),
+            "Sends 1 publisher term with its feed name, your group names and limits, and your 1 category name with its group and terms to OpenAI."
         );
         assert_eq!(
             plan(input(1, 0)).sends_line(),
-            "Sends 1 publisher term with its feed name and your group names to OpenAI. Not your category names."
+            "Sends 1 publisher term with its feed name and your group names and limits to OpenAI."
+        );
+    }
+
+    /// [`compare`] where group 7 is full (2 of 2) with yours 10 and 11; AI 3 goes there and the
+    /// AI merges 10 + 11 into "Science and tech".
+    fn compare_with_merge() -> (Compare, Vec<Mine>) {
+        let (mut c, mut m) = compare();
+        for x in &mut m {
+            x.group_id = Some(7);
+        }
+        let mut fill = Room::empty(Detail::Detailed);
+        fill.groups.insert(7, juttusihti_core::category_limits::GroupFill { count: 2, limit: 2, own_limit: Some(2) });
+        c.set_limits(fill, Detail::Detailed);
+        c.draft.edits.insert(1, RowEdit { pairing: Pairing::None, choice: Some(Choice::Skip), ..RowEdit::default() });
+        c.draft.edits.insert(2, RowEdit { pairing: Pairing::None, choice: Some(Choice::Skip), ..RowEdit::default() });
+        c.draft.edits.insert(3, RowEdit { group: GroupEdit::Set(Some(GroupRef::Existing(7))), ..RowEdit::default() });
+        c.draft.proposal.merges =
+            vec![AiMerge { temp: 1, name: "Science and tech".into(), kept: 10, members: vec![10, 11] }];
+        (c, m)
+    }
+
+    #[test]
+    fn skipping_a_merge_blocks_apply_again() {
+        let (mut c, m) = compare_with_merge();
+        assert!(c.rows(&m).full.is_empty(), "the merge makes room");
+        assert_eq!(c.update(CompareMsg::MergeChoice(1, false), &m), Outcome::Changed);
+        assert!(c.draft.merges[&1].skip);
+        c.saved();
+        assert!(c.rows(&m).full.contains_key(&3));
+        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
+        assert_eq!(c.update(CompareMsg::MergeChoice(1, true), &m), Outcome::Changed);
+        assert!(matches!(c.update(CompareMsg::Apply, &m), Outcome::Approve(_)));
+    }
+
+    #[test]
+    fn a_taken_merge_name_blocks_apply() {
+        let (mut c, mut m) = compare_with_merge();
+        m.push(Mine { id: 12, name: "Sport".into(), group_id: None, hidden: false, terms: vec![] });
+        assert_eq!(c.update(CompareMsg::EditMergeName(1, "sport".into()), &m), Outcome::Changed);
+        assert_eq!(c.draft.merges[&1].name.as_deref(), Some("sport"));
+        assert_eq!(c.update(CompareMsg::Apply, &m), Outcome::None);
+    }
+
+    #[test]
+    fn the_view_renders_merges() {
+        let (c, m) = compare_with_merge();
+        let groups = [Group { id: 7, name: "Tiede".into() }];
+        let _ = c.view(&m, &groups, &HashMap::new(), None);
+        assert_eq!(
+            c.merge_lines(&m, &groups),
+            vec![("Make room in Tiede".to_string(), "Environment + Technology".to_string())]
         );
     }
 
@@ -950,14 +1174,14 @@ mod tests {
         assert_eq!(nonempty(AiProposal::default()), Err(NO_CATEGORIES.to_string()));
         assert_eq!(NO_CATEGORIES, "The AI suggested no categories. Nothing was saved.");
         let p = AiProposal {
-            categories: vec![AiCategory { temp: 1, name: "A".into(), group: None, terms: vec![] }],
+            categories: vec![AiCategory { temp: 1, name: "A".into(), group: None, terms: vec![], into: None }],
             ..Default::default()
         };
         assert_eq!(nonempty(p.clone()), Ok(p));
     }
 
     fn ai(temp: u32, name: &str, terms: &[i64]) -> AiCategory {
-        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec(), into: None }
     }
 
     fn mine(id: i64, name: &str, terms: &[i64]) -> Mine {
@@ -970,9 +1194,9 @@ mod tests {
             proposal: AiProposal {
                 groups: vec![],
                 categories: vec![ai(1, "Climate", &[1, 2]), ai(2, "Tech", &[3, 4]), ai(3, "Games", &[5])],
-                vague: vec![],
+                ..Default::default()
             },
-            edits: Default::default(),
+            ..Default::default()
         };
         (Compare::new(7, draft, 0), vec![mine(10, "Environment", &[1, 2]), mine(11, "Technology", &[3, 4])])
     }
@@ -1041,6 +1265,39 @@ mod tests {
     }
 
     #[test]
+    fn a_clash_with_a_merge_name_says_so() {
+        let (mut c, m) = compare_with_merge();
+        c.draft.edits.insert(1, RowEdit { pairing: Pairing::None, choice: Some(Choice::Add), ..RowEdit::default() });
+        c.draft.edits.get_mut(&1).unwrap().name = Some("Science and tech".into());
+        assert_eq!(c.notes_for(&m, 1), vec![("Same name as the merge above".to_string(), true)]);
+    }
+
+    #[test]
+    fn ai_on_a_merged_category_notes_the_name() {
+        let (mut c, m) = compare_with_merge();
+        c.draft.edits.insert(1, RowEdit { pairing: Pairing::With(10), choice: Some(Choice::Ai), ..RowEdit::default() });
+        assert_eq!(c.notes_for(&m, 1), vec![("Keeps the name from the merge above".to_string(), false)]);
+    }
+
+    #[test]
+    fn a_blank_merge_name_shows_the_name_used() {
+        let (mut c, m) = compare_with_merge();
+        c.update(CompareMsg::EditMergeName(1, "  ".into()), &m);
+        let merge = c.draft.proposal.merges[0].clone();
+        assert_eq!(c.merge_field(&merge, &m), ("Science and tech".to_string(), "  ".to_string()));
+    }
+
+    #[test]
+    fn apply_keeps_a_pairing_to_a_merged_member() {
+        let (mut c, m) = compare_with_merge();
+        c.draft
+            .edits
+            .insert(1, RowEdit { pairing: Pairing::With(11), choice: Some(Choice::Yours), ..RowEdit::default() });
+        let Outcome::Approve(d) = c.update(CompareMsg::Apply, &m) else { panic!("Apply was blocked") };
+        assert_eq!(d.edits[&1].pairing, Pairing::With(11), "Apply redirects it again if the merge still runs");
+    }
+
+    #[test]
     fn apply_is_blocked_while_two_new_names_clash() {
         let (mut c, m) = compare();
         c.draft.edits.insert(3, RowEdit { name: Some("Climate".into()), ..RowEdit::default() });
@@ -1097,10 +1354,7 @@ mod tests {
     fn big_compare() -> (Compare, Vec<Mine>) {
         let mine: Vec<Mine> = (0..2000).map(|i| self::mine(10_000 + i, &format!("Mine {i}"), &[i])).collect();
         let categories = (0..500u32).map(|i| ai(i + 1, &format!("AI {i}"), &[i64::from(i) * 4])).collect();
-        let draft = CompareDraft {
-            proposal: AiProposal { groups: vec![], categories, vague: vec![] },
-            edits: Default::default(),
-        };
+        let draft = CompareDraft { proposal: AiProposal { categories, ..Default::default() }, ..Default::default() };
         (Compare::new(7, draft, 0), mine)
     }
 
