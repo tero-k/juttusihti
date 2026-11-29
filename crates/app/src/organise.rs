@@ -735,6 +735,10 @@ impl State {
                 self.group_menu = None;
                 self.merging = None;
                 self.full = None;
+                // A number field's own error goes with it.
+                if matches!(self.editing, Some(Editing::Limit(..) | Editing::Detail(_))) && self.message.is_some() {
+                    self.message = None;
+                }
                 self.editing = None;
                 self.confirm = None;
             }
@@ -810,6 +814,10 @@ impl State {
                 return Effect::Run(Op::SetDetail(detail));
             }
             Msg::StartCustomDetail => {
+                // Already open: keep what is typed.
+                if matches!(self.editing, Some(Editing::Detail(_))) {
+                    return Effect::Focus;
+                }
                 let now = self.snap.detail.limit();
                 return self.open_field(Some(Editing::Detail(now.to_string())));
             }
@@ -1146,6 +1154,11 @@ impl State {
             Editing::Category(id, n) if self.category(id).is_some_and(|c| renamed(&c.category.name, &n)) => {
                 Some(Op::RenameCategory(id, n.trim().into()))
             }
+            // A valid custom level is saved like a typed name; an unchanged or invalid one is not.
+            Editing::Detail(n) => parse_limit(&n)
+                .flatten()
+                .filter(|&l| l as usize != self.snap.detail.limit())
+                .map(|l| Op::SetDetail(Detail::Custom(l))),
             _ => None,
         }
     }
@@ -3005,6 +3018,34 @@ mod tests {
         assert_eq!(st.editing, None);
         perform(&mut st, effect);
         assert_eq!(st.snap.detail, Detail::Simple);
+    }
+
+    #[test]
+    fn custom_detail_field_keeps_what_is_typed() {
+        let mut st = state();
+        let (g, _) = group_of(&st, "Sport", &["Hockey"]);
+        reload(&mut st);
+        send(&mut st, Msg::StartCustomDetail);
+        send(&mut st, Msg::EditDetail("20".into()));
+        assert_eq!(st.handle(Msg::StartCustomDetail), Effect::Focus);
+        assert_eq!(st.editing, Some(Editing::Detail("20".into())), "clicking Custom again keeps it");
+
+        // Opening another field saves a valid, changed number.
+        let effect = st.handle(Msg::StartLimit(g));
+        assert_eq!(effect, Effect::RunAndFocus(Op::SetDetail(Detail::Custom(20))));
+        assert!(matches!(st.editing, Some(Editing::Limit(..))));
+
+        // An unchanged number is not saved; Esc takes the field's error with it.
+        send(&mut st, Msg::Escape);
+        send(&mut st, Msg::StartCustomDetail);
+        assert_eq!(st.handle(Msg::StartLimit(g)), Effect::Focus);
+        send(&mut st, Msg::Escape);
+        send(&mut st, Msg::StartCustomDetail);
+        send(&mut st, Msg::EditDetail("x".into()));
+        let _ = st.handle(Msg::SaveDetail);
+        assert!(st.message.is_some());
+        send(&mut st, Msg::Escape);
+        assert_eq!((&st.editing, &st.message), (&None, &None));
     }
 
     #[test]

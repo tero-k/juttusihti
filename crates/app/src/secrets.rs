@@ -2,6 +2,8 @@
 //! Credential Manager, Secret Service on GNOME/KDE, macOS Keychain).
 //! Credentials are never written to the database or settings.
 
+use std::sync::Mutex;
+
 use juttusihti_ai::chatgpt::Registration;
 use juttusihti_core::pricing::Provider;
 
@@ -24,21 +26,44 @@ fn account(p: Provider) -> &'static str {
     }
 }
 
-fn entry(account: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, account).map_err(|e| format!("secret store unavailable: {e}"))
+/// Sets up the platform's secret store on first use, and again on every use after a failure,
+/// so a Secret Service that was not running yet is found once it is.
+fn ensure_store() -> Result<(), String> {
+    static SETUP: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = SETUP.lock().unwrap_or_else(|e| e.into_inner());
+    if keyring_core::get_default_store().is_some() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let store = windows_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let store = zbus_secret_service_keyring_store::Store::new().map_err(|e| e.to_string())?;
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    return Err("no secret store on this platform".into());
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    {
+        keyring_core::set_default_store(store);
+        Ok(())
+    }
+}
+
+fn entry(account: &str) -> Result<keyring_core::Entry, String> {
+    ensure_store()
+        .and_then(|()| keyring_core::Entry::new(SERVICE, account).map_err(|e| e.to_string()))
+        .map_err(|e| format!("secret store unavailable: {e}"))
 }
 
 fn read(account: &str, what: &str) -> Result<Option<String>, String> {
     match entry(account)?.get_password() {
         Ok(k) => Ok(Some(k)),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
         Err(e) => Err(format!("could not read the {what}: {e}")),
     }
 }
 
 fn remove(account: &str, what: &str) -> Result<(), String> {
     match entry(account)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("could not remove the {what}: {e}")),
     }
 }

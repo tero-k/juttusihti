@@ -16,8 +16,9 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ### Changed
 
-- Dependencies updated, including rusqlite 0.43, keyring 4 and feed-rs 3.1. Saved API keys are
-  still found: keyring 4 looks them up under the same names as before.
+- Dependencies updated, including rusqlite 0.43 and feed-rs 3.1. The secret store now uses
+  keyring-core 1 with the Windows and Secret Service stores. Saved API keys are still found under
+  the same names, and if the secret store is not ready at first use, the next try finds it.
 
 ## [0.7.9] - 2026-11-29
 

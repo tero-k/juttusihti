@@ -55,10 +55,18 @@ directories = "6"
 url = "2"
 open = "5"
 rfd = "0.18"
-keyring = "4.2"
+keyring-core = "1.1"
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The platform secret stores, set up by `secrets.rs` (the `keyring` crate's own setup runs once
+# and keeps a failure, so a Secret Service that was not ready at first use would stay unusable).
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
 tempfile.workspace = true

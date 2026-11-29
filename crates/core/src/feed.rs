@@ -153,6 +153,30 @@ mod tests {
         assert!(f.entries[2].title.starts_with("Pakkanen kiristyy"));
     }
 
+    /// Dates as Finnish and other feeds write them, all 2026-11-29 08:00:00 UTC. Zone names
+    /// outside RFC 822, like "EET", are not in the list: feed-rs 3.0 gave no date for them and
+    /// 3.1 reads them as UTC.
+    #[test]
+    fn reads_rss_dates_in_common_forms() {
+        const WANT: i64 = 1_795_939_200;
+        for date in [
+            "Sun, 29 Nov 2026 10:00:00 +0200",
+            "Sun, 29 Nov 2026 08:00:00 GMT",
+            "Sun, 29 Nov 2026 08:00:00 UT",
+            "Sun, 29 Nov 2026 03:00:00 EST",
+            "29 Nov 2026 10:00:00 +0200",
+            "Sun, 29 Nov 2026 10:00 +0200",
+            "2026-11-29T10:00:00+02:00",
+        ] {
+            let rss = format!(
+                "<rss version=\"2.0\"><channel><title>T</title><item><title>A</title><guid>1</guid>\
+                 <pubDate>{date}</pubDate></item></channel></rss>"
+            );
+            let f = parse(rss.as_bytes(), None).unwrap();
+            assert_eq!(f.entries[0].published_at, Some(WANT), "{date}");
+        }
+    }
+
     #[test]
     fn parses_atom_and_drops_unsafe_links() {
         let f = parse(ATOM.as_bytes(), None).unwrap();
