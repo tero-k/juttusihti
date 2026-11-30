@@ -12,9 +12,11 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 ### Added
 
 - **AI suggestions fit your group limits.** Compare with AI is now told each group's limit and
-  your categories, and plans around them: it files its categories into similar ones of yours,
-  proposes merging your categories to make room (shown under **Make room**, where you can change
-  which categories are merged, rename the result, or skip it; undoable from History), and only last proposes a new group. The consent panel now says that
+  your categories, and plans around them: it files its categories into yours whenever one is a
+  logical home, room or not (the row offers **Join …** or **Add as new**), proposes new ones only
+  when none fits, proposes merging your categories to make room for them (shown under **Make
+  room**, where you can change which categories are merged, rename the result, or skip it;
+  undoable from History), and only last proposes a new group. The consent panel now says that
   your category names and group limits are sent; article text never is.
 
 ### Changed

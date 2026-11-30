@@ -19,7 +19,7 @@ use juttusihti_core::category_compare::{
     Stay, Target, ai_name, moves,
 };
 use juttusihti_core::category_compare_merge::{
-    addable, effective_merge, effective_merges, merge_name, mergeable, merged_rows,
+    MergedView, addable, effective_merge, effective_merges, merge_name, mergeable, merged_rows,
 };
 use juttusihti_core::category_limits::{Detail, Fill as Room};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
@@ -378,6 +378,35 @@ impl Compare {
         merged_rows(&self.draft, mine, &self.fill, self.detail).1
     }
 
+    /// The category of yours the AI filed its category `temp` into, while the row still pairs
+    /// with it (or with the category a merge keeps in its place).
+    #[cfg(test)]
+    pub(crate) fn joined_to(&self, temp: u32, mine: &[Mine]) -> Option<CategoryId> {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        self.joined(&v, &r).remove(&temp)
+    }
+
+    /// Every row the AI filed into one of yours, with the category it shows.
+    fn joined(&self, v: &MergedView, r: &Rows) -> HashMap<u32, CategoryId> {
+        r.rows
+            .iter()
+            .filter_map(|row| {
+                let Row::Pair { ai, mine: shown, .. } = *row else { return None };
+                let into = self.draft.proposal.categories.iter().find(|c| c.temp == ai)?.into?;
+                let via_merge = v.draft.proposal.merges.iter().any(|m| m.kept == shown && m.members.contains(&into));
+                (shown == into || via_merge).then_some((ai, shown))
+            })
+            .collect()
+    }
+
+    /// The choices of a pair row: Join or Add as new where the AI filed it into one of yours.
+    #[cfg(test)]
+    pub(crate) fn pair_options(&self, temp: u32, mine: &[Mine]) -> Vec<(Choice, String)> {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        let joined = self.joined(&v, &r).get(&temp).and_then(|id| v.mine.iter().find(|m| m.id == *id));
+        pair_options(joined.map(|m| m.name.as_str()))
+    }
+
     /// Whether Apply or Cancel is running.
     pub fn closing(&self) -> bool {
         self.closing
@@ -559,11 +588,14 @@ impl Compare {
 
     /// Sets every pair row to `choice`; true when any changed.
     fn choose_pairs(&mut self, choice: Choice, mine: &[Mine]) -> bool {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        let joined = self.joined(&v, &r);
         let mut any = false;
-        for r in self.rows(mine).rows {
-            if let Row::Pair { ai, choice: now, .. } = r
-                && now != choice
-            {
+        for row in r.rows {
+            let Row::Pair { ai, choice: now, .. } = row else { continue };
+            // A row the AI filed into one of yours: the AI's choice is to join it.
+            let choice = if joined.contains_key(&ai) { Choice::Yours } else { choice };
+            if now != choice {
                 self.draft.edits.entry(ai).or_default().choice = Some(choice);
                 any = true;
             }
@@ -748,7 +780,18 @@ impl Compare {
         let make_room = self.view_merges(mine, groups, &r.merge_name_taken);
         let groups = self.group_picks(groups).into();
         let kept: BTreeSet<CategoryId> = v.draft.proposal.merges.iter().map(|m| m.kept).collect();
-        let ctx = Ctx { mine, merged: &v.mine, kept: &kept, terms, rows: &r, to_move: &to_move, stays: &stays, groups };
+        let joined = self.joined(&v, &r);
+        let ctx = Ctx {
+            mine,
+            merged: &v.mine,
+            kept: &kept,
+            joined: &joined,
+            terms,
+            rows: &r,
+            to_move: &to_move,
+            stays: &stays,
+            groups,
+        };
         let open = !self.closing;
 
         let mut header = column![
@@ -815,12 +858,13 @@ impl Compare {
             Row::Kept { mine } => columns(Some(yours_cell(ctx.mine_of(mine))), dash(), style::note("kept").into()),
             Row::Pair { ai, mine, shared, choice } => {
                 let m = ctx.mine_of(mine);
-                let pick = choice_pick(
-                    ai,
-                    choice,
-                    &[(Choice::Yours, "Yours"), (Choice::Ai, "AI"), (Choice::Both, "Both")],
-                    open,
-                );
+                let joined = ctx.joined.get(&ai).and_then(|id| ctx.merged.iter().find(|m| m.id == *id));
+                let mut pick =
+                    column![choice_pick(ai, choice, &pair_options(joined.map(|m| m.name.as_str())), open)].spacing(2.0);
+                if let Some(j) = joined {
+                    pick = pick.push(style::note(format!("AI: belongs in your {}", j.name)));
+                }
+                let pick = pick.into();
                 let shared = format!("{shared} shared {}", if shared == 1 { "term" } else { "terms" });
                 // An ungrouped category of yours takes the row's group.
                 let ungrouped = m.is_some_and(|m| m.group_id.is_none());
@@ -828,7 +872,7 @@ impl Compare {
                 columns(Some(yours_cell(m)), self.ai_cell(ai, Some(shared), ungrouped, target, ctx), pick)
             }
             Row::New { ai, choice } => {
-                let pick = choice_pick(ai, choice, &[(Choice::Add, "Add"), (Choice::Skip, "Skip")], open);
+                let pick = choice_pick(ai, choice, &[(Choice::Add, "Add".into()), (Choice::Skip, "Skip".into())], open);
                 // First-time setup (none of yours) shows only the AI and choice columns.
                 let yours = shows_yours(ctx.mine).then(dash);
                 columns(yours, self.ai_cell(ai, None, true, Target::NewFrom(ai), ctx), pick)
@@ -984,6 +1028,8 @@ struct Ctx<'a, 'r> {
     merged: &'r [Mine],
     /// The categories the accepted merges keep (they take the merge's name).
     kept: &'r BTreeSet<CategoryId>,
+    /// The rows the AI filed into one of yours, with the category each shows.
+    joined: &'r HashMap<u32, CategoryId>,
     terms: &'a HashMap<TermId, TermRow>,
     rows: &'r Rows,
     to_move: &'r [Move],
@@ -1074,16 +1120,19 @@ impl std::fmt::Display for GroupPick {
 }
 
 /// The row's choice: a segmented control, or just the chosen word once Apply or Cancel runs.
-fn choice_pick<'a>(
-    temp: u32,
-    choice: Choice,
-    options: &[(Choice, &'static str)],
-    open: bool,
-) -> Element<'a, CompareMsg> {
+fn choice_pick<'a>(temp: u32, choice: Choice, options: &[(Choice, String)], open: bool) -> Element<'a, CompareMsg> {
     if open {
-        style::segmented(options.iter().copied(), choice, move |c| CompareMsg::Choose(temp, c))
+        style::segmented(options.iter().cloned(), choice, move |c| CompareMsg::Choose(temp, c))
     } else {
-        style::note(options.iter().find(|o| o.0 == choice).map_or("", |o| o.1)).into()
+        style::note(options.iter().find(|o| o.0 == choice).map_or(String::new(), |o| o.1.clone())).into()
+    }
+}
+
+/// A pair row's choices; `joined`: the name of yours the AI filed it into.
+fn pair_options(joined: Option<&str>) -> Vec<(Choice, String)> {
+    match joined {
+        Some(name) => vec![(Choice::Yours, format!("Join {name}")), (Choice::Both, "Add as new".into())],
+        None => vec![(Choice::Yours, "Yours".into()), (Choice::Ai, "AI".into()), (Choice::Both, "Both".into())],
     }
 }
 
@@ -1347,6 +1396,61 @@ mod tests {
         assert_eq!(c.draft.edits[&2].choice, Some(Choice::Both), "the edit is kept");
         assert!(c.saved(), "the second change is saved next");
         assert!(!c.saved(), "and then nothing is left");
+    }
+
+    /// [`compare`] where the AI filed its "Climate" into your Environment (10).
+    fn compare_with_join() -> (Compare, Vec<Mine>) {
+        let (c, m) = compare();
+        let mut proposal = c.draft.proposal.clone();
+        proposal.categories[0].into = Some(10);
+        (Compare::new(7, CompareDraft::from_proposal(proposal), 0), m)
+    }
+
+    fn labels(options: &[(Choice, String)]) -> Vec<(Choice, &str)> {
+        options.iter().map(|(c, l)| (*c, l.as_str())).collect()
+    }
+
+    #[test]
+    fn a_row_the_ai_joined_offers_join_or_add_as_new() {
+        let (mut c, m) = compare_with_join();
+        assert_eq!(c.joined_to(1, &m), Some(10));
+        assert_eq!(labels(&c.pair_options(1, &m)), [(Choice::Yours, "Join Environment"), (Choice::Both, "Add as new")]);
+        assert_eq!(c.joined_to(2, &m), None, "paired by shared terms, not by the AI");
+        assert_eq!(
+            labels(&c.pair_options(2, &m)),
+            [(Choice::Yours, "Yours"), (Choice::Ai, "AI"), (Choice::Both, "Both")]
+        );
+        // Add as new is today's Both: a new category beside yours.
+        assert_eq!(c.update(CompareMsg::Choose(1, Choice::Both), &m), Outcome::Changed);
+        assert!(matches!(c.rows(&m).rows[0], Row::Pair { ai: 1, mine: 10, choice: Choice::Both, .. }));
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+        // Paired by hand with another of yours: the usual choices.
+        c.saved();
+        c.update(CompareMsg::PairWith(1, Pairing::With(11)), &m);
+        assert_eq!(c.joined_to(1, &m), None);
+    }
+
+    #[test]
+    fn a_join_into_a_merged_category_names_the_merge() {
+        let (mut c, mut m) = compare_with_join();
+        for x in &mut m {
+            x.group_id = Some(7);
+        }
+        c.draft.proposal.merges = vec![AiMerge { temp: 1, name: "Nature".into(), kept: 11, members: vec![10, 11] }];
+        c.draft.proposal.categories[1].terms = vec![9];
+        assert_eq!(c.joined_to(1, &m), Some(11));
+        assert_eq!(c.pair_options(1, &m)[0].1, "Join Nature");
+    }
+
+    #[test]
+    fn use_all_ai_keeps_joined_rows_joined() {
+        let (mut c, m) = compare_with_join();
+        c.update(CompareMsg::Choose(1, Choice::Both), &m);
+        c.saved();
+        assert_eq!(c.update(CompareMsg::AllAi, &m), Outcome::Changed);
+        let r = c.rows(&m);
+        assert!(matches!(r.rows[0], Row::Pair { ai: 1, choice: Choice::Yours, .. }), "{:?}", r.rows);
+        assert!(matches!(r.rows[1], Row::Pair { ai: 2, choice: Choice::Ai, .. }), "{:?}", r.rows);
     }
 
     #[test]
