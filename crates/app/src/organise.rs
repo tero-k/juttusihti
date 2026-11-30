@@ -957,6 +957,8 @@ impl State {
                 // Yours as they were at the save, until the load below refreshes them.
                 self.snap.mine = mine;
                 self.compare = Some(Compare::new(id, *draft, more));
+                // The page's last result is not this dialog's.
+                self.message = None;
                 return Effect::Load;
             }
             Msg::Suggested(Err(e)) => self.suggest = Some(Panel::Failed(e)),
@@ -1000,6 +1002,7 @@ impl State {
                 let more = self.more_terms.filter(|(m, _)| *m == id).map_or(0, |(_, n)| n);
                 self.compare = Some(Compare::new(id, draft, more));
                 self.suggest = None;
+                self.message = None;
             }
             (_, None) => self.compare = None,
         }
@@ -1051,6 +1054,8 @@ impl State {
             Msg::Simplified(Ok((id, draft))) => {
                 self.simplify_panel = None;
                 self.simplify = Some(SimplifyView::new(id, draft));
+                // The page's last result is not this dialog's.
+                self.message = None;
                 // The preview's counts and names come with the load.
                 return Effect::Load;
             }
@@ -1092,6 +1097,7 @@ impl State {
             (_, Some((id, draft))) => {
                 self.simplify = Some(SimplifyView::new(id, draft));
                 self.simplify_panel = None;
+                self.message = None;
             }
             (_, None) => self.simplify = None,
         }
@@ -2737,6 +2743,29 @@ mod tests {
             ComparePlan { limits: juttusihti_core::budget::Limits { max_tokens: Some(10), ..plan.limits }, ..*plan };
         assert!(tight.blocker().unwrap().contains("more than the per-run limit"));
         assert_eq!(tight.limit_line(), "Limit 10 tokens per run. Your ChatGPT plan's usage limits apply.");
+    }
+
+    /// The page's last result (here a Simplify Apply) is not part of a dialog opened later:
+    /// shown in it, it read as if the AI had merged something.
+    #[test]
+    fn an_earlier_result_line_does_not_follow_into_the_ai_suggestions() {
+        let mut st = state();
+        let (draft, _, _) = tech_and_space(&mut st);
+        st.message = Some(Ok("Kotimaa 12 → 9. 3 categories merged; no articles removed. Undo is in History.".into()));
+        open_compare(&mut st, &draft);
+        assert!(st.compare.is_some());
+        assert_eq!(st.message, None);
+    }
+
+    #[test]
+    fn an_earlier_result_line_does_not_follow_into_the_simplify_preview() {
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        st.message = Some(Ok("Added 2 categories.".into()));
+        let draft = simplify_draft(g, &[("Jääkiekko", &cats[..3], true)]);
+        open_simplify(&mut st, &draft);
+        assert!(st.simplify.is_some());
+        assert_eq!(st.message, None);
     }
 
     #[test]
