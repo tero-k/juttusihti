@@ -34,11 +34,12 @@ fn custom_detail_round_trips_and_is_checked() {
     assert_eq!(s.category_detail().unwrap(), Detail::Custom(10));
     assert_eq!(s.category_detail().unwrap().limit(), 10);
     assert_eq!(s.fill().unwrap().ungrouped.limit, 10);
-    for bad in [0, 51] {
-        assert!(matches!(s.set_category_detail(Detail::Custom(bad)), Err(Error::Invalid(_))), "{bad}");
-    }
+    assert!(matches!(s.set_category_detail(Detail::Custom(0)), Err(Error::Invalid(_))));
     assert_eq!(s.category_detail().unwrap(), Detail::Custom(10), "a refused value saves nothing");
-    for raw in ["0", "99", "-3", ""] {
+    s.set_category_detail(Detail::Custom(500)).unwrap();
+    assert_eq!(s.category_detail().unwrap().limit(), 500, "no upper cap");
+    s.set_category_detail(Detail::Custom(10)).unwrap();
+    for raw in ["0", "-3", "99999999999", ""] {
         s.set_setting("category_detail", raw).unwrap();
         assert_eq!(s.category_detail().unwrap(), Detail::Balanced, "{raw:?}");
     }
@@ -64,7 +65,9 @@ fn group_limit_overrides_detail() {
     let fill = s.fill().unwrap().of(Some(g));
     assert_eq!((fill.limit, fill.own_limit), (2, Some(2)));
     assert!(matches!(s.set_group_limit(g, Some(0)), Err(Error::Invalid(_))));
-    assert!(matches!(s.set_group_limit(g, Some(51)), Err(Error::Invalid(_))));
+    assert!(matches!(s.set_group_limit(g, Some(51)), Ok(())));
+    assert_eq!(s.fill().unwrap().of(Some(g)).limit, 51, "no upper cap");
+    s.set_group_limit(g, Some(2)).unwrap();
     assert!(matches!(s.set_group_limit(g + 100, Some(3)), Err(Error::NotFound)));
     s.set_group_limit(g, None).unwrap();
     assert_eq!(s.fill().unwrap().of(Some(g)).limit, 8);

@@ -13,8 +13,8 @@ use crate::{Error, Result};
 /// The settings key that holds the detail level.
 pub const DETAIL_KEY: &str = "category_detail";
 
-/// The numbers a group limit or a custom detail level may take.
-pub const LIMIT_RANGE: RangeInclusive<u32> = 1..=50;
+/// The numbers a group limit or a custom detail level may take: any whole number from 1.
+pub const LIMIT_RANGE: RangeInclusive<u32> = 1..=u32::MAX;
 
 /// How many categories a group holds unless it has a limit of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -180,22 +180,22 @@ impl Store {
         detail_of(self.conn())
     }
 
-    /// Sets the detail level; a custom number outside 1 to 50 is refused.
+    /// Sets the detail level; a custom number below 1 is refused.
     pub fn set_category_detail(&self, detail: Detail) -> Result<()> {
         if let Detail::Custom(n) = detail
             && !LIMIT_RANGE.contains(&n)
         {
-            return Err(Error::Invalid(format!("a detail level is 1 to 50, not {n}")));
+            return Err(Error::Invalid(format!("a detail level is at least 1, not {n}")));
         }
         self.set_setting(DETAIL_KEY, &detail.to_setting())
     }
 
-    /// Sets a group's own limit (1 to 50), or `None` to follow the detail level.
+    /// Sets a group's own limit (at least 1), or `None` to follow the detail level.
     pub fn set_group_limit(&self, group: GroupId, limit: Option<u32>) -> Result<()> {
         if let Some(l) = limit
             && !LIMIT_RANGE.contains(&l)
         {
-            return Err(Error::Invalid(format!("a group limit is 1 to 50, not {l}")));
+            return Err(Error::Invalid(format!("a group limit is at least 1, not {l}")));
         }
         let n = self
             .conn()

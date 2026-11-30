@@ -8,6 +8,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::categories::{BY_ARTICLES, CategoryId, Group, GroupId, TermId, TermRow, insert_category};
+use crate::category_compare_merge::{merge_name, merged_rows};
+use crate::category_history::{HistoryKind, merge_set, save_history};
 use crate::category_limits::{Detail, Fill, fill_of};
 use crate::normalize::normalize_text;
 use crate::pricing::Provider;
@@ -39,6 +41,20 @@ pub struct AiCategory {
     /// `None`: the category has no group.
     pub group: Option<GroupRef>,
     pub terms: Vec<TermId>,
+    /// One of yours the AI says this category is: its row pairs with it.
+    #[serde(default)]
+    pub into: Option<CategoryId>,
+}
+
+/// Your categories the AI would merge into one, to make room in their group.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct AiMerge {
+    pub temp: u32,
+    pub name: String,
+    /// The member that stays (it takes the others' terms and the name).
+    pub kept: CategoryId,
+    /// Every member, `kept` included.
+    pub members: Vec<CategoryId>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
@@ -47,6 +63,8 @@ pub struct AiProposal {
     pub categories: Vec<AiCategory>,
     /// Terms the AI found too vague to file anywhere.
     pub vague: Vec<TermId>,
+    #[serde(default)]
+    pub merges: Vec<AiMerge>,
 }
 
 impl AiProposal {
@@ -92,6 +110,16 @@ pub struct RowEdit {
     pub pairing: Pairing,
 }
 
+/// What the user decided for one of the AI's merges.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct MergeEdit {
+    pub skip: bool,
+    pub name: Option<String>,
+    /// The members as the user edited them; `None` keeps the AI's.
+    pub members: Option<Vec<CategoryId>>,
+}
+
 /// Every field has a default, so a draft saved before a field was added still reads.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(default)]
@@ -99,6 +127,26 @@ pub struct CompareDraft {
     pub proposal: AiProposal,
     /// The user's edits, keyed by `AiCategory::temp`.
     pub edits: BTreeMap<u32, RowEdit>,
+    /// The user's merge edits, keyed by `AiMerge::temp`.
+    pub merges: BTreeMap<u32, MergeEdit>,
+}
+
+impl CompareDraft {
+    /// A new draft: each category the AI says is one of yours pairs with it and keeps yours.
+    pub fn from_proposal(proposal: AiProposal) -> CompareDraft {
+        let edits = proposal
+            .categories
+            .iter()
+            .filter_map(|c| {
+                let id = c.into?;
+                Some((
+                    c.temp,
+                    RowEdit { pairing: Pairing::With(id), choice: Some(Choice::Yours), ..RowEdit::default() },
+                ))
+            })
+            .collect();
+        CompareDraft { proposal, edits, merges: BTreeMap::new() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -108,6 +156,11 @@ pub struct CompareInput {
     /// Titles of recent articles from feeds that carry no terms.
     pub headlines: Vec<String>,
     pub more_terms: usize,
+    /// Your categories with the terms filed under them.
+    pub mine: Vec<Mine>,
+    /// How full each group is, and the detail level for groups without a limit of their own.
+    pub fill: Fill,
+    pub detail: Detail,
 }
 
 /// One of the user's categories with the terms filed under it.
@@ -164,7 +217,8 @@ impl Store {
         )?;
         let headlines: Vec<String> =
             stmt.query_map([max_headlines as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(CompareInput { groups, terms, headlines, more_terms })
+        let (mine, fill, detail) = (mine_of(conn)?, fill_of(conn)?, crate::category_limits::detail_of(conn)?);
+        Ok(CompareInput { groups, terms, headlines, more_terms, mine, fill, detail })
     }
 
     /// Every category of the user with the terms filed under it.
@@ -313,6 +367,8 @@ pub struct Rows {
     pub name_clash: BTreeSet<u32>,
     /// AI temp -> name of the full group the row would add to.
     pub full: BTreeMap<u32, String>,
+    /// Merges (temps) whose name another of your categories, or an earlier merge, already has.
+    pub merge_name_taken: BTreeSet<u32>,
 }
 
 /// A row that would add a category to a group with no room.
@@ -449,7 +505,21 @@ pub fn rows(draft: &CompareDraft, mine: &[Mine], fill: &Fill, detail: Detail) ->
         }
     }
     let full = overfull(draft, mine, fill, detail, &out).into_iter().map(|(t, f)| (t, f.name)).collect();
-    Rows { rows: out, matches_yours, name_taken, name_clash, full }
+    // The merges in `draft` already ran on `mine` (see `merged_view`): each kept one has its new name.
+    let mut merge_name_taken = BTreeSet::new();
+    let mut merge_names = BTreeSet::new();
+    let accepted: Vec<&AiMerge> =
+        draft.proposal.merges.iter().filter(|m| !draft.merges.get(&m.temp).is_some_and(|e| e.skip)).collect();
+    let kept: BTreeSet<CategoryId> = accepted.iter().map(|m| m.kept).collect();
+    for merge in accepted {
+        let name = normalize_text(&merge_name(draft, merge, mine));
+        // Another merge's kept category carries that merge's name: the name check below covers it.
+        let taken = mine.iter().any(|m| !kept.contains(&m.id) && normalize_text(&m.name) == name);
+        if taken || !merge_names.insert(name) {
+            merge_name_taken.insert(merge.temp);
+        }
+    }
+    Rows { rows: out, matches_yours, name_taken, name_clash, full, merge_name_taken }
 }
 
 /// Which rows would add to a group that is already full, counting the additions of the rows
@@ -608,6 +678,9 @@ pub fn moves(draft: &CompareDraft, mine: &[Mine], rows: &Rows) -> (Vec<Move>, Ve
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CompareReport {
     pub renamed: usize,
+    /// Merges run, and how many of your categories went into them.
+    pub merged: usize,
+    pub merged_from: usize,
     pub added: usize,
     /// Ungrouped categories of yours put into a group.
     pub grouped: usize,
@@ -623,6 +696,9 @@ pub fn report_text(r: &CompareReport) -> String {
     let mut parts = Vec::new();
     if r.renamed > 0 {
         parts.push(format!("renamed {}", r.renamed));
+    }
+    if r.merged > 0 {
+        parts.push(format!("merged {} categories into {}", r.merged_from, r.merged));
     }
     if r.added > 0 {
         parts.push(format!("added {}", plural(r.added, "category", "categories")));
@@ -743,9 +819,38 @@ impl Store {
         if !draft_is_pending(&tx, COMPARE_KIND, id)? {
             return Err(Error::NotFound);
         }
+        let detail = crate::category_limits::detail_of(&tx)?;
+        let mut report = CompareReport::default();
+
+        // The merges first, so the rest sees the room they make. A merge whose categories
+        // changed meanwhile is skipped.
+        let (view, planned) = merged_rows(draft, &mine_of(&tx)?, &fill_of(&tx)?, detail);
+        if let Some(temp) = planned.merge_name_taken.first() {
+            let merge = view.draft.proposal.merges.iter().find(|m| m.temp == *temp).expect("a merge of the view");
+            return Err(Error::Invalid(format!(
+                "name taken: \"{}\" is already one of your categories",
+                merge_name(&view.draft, merge, &view.mine)
+            )));
+        }
+        let wanted =
+            draft.proposal.merges.iter().filter(|m| !draft.merges.get(&m.temp).is_some_and(|e| e.skip)).count();
+        report.skipped += wanted - view.draft.proposal.merges.len();
+        let before = mine_of(&tx)?;
+        let mut records = Vec::new();
+        for merge in &view.draft.proposal.merges {
+            let name = merge_name(draft, merge, &before);
+            records.push(merge_set(&tx, merge.kept, &merge.members, &name)?);
+            report.merged += 1;
+            report.merged_from += merge.members.iter().collect::<BTreeSet<_>>().len();
+        }
+        if !records.is_empty() {
+            let summary = format!("AI suggestions: merged {} categories into {}.", report.merged_from, report.merged);
+            save_history(&tx, HistoryKind::Simplify, &summary, &records)?;
+        }
+        let draft = &view.draft;
+
         let mine = mine_of(&tx)?;
         let fill = fill_of(&tx)?;
-        let detail = crate::category_limits::detail_of(&tx)?;
         let rows = rows(draft, &mine, &fill, detail);
         if let Some((&temp, _)) = rows.name_taken.iter().next() {
             return Err(Error::Invalid(format!(
@@ -766,7 +871,6 @@ impl Store {
                 return Err(Error::GroupFull { group: f.group, name: f.name.clone(), count: f.count, limit: f.limit });
             }
         }
-        let mut report = CompareReport::default();
         let mut groups = Groups { draft, made: HashMap::new() };
         // The group of each of yours, as it stands after placing.
         let mut group_of: HashMap<CategoryId, Option<GroupId>> = mine.iter().map(|m| (m.id, m.group_id)).collect();
@@ -814,9 +918,14 @@ impl Store {
 
         // Ai on a pair: yours takes the AI's name unless another category has it. Repeated so a
         // name freed by another rename can still be taken.
+        // A category a merge just named keeps the merge's name.
+        let merged_into: BTreeSet<CategoryId> = draft.proposal.merges.iter().map(|m| m.kept).collect();
         let mut renames: Vec<(CategoryId, &str, String)> = Vec::new();
         for row in &rows.rows {
             let Row::Pair { ai, mine: cat, choice: Choice::Ai, .. } = *row else { continue };
+            if merged_into.contains(&cat) {
+                continue;
+            }
             let name = ai_name(draft, ai).trim();
             let current = &mine.iter().find(|m| m.id == cat).expect("paired with a known category").name;
             if name == current {
@@ -887,7 +996,7 @@ mod tests {
     }
 
     fn ai(temp: u32, name: &str, terms: &[i64]) -> AiCategory {
-        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec(), into: None }
     }
 
     fn mine(id: i64, name: &str, terms: &[i64]) -> Mine {
@@ -896,13 +1005,33 @@ mod tests {
 
     fn draft(cats: Vec<AiCategory>, edits: &[(u32, RowEdit)]) -> CompareDraft {
         CompareDraft {
-            proposal: AiProposal { groups: vec![], categories: cats, vague: vec![] },
+            proposal: AiProposal { categories: cats, ..Default::default() },
             edits: edits.iter().cloned().collect(),
+            ..Default::default()
         }
     }
 
     fn edit(pairing: Pairing, choice: Option<Choice>) -> RowEdit {
         RowEdit { pairing, choice, ..RowEdit::default() }
+    }
+
+    #[test]
+    fn a_draft_without_merges_or_into_still_reads() {
+        let old = r#"{"proposal":{"groups":[],"categories":[{"temp":1,"name":"A","group":null,"terms":[]}],"vague":[]},"edits":{}}"#;
+        let d: CompareDraft = serde_json::from_str(old).unwrap();
+        assert!(d.proposal.merges.is_empty() && d.merges.is_empty());
+        assert_eq!(d.proposal.categories[0].into, None);
+    }
+
+    #[test]
+    fn into_becomes_a_yours_pairing() {
+        let mut c = ai(1, "Koulutus", &[1]);
+        c.into = Some(7);
+        let d =
+            CompareDraft::from_proposal(AiProposal { categories: vec![c, ai(2, "Muu", &[2])], ..Default::default() });
+        assert_eq!(d.edits[&1].pairing, Pairing::With(7));
+        assert_eq!(d.edits[&1].choice, Some(Choice::Yours));
+        assert!(!d.edits.contains_key(&2), "no into, no edit");
     }
 
     #[test]

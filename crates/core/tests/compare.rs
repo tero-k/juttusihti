@@ -54,10 +54,13 @@ fn sample() -> CompareDraft {
                 name: "Hockey".into(),
                 group: Some(GroupRef::New(1)),
                 terms: vec![1, 2],
+                into: None,
             }],
             vague: vec![3],
+            merges: vec![],
         },
         edits: BTreeMap::new(),
+        merges: BTreeMap::new(),
     }
 }
 
@@ -94,6 +97,25 @@ fn headlines_come_only_from_feeds_without_terms() {
     ingest_unsorted(&mut s, b, &[entry("2", "Beta", &[])]);
     assert_eq!(s.compare_input(400, 150).unwrap().headlines, vec!["Beta"]);
     assert!(s.compare_input(400, 0).unwrap().headlines.is_empty());
+}
+
+#[test]
+fn input_sends_categories_limits_and_fill() {
+    let mut s = Store::open_in_memory().unwrap();
+    let f = feed(&mut s, "https://a.example/rss");
+    ingest_unsorted(&mut s, f, &[entry("1", "T", &["jääkiekko"])]);
+    let sport = s.create_group("Sport").unwrap();
+    s.set_group_limit(sport, Some(3)).unwrap();
+    let hockey = category(&s, "Hockey");
+    s.move_category(hockey, Some(sport), 0).unwrap();
+    let t = term_id(&s, "jääkiekko");
+    s.map_term(t, Some(hockey)).unwrap();
+    let input = s.compare_input(400, 150).unwrap();
+    let m = input.mine.iter().find(|m| m.id == hockey).unwrap();
+    assert_eq!((m.group_id, m.terms.clone()), (Some(sport), vec![t]));
+    let fill = input.fill.of(Some(sport));
+    assert_eq!((fill.count, fill.limit, fill.own_limit), (1, 3, Some(3)));
+    assert_eq!(input.detail, Detail::Balanced);
 }
 
 #[test]
@@ -212,11 +234,15 @@ fn count_categories(s: &Store) -> i64 {
 }
 
 fn ai_cat(s: &Store, temp: u32, name: &str, group: Option<GroupRef>, terms: &[&str]) -> AiCategory {
-    AiCategory { temp, name: name.into(), group, terms: terms.iter().map(|t| term_id(s, t)).collect() }
+    AiCategory { temp, name: name.into(), group, terms: terms.iter().map(|t| term_id(s, t)).collect(), into: None }
 }
 
 fn compare(groups: Vec<AiGroup>, categories: Vec<AiCategory>, edits: &[(u32, RowEdit)]) -> CompareDraft {
-    CompareDraft { proposal: AiProposal { groups, categories, vague: vec![] }, edits: edits.iter().cloned().collect() }
+    CompareDraft {
+        proposal: AiProposal { groups, categories, ..Default::default() },
+        edits: edits.iter().cloned().collect(),
+        ..Default::default()
+    }
 }
 
 fn pick(choice: Choice) -> RowEdit {
@@ -593,4 +619,119 @@ fn apply_refuses_a_full_group() {
     assert_eq!(count_categories(&s), before);
     assert_eq!(filed(&s, "a"), None);
     assert_eq!(s.pending_compare_draft().unwrap().map(|p| p.0), Some(id));
+}
+
+// ---- merges that make room -------------------------------------------------
+
+/// Sport (limit 2) holds Hockey [jääkiekko] and Jääkiekko [nhl]; "golf" is unsorted.
+fn full_sport() -> (Store, i64, i64, i64) {
+    let mut s = store_with(&["jääkiekko", "nhl", "golf"]);
+    let sport = s.create_group("Sport").unwrap();
+    s.set_group_limit(sport, Some(2)).unwrap();
+    let hockey = mine_with(&s, "Hockey", &["jääkiekko"]);
+    let jaakiekko = mine_with(&s, "Jääkiekko", &["nhl"]);
+    s.move_category(hockey, Some(sport), 0).unwrap();
+    s.move_category(jaakiekko, Some(sport), 1).unwrap();
+    (s, sport, hockey, jaakiekko)
+}
+
+/// Merge Hockey + Jääkiekko (kept: Jääkiekko) and add Golf to Sport.
+fn merge_and_golf(s: &Store, sport: i64, hockey: i64, jaakiekko: i64, name: &str) -> CompareDraft {
+    let mut d = compare(
+        vec![],
+        vec![ai_cat(s, 1, "Golf", Some(GroupRef::Existing(sport)), &["golf"])],
+        &[(1, pick(Choice::Add))],
+    );
+    d.proposal.merges = vec![AiMerge { temp: 1, name: name.into(), kept: jaakiekko, members: vec![hockey, jaakiekko] }];
+    d
+}
+
+#[test]
+fn apply_merges_then_adds_into_the_room() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    let d = merge_and_golf(&s, sport, hockey, jaakiekko, "Jääkiekko");
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!((r.merged, r.merged_from, r.added, r.skipped), (1, 2, 1, 0));
+    assert_eq!(cat_by_name(&s, "Hockey"), None);
+    assert_eq!(filed(&s, "jääkiekko"), Some(jaakiekko));
+    let golf = cat_by_name(&s, "Golf").unwrap();
+    assert_eq!(group_of(&s, golf), Some(sport));
+    assert_eq!(s.fill().unwrap().of(Some(sport)).count, 2);
+    assert_eq!(report_text(&r), "Merged 2 categories into 1, added 1 category, moved 1 term.");
+}
+
+#[test]
+fn undo_brings_the_merged_categories_back() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    let d = merge_and_golf(&s, sport, hockey, jaakiekko, "Jääkiekko");
+    save_and_apply(&mut s, &d).unwrap();
+    let entry = s.history().unwrap().into_iter().next().unwrap();
+    assert_eq!(entry.kind, juttusihti_core::category_history::HistoryKind::Simplify);
+    assert!(entry.summary.starts_with("AI suggestions: merged 2 categories into 1"), "{}", entry.summary);
+    s.undo(entry.id).unwrap();
+    let back = cat_by_name(&s, "Hockey").unwrap();
+    assert_eq!(filed(&s, "jääkiekko"), Some(back));
+}
+
+#[test]
+fn apply_merges_the_members_as_edited() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    s.set_group_limit(sport, Some(3)).unwrap();
+    let pesis = mine_with(&s, "Pesäpallo", &[]);
+    s.move_category(pesis, Some(sport), 2).unwrap();
+    let mut d = merge_and_golf(&s, sport, hockey, jaakiekko, "Lajit");
+    // Jääkiekko (the AI's kept) out, Pesäpallo in: Hockey has the most terms, so it is kept.
+    d.merges.insert(1, MergeEdit { members: Some(vec![hockey, pesis]), ..MergeEdit::default() });
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!((r.merged, r.merged_from, r.added), (1, 2, 1));
+    assert_eq!(cat_by_name(&s, "Pesäpallo"), None);
+    assert_eq!(cat_by_name(&s, "Lajit"), Some(hockey));
+    assert_eq!(cat_by_name(&s, "Jääkiekko"), Some(jaakiekko), "left out of the merge");
+    let entry = s.history().unwrap().into_iter().next().unwrap();
+    s.undo(entry.id).unwrap();
+    assert!(cat_by_name(&s, "Pesäpallo").is_some());
+    assert_eq!(cat_by_name(&s, "Hockey"), Some(hockey));
+}
+
+#[test]
+fn a_skipped_merge_leaves_the_group_full() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    let mut d = merge_and_golf(&s, sport, hockey, jaakiekko, "Jääkiekko");
+    d.merges.insert(1, MergeEdit { skip: true, ..MergeEdit::default() });
+    assert!(matches!(save_and_apply(&mut s, &d), Err(Error::GroupFull { .. })));
+    assert_eq!(count_categories(&s), 2, "nothing changed");
+}
+
+#[test]
+fn a_merge_whose_member_is_gone_is_skipped() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    let mut d = merge_and_golf(&s, sport, hockey, jaakiekko, "Jääkiekko");
+    d.edits.insert(1, pick(Choice::Skip));
+    s.delete_category(hockey).unwrap();
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!((r.merged, r.skipped), (0, 1));
+    assert!(s.history().unwrap().is_empty());
+}
+
+#[test]
+fn apply_refuses_a_taken_merge_name() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    mine_with(&s, "Tennis", &[]);
+    let d = merge_and_golf(&s, sport, hockey, jaakiekko, "tennis");
+    assert!(matches!(save_and_apply(&mut s, &d), Err(Error::Invalid(m)) if m.contains("name taken")));
+    assert_eq!(cat_by_name(&s, "Hockey"), Some(hockey), "nothing changed");
+}
+
+#[test]
+fn ai_on_the_kept_row_keeps_the_merge_name() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    let mut d = merge_and_golf(&s, sport, hockey, jaakiekko, "Pallopelit");
+    d.proposal.categories.push(ai_cat(&s, 2, "Ice hockey", Some(GroupRef::Existing(sport)), &["nhl"]));
+    d.edits.insert(2, RowEdit { pairing: Pairing::With(jaakiekko), choice: Some(Choice::Ai), ..RowEdit::default() });
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!(cat_name(&s, jaakiekko), "Pallopelit");
+    assert_eq!(r.renamed, 0);
+    let entry = s.history().unwrap().into_iter().next().unwrap();
+    s.undo(entry.id).unwrap();
+    assert_eq!(cat_name(&s, jaakiekko), "Jääkiekko", "Undo restores the name");
 }

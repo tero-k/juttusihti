@@ -829,7 +829,7 @@ impl State {
             Msg::SaveDetail => {
                 let Some(Editing::Detail(typed)) = &self.editing else { return Effect::None };
                 let Some(Some(n)) = parse_limit(typed) else {
-                    self.message = Some(Err("The detail level is a number from 1 to 50.".into()));
+                    self.message = Some(Err("The detail level is a whole number, 1 or more.".into()));
                     return Effect::None;
                 };
                 self.editing = None;
@@ -856,7 +856,7 @@ impl State {
             Msg::SaveLimit => {
                 let Some(Editing::Limit(g, typed)) = &self.editing else { return Effect::None };
                 let Some(limit) = parse_limit(typed) else {
-                    self.message = Some(Err("The limit is a number from 1 to 50.".into()));
+                    self.message = Some(Err("The limit is a whole number, 1 or more.".into()));
                     return Effect::None;
                 };
                 let g = *g;
@@ -957,6 +957,8 @@ impl State {
                 // Yours as they were at the save, until the load below refreshes them.
                 self.snap.mine = mine;
                 self.compare = Some(Compare::new(id, *draft, more));
+                // The page's last result is not this dialog's.
+                self.message = None;
                 return Effect::Load;
             }
             Msg::Suggested(Err(e)) => self.suggest = Some(Panel::Failed(e)),
@@ -1000,6 +1002,7 @@ impl State {
                 let more = self.more_terms.filter(|(m, _)| *m == id).map_or(0, |(_, n)| n);
                 self.compare = Some(Compare::new(id, draft, more));
                 self.suggest = None;
+                self.message = None;
             }
             (_, None) => self.compare = None,
         }
@@ -1051,6 +1054,8 @@ impl State {
             Msg::Simplified(Ok((id, draft))) => {
                 self.simplify_panel = None;
                 self.simplify = Some(SimplifyView::new(id, draft));
+                // The page's last result is not this dialog's.
+                self.message = None;
                 // The preview's counts and names come with the load.
                 return Effect::Load;
             }
@@ -1092,6 +1097,7 @@ impl State {
             (_, Some((id, draft))) => {
                 self.simplify = Some(SimplifyView::new(id, draft));
                 self.simplify_panel = None;
+                self.message = None;
             }
             (_, None) => self.simplify = None,
         }
@@ -1367,7 +1373,7 @@ impl State {
         let mut page = column![header].spacing(SPACE[3]).max_width(720.0);
         if let Some(Editing::Detail(typed)) = &self.editing {
             let field = number_field(typed, "Categories per group", Msg::EditDetail, Msg::SaveDetail, 160.0);
-            let hint = style::note("1 to 50 categories in each group without a limit of its own.");
+            let hint = style::note("1 or more categories in each group without a limit of its own.");
             page = page.push(container(row![field, hint].spacing(SPACE[1]).align_y(Center)).align_right(Fill));
         }
         if let Some((line, simplify)) = self.over_header() {
@@ -1597,7 +1603,7 @@ impl State {
     /// A group's own limit as typed: Enter or Save saves, Esc cancels.
     fn limit_field<'a>(&self, typed: &'a str) -> Element<'a, Msg> {
         let field = number_field(typed, "Use the detail level", Msg::EditLimit, Msg::SaveLimit, 160.0);
-        let hint = format!("1 to 50, or empty to use the detail level ({}).", self.snap.detail.limit());
+        let hint = format!("1 or more, or empty to use the detail level ({}).", self.snap.detail.limit());
         container(row![field, style::note(hint)].spacing(SPACE[1]).align_y(Center))
             .padding(iced::padding::left(INDENT).top(SPACE[0]).bottom(SPACE[0]))
             .into()
@@ -1986,7 +1992,7 @@ fn number_field<'a>(
 }
 
 /// A typed group limit: `Some(None)` for empty (use the detail level), `None` when it is not
-/// a number from 1 to 50.
+/// a whole number of 1 or more.
 fn parse_limit(typed: &str) -> Option<Option<u32>> {
     let typed = typed.trim();
     if typed.is_empty() {
@@ -2658,11 +2664,11 @@ mod tests {
     }
 
     fn ai_cat(temp: u32, name: &str, terms: &[TermId]) -> AiCategory {
-        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec() }
+        AiCategory { temp, name: name.into(), group: None, terms: terms.to_vec(), into: None }
     }
 
     fn proposal(categories: Vec<AiCategory>) -> CompareDraft {
-        CompareDraft { proposal: AiProposal { categories, ..Default::default() }, edits: Default::default() }
+        CompareDraft { proposal: AiProposal { categories, ..Default::default() }, ..Default::default() }
     }
 
     /// Terms "Tekoäly" and "Robotit" filed in your "Tech", "Avaruus" unsorted; the AI pairs
@@ -2691,7 +2697,7 @@ mod tests {
         let plan = compare_plan(&st, Ok(()));
         assert_eq!(
             plan.sends_line(),
-            "Sends 2 publisher terms with their feed names and your group names to OpenAI. Not your category names."
+            "Sends 2 publisher terms with their feed names and your group names and limits to OpenAI."
         );
         assert_eq!(plan.blocker(), None);
         assert_eq!(st.handle(Msg::Planned(st.generation, Ok(plan.clone()))), Effect::None);
@@ -2737,6 +2743,29 @@ mod tests {
             ComparePlan { limits: juttusihti_core::budget::Limits { max_tokens: Some(10), ..plan.limits }, ..*plan };
         assert!(tight.blocker().unwrap().contains("more than the per-run limit"));
         assert_eq!(tight.limit_line(), "Limit 10 tokens per run. Your ChatGPT plan's usage limits apply.");
+    }
+
+    /// The page's last result (here a Simplify Apply) is not part of a dialog opened later:
+    /// shown in it, it read as if the AI had merged something.
+    #[test]
+    fn an_earlier_result_line_does_not_follow_into_the_ai_suggestions() {
+        let mut st = state();
+        let (draft, _, _) = tech_and_space(&mut st);
+        st.message = Some(Ok("Kotimaa 12 → 9. 3 categories merged; no articles removed. Undo is in History.".into()));
+        open_compare(&mut st, &draft);
+        assert!(st.compare.is_some());
+        assert_eq!(st.message, None);
+    }
+
+    #[test]
+    fn an_earlier_result_line_does_not_follow_into_the_simplify_preview() {
+        let mut st = state();
+        let (g, _, cats) = urheilu(&mut st);
+        st.message = Some(Ok("Added 2 categories.".into()));
+        let draft = simplify_draft(g, &[("Jääkiekko", &cats[..3], true)]);
+        open_simplify(&mut st, &draft);
+        assert!(st.simplify.is_some());
+        assert_eq!(st.message, None);
     }
 
     #[test]
@@ -2994,10 +3023,10 @@ mod tests {
         send(&mut st, Msg::StartCustomDetail);
         assert_eq!(st.editing, Some(Editing::Detail("8".into())));
         let _ = st.view();
-        for bad in ["x", "0", "51", ""] {
+        for bad in ["x", "0", "-3", "1.5", ""] {
             send(&mut st, Msg::EditDetail(bad.into()));
             assert_eq!(st.handle(Msg::SaveDetail), Effect::None, "{bad:?}");
-            assert_eq!(st.message, Some(Err("The detail level is a number from 1 to 50.".into())));
+            assert_eq!(st.message, Some(Err("The detail level is a whole number, 1 or more.".into())));
             assert!(matches!(st.editing, Some(Editing::Detail(_))), "the field stays open");
         }
         assert_eq!(with(&st, |s| s.category_detail()).unwrap(), Detail::Balanced, "nothing saved");
@@ -3071,10 +3100,10 @@ mod tests {
 
         send(&mut st, Msg::RaiseLimit(g));
         assert_eq!(st.editing, Some(Editing::Limit(g, "4".into())));
-        for bad in ["x", "0", "51"] {
+        for bad in ["x", "0", "-3"] {
             send(&mut st, Msg::EditLimit(bad.into()));
             assert_eq!(st.handle(Msg::SaveLimit), Effect::None, "{bad}");
-            assert_eq!(st.message, Some(Err("The limit is a number from 1 to 50.".into())));
+            assert_eq!(st.message, Some(Err("The limit is a whole number, 1 or more.".into())));
             assert!(matches!(st.editing, Some(Editing::Limit(..))), "the field stays open");
         }
         assert_eq!(with(&st, |s| s.fill()).unwrap().of(Some(g)).own_limit, None, "nothing saved");

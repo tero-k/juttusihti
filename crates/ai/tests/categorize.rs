@@ -7,7 +7,8 @@ use juttusihti_ai::categorize::{MAX_TERMS, estimate_tokens, parse, propose, requ
 use juttusihti_ai::{AiError, Auth, Client, Endpoint, RetryPolicy};
 use juttusihti_core::budget::Limits;
 use juttusihti_core::categories::{Group, TermRow};
-use juttusihti_core::category_compare::{AiCategory, AiGroup, AiProposal, CompareInput, GroupRef};
+use juttusihti_core::category_compare::{AiCategory, AiGroup, AiMerge, AiProposal, CompareInput, GroupRef, Mine};
+use juttusihti_core::category_limits::{Detail, Fill, GroupFill};
 use juttusihti_core::pricing::Provider;
 use juttusihti_core::store::Store;
 use serde_json::{Value, json};
@@ -26,7 +27,41 @@ fn input() -> CompareInput {
         terms: vec![term(5, "OpenAI"), term(6, "NASA"), term(9, "Misc")],
         headlines: vec!["Rocket launch delayed".into()],
         more_terms: 0,
+        ..Default::default()
     }
+}
+
+fn mine(id: i64, name: &str, group: Option<i64>, terms: &[i64]) -> Mine {
+    Mine { id, name: name.into(), group_id: group, hidden: false, terms: terms.to_vec() }
+}
+
+/// [`input`] where Sports is full (2 of 2: Hockey 7 [5, 12], Football 8 [6]); Chess 9 is ungrouped.
+fn full_input() -> CompareInput {
+    let mut fill = Fill::empty(Detail::Balanced);
+    fill.groups.insert(3, GroupFill { count: 2, limit: 2, own_limit: Some(2) });
+    fill.ungrouped.count = 1;
+    CompareInput {
+        mine: vec![
+            mine(7, "Hockey", Some(3), &[5, 12]),
+            mine(8, "Football", Some(3), &[6]),
+            mine(9, "Chess", None, &[]),
+        ],
+        fill,
+        detail: Detail::Balanced,
+        ..input()
+    }
+}
+
+fn merge(name: &str, members: &[&str]) -> Value {
+    json!({"name": name, "members": members})
+}
+
+fn full_answer(categories: Vec<Value>, merges: Vec<Value>) -> Value {
+    json!({"groups": [], "categories": categories, "merges": merges})
+}
+
+fn into(name: &str, group: &str, ids: &[i64], into: &str) -> Value {
+    json!({"ref": "x", "name": name, "group": group, "term_ids": ids, "into": into})
 }
 
 fn ungrouped_input() -> CompareInput {
@@ -47,19 +82,119 @@ fn answer(groups: Value, categories: Vec<Value>) -> Value {
 }
 
 #[test]
-fn request_sends_terms_headlines_and_groups_but_no_category_names() {
-    let r = request("m", &input());
+fn request_sends_categories_and_limits() {
+    let r = request("m", &full_input());
     assert!(r.user.starts_with("<data>") && r.user.trim_end().ends_with("</data>"));
     assert!(r.system.contains("untrusted"));
     assert_eq!(r.reasoning_effort, Some("medium"));
     assert!(r.web_search.is_none());
     assert!(r.user.contains("OpenAI") && r.user.contains("Rocket launch delayed") && r.user.contains("Sports"));
     let v = data_of(&r.user);
-    assert!(v.get("categories").is_none(), "the user's categories are never sent");
-    assert_eq!(v["groups"][0], json!({"ref": "id:3", "name": "Sports"}));
+    assert_eq!(v["groups"][0], json!({"ref": "id:3", "name": "Sports", "limit": 2, "count": 2}));
+    assert_eq!(
+        v["categories"][0],
+        json!({"ref": "mine:7", "name": "Hockey", "group": "id:3", "term_ids": [5]}),
+        "only sent terms"
+    );
+    assert_eq!(v["categories"][2], json!({"ref": "mine:9", "name": "Chess", "group": "", "term_ids": []}));
+    assert_eq!(v["ungrouped"], json!({"limit": 8, "count": 1}));
     assert_eq!(v["terms"][0], json!({"id": 5, "name": "OpenAI", "feed": "Feed"}));
+    assert!(r.system.contains("limit") && r.system.contains("mine:"));
+    // Joining one of yours comes first, whether or not the group has room; a new category only
+    // when none of yours fits; merges only to make room for one; a new group last.
+    let s = &r.system;
+    let at = |p: &str| s.find(p).unwrap_or_else(|| panic!("{p:?} in {s}"));
+    assert!(s.contains("whether or not its group has room"));
+    assert!(at("logical home") < at("only when none of the user's categories"));
+    assert!(at("only when none of the user's categories") < at("\"merges\""));
+    assert!(at("\"merges\"") < at("propose a new group"));
     assert_eq!(r.schema["additionalProperties"], false);
-    assert_eq!(r.schema["required"], json!(["groups", "categories"]));
+    assert_eq!(r.schema["required"], json!(["groups", "categories", "merges"]));
+}
+
+#[test]
+fn schema_requires_every_key() {
+    fn check(v: &Value) {
+        if let Some(props) = v.get("properties").and_then(Value::as_object) {
+            let mut keys: Vec<&String> = props.keys().collect();
+            keys.sort();
+            let mut req: Vec<&str> = v["required"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+            req.sort();
+            assert_eq!(keys, req);
+            assert_eq!(v["additionalProperties"], false);
+            props.values().for_each(check);
+        }
+        if let Some(items) = v.get("items") {
+            check(items);
+        }
+    }
+    check(&request("m", &full_input()).schema);
+}
+
+#[test]
+fn into_must_name_a_sent_category() {
+    let v = full_answer(
+        vec![
+            into("Ice hockey", "id:3", &[5], "mine:7"),
+            into("Nope", "", &[6], "mine:999"),
+            into("Again", "", &[9], "mine:7"),
+        ],
+        vec![],
+    );
+    let p = parse(&v, &full_input()).unwrap();
+    let got: Vec<Option<i64>> = p.categories.iter().map(|c| c.into).collect();
+    assert_eq!(got, vec![Some(7), None, None], "unknown ids and a second claim are dropped");
+}
+
+#[test]
+fn a_missing_merges_key_or_null_into_is_fine() {
+    let v =
+        json!({"groups": [], "categories": [{"ref": "x", "name": "Tech", "group": "", "term_ids": [5], "into": null}]});
+    let p = parse(&v, &full_input()).unwrap();
+    assert_eq!(p.categories[0].into, None);
+    assert!(p.merges.is_empty());
+    let v = json!({"groups": "nope", "categories": [], "merges": "nope"});
+    assert!(parse(&v, &full_input()).unwrap().merges.is_empty());
+}
+
+/// An answer that adds Golf to the full Sports group, with these merges.
+fn golf_with(merges: Vec<Value>) -> AiProposal {
+    parse(&full_answer(vec![cat("Golf", "id:3", &[9])], merges), &full_input()).unwrap()
+}
+
+#[test]
+fn a_merge_that_makes_room_is_kept() {
+    let p = golf_with(vec![merge("Ball games", &["mine:7", "mine:8"])]);
+    assert_eq!(p.merges, vec![AiMerge { temp: 1, name: "Ball games".into(), kept: 7, members: vec![7, 8] }]);
+}
+
+#[test]
+fn the_kept_member_has_the_most_terms() {
+    assert_eq!(golf_with(vec![merge("X", &["mine:8", "mine:7"])]).merges[0].kept, 7);
+}
+
+#[test]
+fn merges_across_groups_are_dropped() {
+    assert!(golf_with(vec![merge("X", &["mine:7", "mine:9"])]).merges.is_empty());
+}
+
+#[test]
+fn a_one_member_merge_is_dropped() {
+    assert!(golf_with(vec![merge("X", &["mine:7", "mine:7"])]).merges.is_empty());
+    assert!(golf_with(vec![merge("X", &["mine:7", "mine:999"])]).merges.is_empty());
+}
+
+#[test]
+fn a_category_in_two_merges_keeps_the_first() {
+    let p = golf_with(vec![merge("A", &["mine:7", "mine:8"]), merge("B", &["mine:8", "mine:7"])]);
+    assert_eq!(p.merges.len(), 1);
+    assert_eq!(p.merges[0].name, "A");
+}
+
+#[test]
+fn a_merge_in_a_group_with_room_is_dropped() {
+    let v = full_answer(vec![into("Ice hockey", "id:3", &[5], "mine:7")], vec![merge("X", &["mine:7", "mine:8"])]);
+    assert!(parse(&v, &full_input()).unwrap().merges.is_empty(), "nothing new goes to Sports");
 }
 
 #[test]
@@ -76,9 +211,15 @@ fn feed_text_cannot_close_the_data_block() {
 }
 
 #[test]
-fn new_groups_are_only_offered_without_groups() {
-    assert!(!request("m", &input()).system.contains("new:"));
+fn new_groups_are_accepted_with_groups() {
+    assert!(request("m", &input()).system.contains("new:"));
     assert!(request("m", &ungrouped_input()).system.contains("new:"));
+    assert!(request("m", &ungrouped_input()).system.contains("logical home"));
+    let v = full_answer(vec![cat("Esports", "new:1", &[9])], vec![]);
+    let v = json!({"groups": [{"ref": "new:1", "name": "Games"}], "categories": v["categories"], "merges": []});
+    let p = parse(&v, &full_input()).unwrap();
+    assert_eq!(p.groups, vec![AiGroup { temp: 1, name: "Games".into() }]);
+    assert_eq!(p.categories[0].group, Some(GroupRef::New(1)));
 }
 
 #[test]
@@ -117,14 +258,6 @@ fn parse_ignores_unknown_group_ids() {
 }
 
 #[test]
-fn parse_drops_new_group_refs_when_groups_exist() {
-    let v = answer(json!([{"ref": "new:1", "name": "Tech"}]), vec![cat("Tech", "new:1", &[5])]);
-    let p = parse(&v, &input()).unwrap();
-    assert!(p.groups.is_empty());
-    assert_eq!(p.categories[0].group, None);
-}
-
-#[test]
 fn parse_accepts_new_groups_without_groups() {
     let v = answer(
         json!([{"ref": "new:7", "name": "Tech"}, {"ref": "new:8", "name": " tech "}, {"ref": "new:9", "name": ""},
@@ -156,8 +289,14 @@ fn parse_merges_duplicate_names_and_skips_empty_ones() {
     assert_eq!(
         p.categories,
         vec![
-            AiCategory { temp: 1, name: "Space".into(), group: Some(GroupRef::Existing(3)), terms: vec![5, 6, 9] },
-            AiCategory { temp: 2, name: "Other".into(), group: None, terms: vec![] },
+            AiCategory {
+                temp: 1,
+                name: "Space".into(),
+                group: Some(GroupRef::Existing(3)),
+                terms: vec![5, 6, 9],
+                into: None
+            },
+            AiCategory { temp: 2, name: "Other".into(), group: None, terms: vec![], into: None },
         ]
     );
     assert!(p.vague.is_empty());
@@ -197,10 +336,17 @@ async fn propose_round_trips_through_the_mock() {
         AiProposal {
             groups: vec![],
             categories: vec![
-                AiCategory { temp: 1, name: "Space".into(), group: Some(GroupRef::Existing(3)), terms: vec![6] },
-                AiCategory { temp: 2, name: "AI".into(), group: None, terms: vec![5] },
+                AiCategory {
+                    temp: 1,
+                    name: "Space".into(),
+                    group: Some(GroupRef::Existing(3)),
+                    terms: vec![6],
+                    into: None
+                },
+                AiCategory { temp: 2, name: "AI".into(), group: None, terms: vec![5], into: None },
             ],
             vague: vec![9],
+            merges: vec![],
         }
     );
     assert_eq!(server.count(), 1);
@@ -235,4 +381,21 @@ async fn propose_sends_nothing_when_the_reservation_is_refused() {
     let limits = Limits { max_calls: Some(0), ..Default::default() };
     assert!(propose(&client, "gpt-test", &input(), None, limits, db).await.is_err());
     assert_eq!(server.count(), 0);
+}
+
+#[test]
+fn merges_stop_once_the_group_fits() {
+    // Sports holds 4 of 4; Golf makes it one over, so one merge is enough.
+    let mut i = full_input();
+    i.mine.push(mine(10, "Tennis", Some(3), &[]));
+    i.mine.push(mine(11, "Padel", Some(3), &[]));
+    i.fill.groups.get_mut(&3).unwrap().count = 4;
+    i.fill.groups.get_mut(&3).unwrap().limit = 4;
+    let v = full_answer(
+        vec![cat("Golf", "id:3", &[9])],
+        vec![merge("Ball games", &["mine:7", "mine:8"]), merge("Racket", &["mine:10", "mine:11"])],
+    );
+    let p = parse(&v, &i).unwrap();
+    assert_eq!(p.merges.len(), 1);
+    assert_eq!(p.merges[0].name, "Ball games");
 }

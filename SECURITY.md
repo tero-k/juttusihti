@@ -85,7 +85,7 @@ Valuables:
    address.
 5. **Dependency advisories:** see the next section.
 
-### Dependency audit (`cargo audit`, RustSec database of 2026-11-29)
+### Dependency audit (`cargo audit`, RustSec database of 2026-11-30)
 
 CI audits both lock files. Re-run `cargo audit` and `cargo audit --file crates/browser/Cargo.lock`
 before each release.

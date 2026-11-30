@@ -8,6 +8,7 @@ pub mod analysis;
 pub mod budget;
 pub mod categories;
 pub mod category_compare;
+pub mod category_compare_merge;
 pub mod category_history;
 pub mod category_limits;
 pub mod category_simplify;
