@@ -41,22 +41,24 @@ Headlines only show which topics exist: do not put them in term_ids.";
 const GROUPS_LISTED: &str = " The user has groups, listed in the data with a \"ref\" such as \"id:3\", each with \
 its \"limit\" (the most categories it may hold) and \"count\" (how many it holds now); \"ungrouped\" gives the same \
 for categories in no group. The user's own categories are listed in \"categories\" with refs such as \"mine:7\", \
-their group and the term ids filed under them. File each of your categories under the group where a reader would \
-look for it by giving that ref in its \"group\", or \"\" for none. No group may end up with more categories than its \
-limit. When one would, in this order of preference: first, when one of your categories is the same topic as one of \
-the user's, give that ref in its \"into\" (it then adds nothing to the group); second, make room by proposing in \
-\"merges\" that two or more of the user's categories in the same group become one, with a \"name\" and their refs in \
-\"members\", only as many as needed; last, only when a category fits no listed group even so, propose a new group in \
-\"groups\" as {\"ref\": \"new:<n>\", \"name\": ...} with a number of your choosing, named in the language of the \
-terms, and file it there. Otherwise \"groups\" and \"merges\" are empty lists and \"into\" is \"\". Give each \
+their group and the term ids filed under them. Prefer the user's categories, in this order. First, whenever one of \
+the user's categories is a logical home for one of yours (the same topic, or a broader one that covers it), give \
+that ref in its \"into\", whether or not its group has room; it then adds nothing to the group. Second, only when \
+none of the user's categories is a logical home, keep it as a new category and file it under the group where a \
+reader would look for it by giving that ref in its \"group\", or \"\" for none. No group may end up with more \
+categories than its limit: when a new category would overfill one, make room by proposing in \"merges\" that two or \
+more of the user's categories in that group become one, with a \"name\" and their refs in \"members\", only as many \
+as needed. Last, only when a new category fits no listed group even so, propose a new group in \"groups\" as \
+{\"ref\": \"new:<n>\", \"name\": ...} with a number of your choosing, named in the language of the terms, and file \
+it there. Otherwise \"groups\" and \"merges\" are empty lists, and \"into\" is \"\" for a new category. Give each \
 category a \"ref\" of the form \"cat:<n>\" with a number of your choosing.";
 
 const GROUPS_NONE: &str = " The user has no groups yet. Propose broad groups, like the sections of a newspaper, \
 in \"groups\" as {\"ref\": \"new:<n>\", \"name\": ...} with a number of your choosing, name them in the language of \
-the terms, and file each category under one by giving its ref in \"group\", or \"\" for none. When one of your \
-categories is the same topic as one of the user's (listed in \"categories\" with refs such as \"mine:7\"), give that \
-ref in its \"into\", else \"\". \"merges\" must be an empty list. Give each category a \"ref\" of the form \
-\"cat:<n>\" with a number of your choosing.";
+the terms, and file each category under one by giving its ref in \"group\", or \"\" for none. Whenever one of the \
+user's categories (listed in \"categories\" with refs such as \"mine:7\") is a logical home for one of yours (the \
+same topic, or a broader one that covers it), give that ref in its \"into\", else \"\". \"merges\" must be an empty \
+list. Give each category a \"ref\" of the form \"cat:<n>\" with a number of your choosing.";
 
 pub(crate) fn obj(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
