@@ -43,12 +43,50 @@ pub fn mergeable(merge: &AiMerge, mine: &[Mine]) -> bool {
     groups.is_some_and(|g| g.len() == 1)
 }
 
+/// `merge` with the user's edited members, if any. The AI's kept category stays kept while it
+/// is a member; otherwise the member with the most terms is (ties: the lowest id).
+pub fn effective_merge(draft: &CompareDraft, merge: &AiMerge, mine: &[Mine]) -> AiMerge {
+    let Some(edited) = draft.merges.get(&merge.temp).and_then(|e| e.members.as_ref()) else {
+        return merge.clone();
+    };
+    let mut members = Vec::new();
+    for id in edited {
+        if !members.contains(id) {
+            members.push(*id);
+        }
+    }
+    let terms = |id: &CategoryId| mine.iter().find(|m| m.id == *id).map_or(0, |m| m.terms.len());
+    let kept = if members.contains(&merge.kept) {
+        merge.kept
+    } else {
+        members.iter().copied().max_by_key(|id| (terms(id), std::cmp::Reverse(*id))).unwrap_or(merge.kept)
+    };
+    AiMerge { temp: merge.temp, name: merge.name.clone(), kept, members }
+}
+
+/// Every merge of `draft` with the user's edited members.
+pub fn effective_merges(draft: &CompareDraft, mine: &[Mine]) -> Vec<AiMerge> {
+    draft.proposal.merges.iter().map(|m| effective_merge(draft, m, mine)).collect()
+}
+
+/// The categories that can join merge `temp`: yours in its group, not in it already and not
+/// in another merge that is not skipped.
+pub fn addable(draft: &CompareDraft, temp: u32, mine: &[Mine]) -> Vec<CategoryId> {
+    let merges = effective_merges(draft, mine);
+    let Some(merge) = merges.iter().find(|m| m.temp == temp) else { return Vec::new() };
+    let Some(group) = mine.iter().find(|m| m.id == merge.kept).map(|m| m.group_id) else { return Vec::new() };
+    let skipped = |m: &AiMerge| draft.merges.get(&m.temp).is_some_and(|e| e.skip);
+    let held: BTreeSet<CategoryId> =
+        merges.iter().filter(|m| m.temp == temp || !skipped(m)).flat_map(|m| m.members.iter().copied()).collect();
+    mine.iter().filter(|m| m.group_id == group && !held.contains(&m.id)).map(|m| m.id).collect()
+}
+
 pub fn merged_view(draft: &CompareDraft, mine: &[Mine], fill: &Fill) -> MergedView {
     let mut out_mine: Vec<Mine> = mine.to_vec();
     let mut out_fill = fill.clone();
     let mut applied = Vec::new();
     let mut used = BTreeSet::new();
-    for merge in &draft.proposal.merges {
+    for merge in &effective_merges(draft, mine) {
         let skipped = draft.merges.get(&merge.temp).is_some_and(|e| e.skip);
         if skipped || !mergeable(merge, &out_mine) || merge.members.iter().any(|m| used.contains(m)) {
             continue;
@@ -172,7 +210,7 @@ mod tests {
     #[test]
     fn skipping_the_merge_brings_back_full() {
         let (mut draft, mine, fill) = setup();
-        draft.merges.insert(1, MergeEdit { skip: true, name: None });
+        draft.merges.insert(1, MergeEdit { skip: true, ..MergeEdit::default() });
         let v = merged_view(&draft, &mine, &fill);
         assert!(rows_of(&v).full.contains_key(&1));
         assert!(v.draft.proposal.merges.is_empty());
@@ -192,7 +230,7 @@ mod tests {
     #[test]
     fn a_merge_name_taken_by_another_category_is_flagged() {
         let (mut draft, mine, fill) = setup();
-        draft.merges.insert(1, MergeEdit { skip: false, name: Some(" c ".into()) });
+        draft.merges.insert(1, MergeEdit { name: Some(" c ".into()), ..MergeEdit::default() });
         let v = merged_view(&draft, &mine, &fill);
         assert_eq!(rows_of(&v).merge_name_taken, BTreeSet::from([1]));
     }
@@ -287,10 +325,61 @@ mod tests {
         assert_eq!(r.merge_name_taken, BTreeSet::from([1]));
     }
 
+    fn members(draft: &mut CompareDraft, ids: &[CategoryId]) {
+        draft.merges.entry(1).or_default().members = Some(ids.to_vec());
+    }
+
+    #[test]
+    fn edited_members_replace_the_ais() {
+        let (mut draft, mine, fill) = setup();
+        members(&mut draft, &[10, 12]);
+        let v = merged_view(&draft, &mine, &fill);
+        let ids: Vec<_> = v.mine.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![10, 11]);
+        let ab = v.mine.iter().find(|m| m.id == 10).unwrap();
+        assert_eq!((ab.name.as_str(), ab.terms.clone()), ("AB", vec![1, 3]));
+        assert_eq!(v.draft.proposal.merges[0].members, vec![10, 12]);
+    }
+
+    #[test]
+    fn without_the_ais_kept_the_member_with_most_terms_is_kept() {
+        let (mut draft, mut mine, _) = setup();
+        mine[2].terms = vec![3, 5];
+        members(&mut draft, &[11, 12]);
+        assert_eq!(effective_merges(&draft, &mine)[0].kept, 12);
+        // Ties: the lowest id.
+        mine[2].terms = vec![3];
+        assert_eq!(effective_merges(&draft, &mine)[0].kept, 11);
+        // The AI's kept stays kept while it is a member, even with fewer terms.
+        mine[2].terms = vec![3, 5];
+        members(&mut draft, &[10, 11, 12]);
+        assert_eq!(effective_merges(&draft, &mine)[0].kept, 10);
+    }
+
+    #[test]
+    fn addable_lists_the_groups_other_categories_not_in_a_merge() {
+        let (mut draft, mut mine, _) = setup();
+        mine.push(Mine { id: 13, name: "D".into(), group_id: Some(1), hidden: false, terms: vec![] });
+        mine.push(Mine { id: 14, name: "E".into(), group_id: None, hidden: false, terms: vec![] });
+        assert_eq!(addable(&draft, 1, &mine), vec![12, 13]);
+        draft.proposal.merges.push(AiMerge { temp: 2, name: "CD".into(), kept: 12, members: vec![12, 13] });
+        assert_eq!(addable(&draft, 1, &mine), Vec::<CategoryId>::new());
+        // A skipped merge holds nothing.
+        draft.merges.insert(2, MergeEdit { skip: true, ..MergeEdit::default() });
+        assert_eq!(addable(&draft, 1, &mine), vec![12, 13]);
+        assert_eq!(addable(&draft, 9, &mine), Vec::<CategoryId>::new(), "no such merge");
+    }
+
+    #[test]
+    fn a_merge_edit_saved_before_members_reads() {
+        let e: MergeEdit = serde_json::from_str(r#"{"skip":true,"name":"x"}"#).unwrap();
+        assert_eq!(e, MergeEdit { skip: true, name: Some("x".into()), members: None });
+    }
+
     #[test]
     fn a_name_without_letters_falls_back() {
         let (mut draft, mine, _) = setup();
-        draft.merges.insert(1, MergeEdit { skip: false, name: Some("!!!".into()) });
+        draft.merges.insert(1, MergeEdit { name: Some("!!!".into()), ..MergeEdit::default() });
         assert_eq!(merge_name(&draft, &draft.proposal.merges[0], &mine), "AB");
         draft.proposal.merges[0].name = "—".into();
         assert_eq!(merge_name(&draft, &draft.proposal.merges[0], &mine), "A");

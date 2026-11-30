@@ -674,10 +674,30 @@ fn undo_brings_the_merged_categories_back() {
 }
 
 #[test]
+fn apply_merges_the_members_as_edited() {
+    let (mut s, sport, hockey, jaakiekko) = full_sport();
+    s.set_group_limit(sport, Some(3)).unwrap();
+    let pesis = mine_with(&s, "Pesäpallo", &[]);
+    s.move_category(pesis, Some(sport), 2).unwrap();
+    let mut d = merge_and_golf(&s, sport, hockey, jaakiekko, "Lajit");
+    // Jääkiekko (the AI's kept) out, Pesäpallo in: Hockey has the most terms, so it is kept.
+    d.merges.insert(1, MergeEdit { members: Some(vec![hockey, pesis]), ..MergeEdit::default() });
+    let r = save_and_apply(&mut s, &d).unwrap();
+    assert_eq!((r.merged, r.merged_from, r.added), (1, 2, 1));
+    assert_eq!(cat_by_name(&s, "Pesäpallo"), None);
+    assert_eq!(cat_by_name(&s, "Lajit"), Some(hockey));
+    assert_eq!(cat_by_name(&s, "Jääkiekko"), Some(jaakiekko), "left out of the merge");
+    let entry = s.history().unwrap().into_iter().next().unwrap();
+    s.undo(entry.id).unwrap();
+    assert!(cat_by_name(&s, "Pesäpallo").is_some());
+    assert_eq!(cat_by_name(&s, "Hockey"), Some(hockey));
+}
+
+#[test]
 fn a_skipped_merge_leaves_the_group_full() {
     let (mut s, sport, hockey, jaakiekko) = full_sport();
     let mut d = merge_and_golf(&s, sport, hockey, jaakiekko, "Jääkiekko");
-    d.merges.insert(1, MergeEdit { skip: true, name: None });
+    d.merges.insert(1, MergeEdit { skip: true, ..MergeEdit::default() });
     assert!(matches!(save_and_apply(&mut s, &d), Err(Error::GroupFull { .. })));
     assert_eq!(count_categories(&s), 2, "nothing changed");
 }

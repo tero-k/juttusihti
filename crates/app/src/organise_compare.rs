@@ -18,7 +18,9 @@ use juttusihti_core::category_compare::{
     AiProposal, Choice, CompareDraft, CompareInput, GroupEdit, GroupRef, MAX_HEADLINES, Mine, Move, Pairing, Row, Rows,
     Stay, Target, ai_name, moves,
 };
-use juttusihti_core::category_compare_merge::{merge_name, mergeable, merged_rows};
+use juttusihti_core::category_compare_merge::{
+    addable, effective_merge, effective_merges, merge_name, mergeable, merged_rows,
+};
 use juttusihti_core::category_limits::{Detail, Fill as Room};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 
@@ -264,6 +266,9 @@ pub enum CompareMsg {
     /// Merge (true) or Skip (false) one of the AI's merges.
     MergeChoice(u32, bool),
     EditMergeName(u32, String),
+    /// One of yours joins, or leaves, one of the AI's merges.
+    AddMergeMember(u32, CategoryId),
+    RemoveMergeMember(u32, CategoryId),
     Apply,
     Cancel,
 }
@@ -314,7 +319,8 @@ fn shown_pairing(r: &Rows, temp: u32) -> Option<Pairing> {
 
 /// The draft with every row's pairing and choice fixed as `shown`, so Apply does what was
 /// shown even if the categories changed meanwhile (pairing falls back only for one that is gone).
-fn frozen(draft: &CompareDraft, shown: &Rows) -> CompareDraft {
+fn frozen(draft: &CompareDraft, shown: &Rows, mine: &[Mine]) -> CompareDraft {
+    let merges = effective_merges(draft, mine);
     let mut out = draft.clone();
     for row in &shown.rows {
         let (temp, pairing, choice) = match *row {
@@ -327,7 +333,7 @@ fn frozen(draft: &CompareDraft, shown: &Rows) -> CompareDraft {
         // so a merge that cannot run at Apply does not move the row onto the kept category.
         let redirected = match (e.pairing, pairing) {
             (Pairing::With(from), Pairing::With(to)) => {
-                from != to && draft.proposal.merges.iter().any(|m| m.kept == to && m.members.contains(&from))
+                from != to && merges.iter().any(|m| m.kept == to && m.members.contains(&from))
             }
             _ => false,
         };
@@ -517,6 +523,23 @@ impl Compare {
                 let e: &mut MergeEdit = self.draft.merges.entry(temp).or_default();
                 changed(std::mem::replace(&mut e.name, name.clone()) != name)
             }
+            CompareMsg::AddMergeMember(temp, id) => {
+                if !addable(&self.draft, temp, mine).contains(&id) {
+                    return Outcome::None;
+                }
+                let mut members = self.merge_members(temp, mine);
+                members.push(id);
+                changed(self.set_merge_members(temp, members))
+            }
+            CompareMsg::RemoveMergeMember(temp, id) => {
+                let mut members = self.merge_members(temp, mine);
+                // A merge needs two: below that, Skip says it.
+                if members.len() <= 2 || !members.contains(&id) {
+                    return Outcome::None;
+                }
+                members.retain(|m| *m != id);
+                changed(self.set_merge_members(temp, members))
+            }
             CompareMsg::Apply => {
                 // A name still being typed is part of what is applied.
                 let saved = self.save_typed();
@@ -524,7 +547,7 @@ impl Compare {
                 if apply_blocked(&shown) {
                     return changed(saved);
                 }
-                Outcome::Approve(Box::new(frozen(&self.draft, &shown)))
+                Outcome::Approve(Box::new(frozen(&self.draft, &shown, mine)))
             }
             CompareMsg::Cancel => Outcome::Discard,
         }
@@ -573,12 +596,10 @@ impl Compare {
     /// ("Make room in Tiede") and its members ("A + B").
     pub(crate) fn merge_lines(&self, mine: &[Mine], groups: &[Group]) -> Vec<(String, String)> {
         self.shown_merges(mine)
+            .into_iter()
             .map(|m| {
-                let names: Vec<&str> = m
-                    .members
-                    .iter()
-                    .filter_map(|id| mine.iter().find(|x| x.id == *id).map(|x| x.name.as_str()))
-                    .collect();
+                let names: Vec<String> =
+                    m.members.iter().filter_map(|id| mine.iter().find(|x| x.id == *id).map(with_terms)).collect();
                 let group = mine.iter().find(|x| x.id == m.kept).and_then(|x| x.group_id);
                 let group =
                     group.and_then(|g| groups.iter().find(|x| x.id == g)).map_or("Ungrouped", |g| g.name.as_str());
@@ -587,8 +608,36 @@ impl Compare {
             .collect()
     }
 
-    fn shown_merges<'s>(&'s self, mine: &'s [Mine]) -> impl Iterator<Item = &'s AiMerge> + 's {
-        self.draft.proposal.merges.iter().filter(move |m| mergeable(m, mine))
+    /// The AI's merges with your edits to their members, those that can run.
+    fn shown_merges(&self, mine: &[Mine]) -> Vec<AiMerge> {
+        effective_merges(&self.draft, mine).into_iter().filter(|m| mergeable(m, mine)).collect()
+    }
+
+    /// The members of merge `temp` as they stand (none for an unknown merge).
+    fn merge_members(&self, temp: u32, mine: &[Mine]) -> Vec<CategoryId> {
+        self.draft
+            .proposal
+            .merges
+            .iter()
+            .find(|m| m.temp == temp)
+            .map_or_else(Vec::new, |m| effective_merge(&self.draft, m, mine).members)
+    }
+
+    /// Stores `members` for merge `temp`; the AI's own members store no edit. True if it changed.
+    fn set_merge_members(&mut self, temp: u32, members: Vec<CategoryId>) -> bool {
+        let Some(ai) = self.draft.proposal.merges.iter().find(|m| m.temp == temp) else { return false };
+        let same = members.iter().collect::<BTreeSet<_>>() == ai.members.iter().collect::<BTreeSet<_>>();
+        let value = (!same).then_some(members);
+        let e = self.draft.merges.entry(temp).or_default();
+        std::mem::replace(&mut e.members, value.clone()) != value
+    }
+
+    /// The categories that can join merge `temp`, for its "+ add" list.
+    pub(crate) fn merge_adds(&self, temp: u32, mine: &[Mine]) -> Vec<MemberPick> {
+        addable(&self.draft, temp, mine)
+            .into_iter()
+            .filter_map(|id| mine.iter().find(|m| m.id == id).map(|m| MemberPick(id, with_terms(m))))
+            .collect()
     }
 
     /// One "Make room" line: heading, members, the name field and Merge / Skip.
@@ -604,11 +653,11 @@ impl Compare {
             return None;
         }
         let mut col = column![].spacing(SPACE[1]);
-        for (merge, (heading, members)) in self.shown_merges(mine).zip(lines) {
+        for (merge, (heading, _)) in self.shown_merges(mine).into_iter().zip(lines) {
             let temp = merge.temp;
             let edit = self.draft.merges.get(&temp);
             let skip = edit.is_some_and(|e| e.skip);
-            let (placeholder, value) = self.merge_field(merge, mine);
+            let (placeholder, value) = self.merge_field(&merge, mine);
             let name: Element<'a, CompareMsg> = if open {
                 text_input(&placeholder, &value)
                     .style(style::text_input)
@@ -618,24 +667,47 @@ impl Compare {
                     .width(220)
                     .into()
             } else {
-                text(merge_name(&self.draft, merge, mine)).size(SIZE_BODY).into()
+                text(merge_name(&self.draft, &merge, mine)).size(SIZE_BODY).into()
             };
             let pick: Element<'a, CompareMsg> = if open {
                 style::segmented([(true, "Merge"), (false, "Skip")], !skip, move |b| CompareMsg::MergeChoice(temp, b))
             } else {
                 style::note(if skip { "Skip" } else { "Merge" }).into()
             };
+            // Each member, removable while three or more are left; then "+ add".
+            let removable = open && merge.members.len() > 2;
+            let mut members = row![].spacing(SPACE[0]).align_y(Center);
+            for (i, id) in merge.members.iter().enumerate() {
+                let Some(m) = mine.iter().find(|m| m.id == *id) else { continue };
+                if i > 0 {
+                    members = members.push(text("+").size(SIZE_BODY).style(style::muted));
+                }
+                members = members.push(if removable {
+                    style::quiet_button(
+                        Some(Icon::Close),
+                        with_terms(m),
+                        style::quiet,
+                        Some(CompareMsg::RemoveMergeMember(temp, *id)),
+                    )
+                } else {
+                    text(with_terms(m)).size(SIZE_BODY).style(style::body).into()
+                });
+            }
+            let adds = if open { self.merge_adds(temp, mine) } else { Vec::new() };
+            if !adds.is_empty() {
+                members = members.push(
+                    pick_list(adds, None::<MemberPick>, move |p| CompareMsg::AddMergeMember(temp, p.0))
+                        .placeholder("+ add")
+                        .text_size(SIZE_SMALL)
+                        .padding([2.0, SPACE[1]])
+                        .style(style::pick_list)
+                        .menu_style(style::menu),
+                );
+            }
             let mut line = column![
                 style::note(heading),
-                row![
-                    text(members).size(SIZE_BODY).style(style::body),
-                    text("→").size(SIZE_BODY),
-                    name,
-                    Space::new().width(Fill),
-                    pick
-                ]
-                .spacing(SPACE[1])
-                .align_y(Center),
+                members.wrap(),
+                row![text("→").size(SIZE_BODY), name, Space::new().width(Fill), pick].spacing(SPACE[1]).align_y(Center),
             ]
             .spacing(2.0);
             if taken.contains(&temp) && !skip {
@@ -951,6 +1023,22 @@ impl<'a> Ctx<'a, '_> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairPick(pub Pairing, pub String);
 
+/// A "+ add" entry of a merge: one of yours and its label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberPick(pub CategoryId, pub String);
+
+impl std::fmt::Display for MemberPick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+/// "Name (6 terms)".
+fn with_terms(m: &Mine) -> String {
+    let n = m.terms.len();
+    format!("{} ({n} {})", m.name, if n == 1 { "term" } else { "terms" })
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many "Pair with…" lists were built, so tests can tell closed rows build none.
@@ -1159,8 +1247,58 @@ mod tests {
         let _ = c.view(&m, &groups, &HashMap::new(), None);
         assert_eq!(
             c.merge_lines(&m, &groups),
-            vec![("Make room in Tiede".to_string(), "Environment + Technology".to_string())]
+            vec![("Make room in Tiede".to_string(), "Environment (2 terms) + Technology (2 terms)".to_string())]
         );
+    }
+
+    /// [`compare_with_merge`] with a third category of yours, Weather, in group 7 (now 3 of 3).
+    fn compare_with_merge_and_weather() -> (Compare, Vec<Mine>) {
+        let (mut c, mut m) = compare_with_merge();
+        m.push(Mine { id: 12, name: "Weather".into(), group_id: Some(7), hidden: false, terms: vec![6] });
+        m.push(Mine { id: 13, name: "Elsewhere".into(), group_id: None, hidden: false, terms: vec![] });
+        let mut fill = Room::empty(Detail::Detailed);
+        fill.groups.insert(7, juttusihti_core::category_limits::GroupFill { count: 3, limit: 3, own_limit: Some(3) });
+        c.set_limits(fill, Detail::Detailed);
+        (c, m)
+    }
+
+    #[test]
+    fn merge_members_can_be_added_and_removed() {
+        let (mut c, m) = compare_with_merge_and_weather();
+        let groups = [Group { id: 7, name: "Tiede".into() }];
+        assert_eq!(c.merge_adds(1, &m), vec![MemberPick(12, "Weather (1 term)".into())]);
+        // Two members: removing one would leave nothing to merge (Skip does that).
+        assert_eq!(c.update(CompareMsg::RemoveMergeMember(1, 11), &m), Outcome::None);
+        assert_eq!(c.update(CompareMsg::AddMergeMember(1, 13), &m), Outcome::None, "not in the group");
+        assert_eq!(c.update(CompareMsg::AddMergeMember(1, 10), &m), Outcome::None, "already a member");
+
+        assert_eq!(c.update(CompareMsg::AddMergeMember(1, 12), &m), Outcome::Changed);
+        assert_eq!(c.draft.merges[&1].members, Some(vec![10, 11, 12]));
+        assert_eq!(c.merge_lines(&m, &groups)[0].1, "Environment (2 terms) + Technology (2 terms) + Weather (1 term)");
+        assert!(c.merge_adds(1, &m).is_empty());
+        c.saved();
+        assert!(c.rows(&m).full.is_empty(), "three merged into one makes room");
+
+        assert_eq!(c.update(CompareMsg::RemoveMergeMember(1, 10), &m), Outcome::Changed);
+        assert_eq!(c.draft.merges[&1].members, Some(vec![11, 12]));
+        c.saved();
+        // Back to the AI's members: no edit is kept.
+        c.update(CompareMsg::AddMergeMember(1, 10), &m);
+        c.saved();
+        assert_eq!(c.update(CompareMsg::RemoveMergeMember(1, 12), &m), Outcome::Changed);
+        assert_eq!(c.draft.merges[&1].members, None);
+        let _ = c.view(&m, &groups, &HashMap::new(), None);
+    }
+
+    #[test]
+    fn a_pairing_to_an_added_member_is_kept_when_frozen() {
+        let (mut c, m) = compare_with_merge_and_weather();
+        c.update(CompareMsg::AddMergeMember(1, 12), &m);
+        c.draft
+            .edits
+            .insert(1, RowEdit { pairing: Pairing::With(12), choice: Some(Choice::Yours), ..RowEdit::default() });
+        let Outcome::Approve(frozen) = c.update(CompareMsg::Apply, &m) else { panic!("Apply runs") };
+        assert_eq!(frozen.edits[&1].pairing, Pairing::With(12));
     }
 
     #[test]

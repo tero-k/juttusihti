@@ -108,7 +108,9 @@ would hold more than its limit, the AI tries, in this order:
 
 1. Filing its category into a similar one of yours, so nothing is added.
 2. Merging some of your categories in that group to make room. These show at the top under
-   **Make room in …**: change the name if you like, and choose **Merge** or **Skip**. Merges go
+   **Make room in …**, each category with its number of publisher terms. Remove a category from
+   the merge with its **×** (while three or more are left), add another of yours from the same
+   group with **+ add**, change the name if you like, and choose **Merge** or **Skip**. Merges go
    into History, so **Undo** brings the categories back.
 3. Only last, a new group for it.
 
