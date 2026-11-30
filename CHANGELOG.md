@@ -9,21 +9,41 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-11-30
+
+AI suggestions now fit your group limits and lean on the categories you already have, and the
+dialog lists only what needs a decision. Category limits have no upper cap.
+
 ### Added
 
 - **AI suggestions fit your group limits.** Compare with AI is now told each group's limit and
-  your categories, and plans around them: it files its categories into yours whenever one is a
-  logical home, room or not (folded into one line, with **Join …** or **Add as new** under
-  **Show**), proposes new ones only
-  when none fits, proposes merging your categories to make room for them (shown under **Make
-  room**, where you can change which categories are merged, rename the result, or skip it;
-  undoable from History), and only last proposes a new group. The consent panel now says that
-  your category names and group limits are sent; article text never is.
+  your categories, and plans around them. It files its categories into yours whenever one of
+  yours is a logical home, whether or not the group has room, and proposes a new category only
+  when none fits. To make room for a new one in a full group it proposes merging some of your
+  categories in that group, shown under **Make room**, where you can change which categories are
+  merged (each with its number of terms), rename the result, or skip it; merges can be undone
+  from History. A new group is the last resort. The consent panel now says that your category
+  names and group limits are sent; article text never is.
+- **Add as new instead of joining.** A category the AI filed into one of yours can be added as a
+  new category beside yours instead.
 
 ### Changed
 
+- **The AI suggestions dialog lists only what needs a decision.** Categories that join yours, and
+  your categories the AI has no match for, are folded into one line each (**Show** lists them).
+  When there is nothing to add or merge, a note says so.
 - **No upper cap on category limits.** A custom detail level and a group's own limit can now be
   any number from 1 up; the old maximum of 50 is gone.
+
+### Fixed
+
+- The AI suggestions and Simplify dialogs no longer show the result line of an earlier action
+  (such as an applied Simplify), which could read as if the AI had merged something.
+
+### Known issues
+
+- A feed date with a time-zone name outside RFC 822, such as `EET`, is read as UTC. Numeric
+  offsets like `+0200` are read correctly.
 
 ## [0.8.0] - 2026-11-29
 
@@ -483,7 +503,8 @@ for Windows and Linux.
 - FTS5 has no Finnish stemmer: search inflected words with a prefix, such as
   `työttömyysturva*`.
 
-[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/tero-k/juttusihti/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/tero-k/juttusihti/compare/v0.7.9...v0.8.0
 [0.7.9]: https://github.com/tero-k/juttusihti/compare/v0.7.8...v0.7.9
 [0.7.8]: https://github.com/tero-k/juttusihti/compare/v0.7.7...v0.7.8

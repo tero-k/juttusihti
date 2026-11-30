@@ -111,11 +111,11 @@ order:
    new** (a new category beside yours).
 2. Only when none of yours fits, a new category in the group where you would look for it.
 3. When that new category would overfill the group, merging some of your categories in that group
-   to make room. These show at the top under
-   **Make room in …**, each category with its number of publisher terms. Remove a category from
-   the merge with its **×** (while three or more are left), add another of yours from the same
-   group with **+ add**, change the name if you like, and choose **Merge** or **Skip**. Merges go
-   into History, so **Undo** brings the categories back.
+   to make room. These show at the top under **Make room in …**, each category with its number of
+   publisher terms. Remove a category from the merge with its **×** (while three or more are
+   left), add another of yours from the same group with **+ add**, change the name if you like,
+   and choose **Merge** or **Skip**. Merges go into History, so **Undo** brings the categories
+   back.
 4. Only last, a new group for it.
 
 Juttusihti pairs the AI's other categories with yours by shared publisher terms (or the same name),
@@ -123,13 +123,13 @@ and you can change a pairing with **Pair with…**.
 
 You then see both sides next to each other:
 
-- For each pair, choose **Yours**, **AI** or **Both**. (**Use all AI** leaves the folded rows on
-  **Join …**.)
+- For each pair, choose **Yours**, **AI** or **Both**.
 - For each new AI category, choose **Add** or **Skip**.
 - Your categories the AI has no match for are kept; they are folded into one line (**Show**
   lists them).
 - When there is nothing to add or merge, a note at the top says so.
-- **Use all AI** and **Keep all mine** set every pair at once.
+- **Use all AI** and **Keep all mine** set every pair at once (**Use all AI** leaves the folded
+  rows on **Join …**).
 - Your ungrouped categories that pair with one of the AI's go into its group, whichever you
   choose; you can change that on the row.
 
