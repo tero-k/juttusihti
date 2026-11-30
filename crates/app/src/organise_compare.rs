@@ -263,6 +263,8 @@ pub enum CompareMsg {
     PairMenu(u32),
     PairWith(u32, Pairing),
     ToggleTerms(u32),
+    /// Show or hide the rows the AI filed into yours.
+    ToggleJoined,
     /// Merge (true) or Skip (false) one of the AI's merges.
     MergeChoice(u32, bool),
     EditMergeName(u32, String),
@@ -298,6 +300,8 @@ pub struct Compare {
     /// The AI category whose "Pair with…" menu is open; only its list is built.
     pair_menu: Option<u32>,
     expanded: BTreeSet<u32>,
+    /// The rows the AI filed into yours are shown (folded into one line otherwise).
+    pub(crate) show_joined: bool,
     /// Apply or Cancel was pressed: the draft takes no more edits.
     closing: bool,
     fill: Room,
@@ -359,6 +363,7 @@ impl Compare {
             editing: None,
             pair_menu: None,
             expanded: BTreeSet::new(),
+            show_joined: false,
             closing: false,
             saving: false,
             dirty: false,
@@ -384,6 +389,32 @@ impl Compare {
     pub(crate) fn joined_to(&self, temp: u32, mine: &[Mine]) -> Option<CategoryId> {
         let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
         self.joined(&v, &r).remove(&temp)
+    }
+
+    /// The rows folded into the "match yours" line: those the AI filed into yours, unless a
+    /// row has a problem to show (it then stays in the list, where its note is seen).
+    fn folded_in(
+        &self,
+        joined: &HashMap<u32, CategoryId>,
+        r: &Rows,
+        mine: &[Mine],
+        kept: &BTreeSet<CategoryId>,
+    ) -> BTreeSet<u32> {
+        joined.keys().copied().filter(|t| !row_notes(r, mine, kept, *t).iter().any(|n| n.1)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn folded(&self, mine: &[Mine]) -> BTreeSet<u32> {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        let kept = v.draft.proposal.merges.iter().map(|m| m.kept).collect();
+        self.folded_in(&self.joined(&v, &r), &r, mine, &kept)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn joined_line(&self, mine: &[Mine]) -> Option<String> {
+        let r = self.rows(mine);
+        let folded = self.folded(mine);
+        (!folded.is_empty()).then(|| joined_text(folded.len(), added_as_new(&r, &folded)))
     }
 
     /// Every row the AI filed into one of yours, with the category it shows.
@@ -532,6 +563,10 @@ impl Compare {
                 e.pairing = p;
                 e.choice = None;
                 Outcome::Changed
+            }
+            CompareMsg::ToggleJoined => {
+                self.show_joined = !self.show_joined;
+                Outcome::None
             }
             CompareMsg::ToggleTerms(temp) => {
                 if !self.expanded.remove(&temp) {
@@ -781,6 +816,7 @@ impl Compare {
         let groups = self.group_picks(groups).into();
         let kept: BTreeSet<CategoryId> = v.draft.proposal.merges.iter().map(|m| m.kept).collect();
         let joined = self.joined(&v, &r);
+        let folded = self.folded_in(&joined, &r, mine, &kept);
         let ctx = Ctx {
             mine,
             merged: &v.mine,
@@ -823,8 +859,30 @@ impl Compare {
         }
         let yours = shows_yours(mine).then(|| style::note("Yours").into());
         body = body.push(columns(yours, style::note("AI").into(), style::note("Choice").into()));
-        for line in &r.rows {
+        let temp_of = |line: &Row| match *line {
+            Row::Pair { ai, .. } | Row::New { ai, .. } => Some(ai),
+            Row::Kept { .. } => None,
+        };
+        let is_folded = |line: &Row| temp_of(line).is_some_and(|t| folded.contains(&t));
+        for line in r.rows.iter().filter(|l| !is_folded(l)) {
             body = body.push(self.view_row(line, &ctx));
+        }
+        if !folded.is_empty() {
+            let label = if self.show_joined { "Hide" } else { "Show" };
+            body = body.push(
+                row![
+                    icon(Icon::Check).size(SIZE_BODY).style(style::success),
+                    text(joined_text(folded.len(), added_as_new(&r, &folded))).size(SIZE_BODY),
+                    style::quiet_button(None, label, style::quiet, Some(CompareMsg::ToggleJoined)),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            );
+            if self.show_joined {
+                for line in r.rows.iter().filter(|l| is_folded(l)) {
+                    body = body.push(self.view_row(line, &ctx));
+                }
+            }
         }
 
         let footer = row![
@@ -859,12 +917,7 @@ impl Compare {
             Row::Pair { ai, mine, shared, choice } => {
                 let m = ctx.mine_of(mine);
                 let joined = ctx.joined.get(&ai).and_then(|id| ctx.merged.iter().find(|m| m.id == *id));
-                let mut pick =
-                    column![choice_pick(ai, choice, &pair_options(joined.map(|m| m.name.as_str())), open)].spacing(2.0);
-                if let Some(j) = joined {
-                    pick = pick.push(style::note(format!("AI: belongs in your {}", j.name)));
-                }
-                let pick = pick.into();
+                let pick = choice_pick(ai, choice, &pair_options(joined.map(|m| m.name.as_str())), open);
                 let shared = format!("{shared} shared {}", if shared == 1 { "term" } else { "terms" });
                 // An ungrouped category of yours takes the row's group.
                 let ungrouped = m.is_some_and(|m| m.group_id.is_none());
@@ -1126,6 +1179,26 @@ fn choice_pick<'a>(temp: u32, choice: Choice, options: &[(Choice, String)], open
     } else {
         style::note(options.iter().find(|o| o.0 == choice).map_or(String::new(), |o| o.1.clone())).into()
     }
+}
+
+/// The folded rows set to Add as new.
+fn added_as_new(r: &Rows, folded: &BTreeSet<u32>) -> usize {
+    r.rows.iter().filter(|x| matches!(**x, Row::Pair { ai, choice: Choice::Both, .. } if folded.contains(&ai))).count()
+}
+
+/// The line the rows the AI filed into yours fold into.
+fn joined_text(n: usize, added: usize) -> String {
+    let mut out = if n == 1 {
+        "1 of the AI's categories matches yours. Its new terms go into yours.".to_string()
+    } else {
+        format!("{n} of the AI's categories match yours. Their new terms go into yours.")
+    };
+    match added {
+        0 => {}
+        1 => out.push_str(" 1 is added as new."),
+        k => out.push_str(&format!(" {k} are added as new.")),
+    }
+    out
 }
 
 /// A pair row's choices; `joined`: the name of yours the AI filed it into.
@@ -1440,6 +1513,50 @@ mod tests {
         c.draft.proposal.categories[1].terms = vec![9];
         assert_eq!(c.joined_to(1, &m), Some(11));
         assert_eq!(c.pair_options(1, &m)[0].1, "Join Nature");
+    }
+
+    #[test]
+    fn rows_the_ai_joined_fold_into_one_line() {
+        let (mut c, m) = compare_with_join();
+        assert_eq!(c.folded(&m), BTreeSet::from([1]), "the row needing no decision is folded");
+        assert_eq!(
+            c.joined_line(&m).as_deref(),
+            Some("1 of the AI's categories matches yours. Its new terms go into yours.")
+        );
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+        assert_eq!(c.update(CompareMsg::ToggleJoined, &m), Outcome::None, "only the view changes");
+        assert!(c.show_joined);
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+        // Add as new stays folded, and the line says so.
+        c.update(CompareMsg::Choose(1, Choice::Both), &m);
+        assert_eq!(c.folded(&m), BTreeSet::from([1]));
+        assert_eq!(
+            c.joined_line(&m).as_deref(),
+            Some("1 of the AI's categories matches yours. Its new terms go into yours. 1 is added as new.")
+        );
+    }
+
+    #[test]
+    fn joined_line_counts() {
+        assert_eq!(joined_text(22, 0), "22 of the AI's categories match yours. Their new terms go into yours.");
+        assert_eq!(
+            joined_text(3, 2),
+            "3 of the AI's categories match yours. Their new terms go into yours. 2 are added as new."
+        );
+    }
+
+    #[test]
+    fn a_joined_row_with_a_problem_is_not_folded() {
+        let (mut c, mut m) = compare_with_join();
+        for x in &mut m {
+            x.group_id = Some(7);
+        }
+        let mut fill = Room::empty(Detail::Detailed);
+        fill.groups.insert(7, juttusihti_core::category_limits::GroupFill { count: 2, limit: 2, own_limit: Some(2) });
+        c.set_limits(fill, Detail::Detailed);
+        c.update(CompareMsg::Choose(1, Choice::Both), &m);
+        assert!(c.rows(&m).full.contains_key(&1), "Add as new overfills the group");
+        assert!(c.folded(&m).is_empty(), "shown in the list, with its note, so Apply's block is visible");
     }
 
     #[test]

@@ -105,8 +105,10 @@ The AI proposes its own set of categories that fits your group limits, preferrin
 order:
 
 1. Filing its category into one of yours whenever yours is a logical home for it (the same topic,
-   or a broader one), whether or not the group has room. The row then offers **Join …** (your
-   category takes the terms; the default) or **Add as new** (a new category beside yours).
+   or a broader one), whether or not the group has room. These need no decision, so they are
+   folded into one line at the bottom ("22 of the AI's categories match yours…"): your category
+   takes their new terms. **Show** lists them, each with **Join …** (the default) or **Add as
+   new** (a new category beside yours).
 2. Only when none of yours fits, a new category in the group where you would look for it.
 3. When that new category would overfill the group, merging some of your categories in that group
    to make room. These show at the top under
@@ -121,8 +123,8 @@ and you can change a pairing with **Pair with…**.
 
 You then see both sides next to each other:
 
-- For each pair, choose **Yours**, **AI** or **Both** (**Join …** or **Add as new** where the AI
-  filed its category into yours; **Use all AI** keeps those joined).
+- For each pair, choose **Yours**, **AI** or **Both**. (**Use all AI** leaves the folded rows on
+  **Join …**.)
 - For each new AI category, choose **Add** or **Skip**.
 - Your categories the AI has no match for are kept.
 - **Use all AI** and **Keep all mine** set every pair at once.
