@@ -324,18 +324,7 @@ fn json_or_text(text: String) -> Outcome {
             return Outcome::Json(v);
         }
     }
-    Outcome::NotJson(head_and_tail(&text, 500, 500))
-}
-
-/// The first `head` and last `tail` characters of a long text, joined by " … ".
-fn head_and_tail(text: &str, head: usize, tail: usize) -> String {
-    let n = text.chars().count();
-    if n <= head + tail {
-        return text.to_string();
-    }
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(n - tail).collect();
-    format!("{start} … {end}")
+    Outcome::NotJson(text.chars().take(500).collect())
 }
 
 const MAX_SOURCES: usize = 50;
@@ -687,10 +676,6 @@ mod tests {
         assert_eq!(json_or_text("Here you go: {\"a\":1} done".into()), Outcome::Json(json!({"a": 1})));
         assert!(matches!(json_or_text("no json".into()), Outcome::NotJson(_)));
         assert!(matches!(json_or_text(String::new()), Outcome::NotJson(_)));
-        // A long answer keeps its start and its end, where stray text usually is.
-        let long = format!("{{\"a\": [{}]}} trailing note", "1,".repeat(400));
-        let Outcome::NotJson(kept) = json_or_text(long) else { panic!("not JSON") };
-        assert!(kept.starts_with("{\"a\": [1,1,") && kept.ends_with("trailing note"), "{kept}");
     }
 
     #[test]

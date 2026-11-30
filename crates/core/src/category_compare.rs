@@ -116,6 +116,8 @@ pub struct RowEdit {
 pub struct MergeEdit {
     pub skip: bool,
     pub name: Option<String>,
+    /// The members as the user edited them; `None` keeps the AI's.
+    pub members: Option<Vec<CategoryId>>,
 }
 
 /// Every field has a default, so a draft saved before a field was added still reads.

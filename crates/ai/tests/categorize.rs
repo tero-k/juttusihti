@@ -100,6 +100,14 @@ fn request_sends_categories_and_limits() {
     assert_eq!(v["ungrouped"], json!({"limit": 8, "count": 1}));
     assert_eq!(v["terms"][0], json!({"id": 5, "name": "OpenAI", "feed": "Feed"}));
     assert!(r.system.contains("limit") && r.system.contains("mine:"));
+    // Joining one of yours comes first, whether or not the group has room; a new category only
+    // when none of yours fits; merges only to make room for one; a new group last.
+    let s = &r.system;
+    let at = |p: &str| s.find(p).unwrap_or_else(|| panic!("{p:?} in {s}"));
+    assert!(s.contains("whether or not its group has room"));
+    assert!(at("logical home") < at("only when none of the user's categories"));
+    assert!(at("only when none of the user's categories") < at("\"merges\""));
+    assert!(at("\"merges\"") < at("propose a new group"));
     assert_eq!(r.schema["additionalProperties"], false);
     assert_eq!(r.schema["required"], json!(["groups", "categories", "merges"]));
 }
@@ -206,6 +214,7 @@ fn feed_text_cannot_close_the_data_block() {
 fn new_groups_are_accepted_with_groups() {
     assert!(request("m", &input()).system.contains("new:"));
     assert!(request("m", &ungrouped_input()).system.contains("new:"));
+    assert!(request("m", &ungrouped_input()).system.contains("logical home"));
     let v = full_answer(vec![cat("Esports", "new:1", &[9])], vec![]);
     let v = json!({"groups": [{"ref": "new:1", "name": "Games"}], "categories": v["categories"], "merges": []});
     let p = parse(&v, &full_input()).unwrap();

@@ -101,22 +101,34 @@ publisher terms with their feed titles, up to 150 headlines from feeds that give
 categories, your group names with their limits, and your category names with the publisher terms
 filed under them. It never sends article text.
 
-The AI proposes its own set of categories that fits your group limits. When one of its categories
-is one of yours, it says so and the two are paired; Juttusihti pairs the rest with yours by shared
-publisher terms (or the same name), and you can change a pairing with **Pair with…**. When a group
-would hold more than its limit, the AI tries, in this order:
+The AI proposes its own set of categories that fits your group limits, preferring yours, in this
+order:
 
-1. Filing its category into a similar one of yours, so nothing is added.
-2. Merging some of your categories in that group to make room. These show at the top under
-   **Make room in …**: change the name if you like, and choose **Merge** or **Skip**. Merges go
+1. Filing its category into one of yours whenever yours is a logical home for it (the same topic,
+   or a broader one), whether or not the group has room. These need no decision, so they are
+   folded into one line at the bottom ("22 of the AI's categories match yours…"): your category
+   takes their new terms. **Show** lists them, each with **Join …** (the default) or **Add as
+   new** (a new category beside yours).
+2. Only when none of yours fits, a new category in the group where you would look for it.
+3. When that new category would overfill the group, merging some of your categories in that group
+   to make room. These show at the top under
+   **Make room in …**, each category with its number of publisher terms. Remove a category from
+   the merge with its **×** (while three or more are left), add another of yours from the same
+   group with **+ add**, change the name if you like, and choose **Merge** or **Skip**. Merges go
    into History, so **Undo** brings the categories back.
-3. Only last, a new group for it.
+4. Only last, a new group for it.
+
+Juttusihti pairs the AI's other categories with yours by shared publisher terms (or the same name),
+and you can change a pairing with **Pair with…**.
 
 You then see both sides next to each other:
 
-- For each pair, choose **Yours**, **AI** or **Both**.
+- For each pair, choose **Yours**, **AI** or **Both**. (**Use all AI** leaves the folded rows on
+  **Join …**.)
 - For each new AI category, choose **Add** or **Skip**.
-- Your categories the AI has no match for are kept.
+- Your categories the AI has no match for are kept; they are folded into one line (**Show**
+  lists them).
+- When there is nothing to add or merge, a note at the top says so.
 - **Use all AI** and **Keep all mine** set every pair at once.
 - Your ungrouped categories that pair with one of the AI's go into its group, whichever you
   choose; you can change that on the row.

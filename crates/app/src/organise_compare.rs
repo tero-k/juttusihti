@@ -18,7 +18,9 @@ use juttusihti_core::category_compare::{
     AiProposal, Choice, CompareDraft, CompareInput, GroupEdit, GroupRef, MAX_HEADLINES, Mine, Move, Pairing, Row, Rows,
     Stay, Target, ai_name, moves,
 };
-use juttusihti_core::category_compare_merge::{merge_name, mergeable, merged_rows};
+use juttusihti_core::category_compare_merge::{
+    MergedView, addable, effective_merge, effective_merges, merge_name, mergeable, merged_rows,
+};
 use juttusihti_core::category_limits::{Detail, Fill as Room};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 
@@ -261,9 +263,16 @@ pub enum CompareMsg {
     PairMenu(u32),
     PairWith(u32, Pairing),
     ToggleTerms(u32),
+    /// Show or hide the rows the AI filed into yours.
+    ToggleJoined,
+    /// Show or hide your categories the AI has no match for.
+    ToggleKept,
     /// Merge (true) or Skip (false) one of the AI's merges.
     MergeChoice(u32, bool),
     EditMergeName(u32, String),
+    /// One of yours joins, or leaves, one of the AI's merges.
+    AddMergeMember(u32, CategoryId),
+    RemoveMergeMember(u32, CategoryId),
     Apply,
     Cancel,
 }
@@ -293,6 +302,10 @@ pub struct Compare {
     /// The AI category whose "Pair with…" menu is open; only its list is built.
     pair_menu: Option<u32>,
     expanded: BTreeSet<u32>,
+    /// The rows the AI filed into yours are shown (folded into one line otherwise).
+    pub(crate) show_joined: bool,
+    /// Your categories the AI has no match for are shown (folded into one line otherwise).
+    pub(crate) show_kept: bool,
     /// Apply or Cancel was pressed: the draft takes no more edits.
     closing: bool,
     fill: Room,
@@ -314,7 +327,8 @@ fn shown_pairing(r: &Rows, temp: u32) -> Option<Pairing> {
 
 /// The draft with every row's pairing and choice fixed as `shown`, so Apply does what was
 /// shown even if the categories changed meanwhile (pairing falls back only for one that is gone).
-fn frozen(draft: &CompareDraft, shown: &Rows) -> CompareDraft {
+fn frozen(draft: &CompareDraft, shown: &Rows, mine: &[Mine]) -> CompareDraft {
+    let merges = effective_merges(draft, mine);
     let mut out = draft.clone();
     for row in &shown.rows {
         let (temp, pairing, choice) = match *row {
@@ -327,7 +341,7 @@ fn frozen(draft: &CompareDraft, shown: &Rows) -> CompareDraft {
         // so a merge that cannot run at Apply does not move the row onto the kept category.
         let redirected = match (e.pairing, pairing) {
             (Pairing::With(from), Pairing::With(to)) => {
-                from != to && draft.proposal.merges.iter().any(|m| m.kept == to && m.members.contains(&from))
+                from != to && merges.iter().any(|m| m.kept == to && m.members.contains(&from))
             }
             _ => false,
         };
@@ -353,6 +367,8 @@ impl Compare {
             editing: None,
             pair_menu: None,
             expanded: BTreeSet::new(),
+            show_joined: false,
+            show_kept: false,
             closing: false,
             saving: false,
             dirty: false,
@@ -370,6 +386,90 @@ impl Compare {
     /// The rows as they stand once the accepted merges ran.
     fn rows(&self, mine: &[Mine]) -> Rows {
         merged_rows(&self.draft, mine, &self.fill, self.detail).1
+    }
+
+    /// The category of yours the AI filed its category `temp` into, while the row still pairs
+    /// with it (or with the category a merge keeps in its place).
+    #[cfg(test)]
+    pub(crate) fn joined_to(&self, temp: u32, mine: &[Mine]) -> Option<CategoryId> {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        self.joined(&v, &r).remove(&temp)
+    }
+
+    /// The rows folded into the "match yours" line: those the AI filed into yours, unless a
+    /// row has a problem to show (it then stays in the list, where its note is seen).
+    fn folded_in(
+        &self,
+        joined: &HashMap<u32, CategoryId>,
+        r: &Rows,
+        mine: &[Mine],
+        kept: &BTreeSet<CategoryId>,
+    ) -> BTreeSet<u32> {
+        joined.keys().copied().filter(|t| !row_notes(r, mine, kept, *t).iter().any(|n| n.1)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn folded(&self, mine: &[Mine]) -> BTreeSet<u32> {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        let kept = v.draft.proposal.merges.iter().map(|m| m.kept).collect();
+        self.folded_in(&self.joined(&v, &r), &r, mine, &kept)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn joined_line(&self, mine: &[Mine]) -> Option<String> {
+        let r = self.rows(mine);
+        let folded = self.folded(mine);
+        (!folded.is_empty()).then(|| joined_text(folded.len(), added_as_new(&r, &folded)))
+    }
+
+    /// The note when nothing is added, merged or reshaped (but not when the sets match: that
+    /// has its own line).
+    fn nothing_in(&self, r: &Rows, folded: &BTreeSet<u32>, mine: &[Mine]) -> Option<String> {
+        let decides = r.rows.iter().any(|x| match *x {
+            Row::Pair { ai, .. } | Row::New { ai, .. } => !folded.contains(&ai),
+            Row::Kept { .. } => false,
+        });
+        if decides || r.matches_yours || !self.shown_merges(mine).is_empty() || added_as_new(r, folded) > 0 {
+            return None;
+        }
+        Some(if folded.is_empty() {
+            "Nothing to add or merge.".to_string()
+        } else {
+            "Nothing to add or merge: the AI's categories fit into yours. Apply files their new terms into your categories."
+                .to_string()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nothing_line(&self, mine: &[Mine]) -> Option<String> {
+        self.nothing_in(&self.rows(mine), &self.folded(mine), mine)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_line(&self, mine: &[Mine]) -> Option<String> {
+        let n = self.rows(mine).rows.iter().filter(|x| matches!(x, Row::Kept { .. })).count();
+        (n > 0).then(|| kept_text(n))
+    }
+
+    /// Every row the AI filed into one of yours, with the category it shows.
+    fn joined(&self, v: &MergedView, r: &Rows) -> HashMap<u32, CategoryId> {
+        r.rows
+            .iter()
+            .filter_map(|row| {
+                let Row::Pair { ai, mine: shown, .. } = *row else { return None };
+                let into = self.draft.proposal.categories.iter().find(|c| c.temp == ai)?.into?;
+                let via_merge = v.draft.proposal.merges.iter().any(|m| m.kept == shown && m.members.contains(&into));
+                (shown == into || via_merge).then_some((ai, shown))
+            })
+            .collect()
+    }
+
+    /// The choices of a pair row: Join or Add as new where the AI filed it into one of yours.
+    #[cfg(test)]
+    pub(crate) fn pair_options(&self, temp: u32, mine: &[Mine]) -> Vec<(Choice, String)> {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        let joined = self.joined(&v, &r).get(&temp).and_then(|id| v.mine.iter().find(|m| m.id == *id));
+        pair_options(joined.map(|m| m.name.as_str()))
     }
 
     /// Whether Apply or Cancel is running.
@@ -498,6 +598,14 @@ impl Compare {
                 e.choice = None;
                 Outcome::Changed
             }
+            CompareMsg::ToggleJoined => {
+                self.show_joined = !self.show_joined;
+                Outcome::None
+            }
+            CompareMsg::ToggleKept => {
+                self.show_kept = !self.show_kept;
+                Outcome::None
+            }
             CompareMsg::ToggleTerms(temp) => {
                 if !self.expanded.remove(&temp) {
                     self.expanded.insert(temp);
@@ -517,6 +625,23 @@ impl Compare {
                 let e: &mut MergeEdit = self.draft.merges.entry(temp).or_default();
                 changed(std::mem::replace(&mut e.name, name.clone()) != name)
             }
+            CompareMsg::AddMergeMember(temp, id) => {
+                if !addable(&self.draft, temp, mine).contains(&id) {
+                    return Outcome::None;
+                }
+                let mut members = self.merge_members(temp, mine);
+                members.push(id);
+                changed(self.set_merge_members(temp, members))
+            }
+            CompareMsg::RemoveMergeMember(temp, id) => {
+                let mut members = self.merge_members(temp, mine);
+                // A merge needs two: below that, Skip says it.
+                if members.len() <= 2 || !members.contains(&id) {
+                    return Outcome::None;
+                }
+                members.retain(|m| *m != id);
+                changed(self.set_merge_members(temp, members))
+            }
             CompareMsg::Apply => {
                 // A name still being typed is part of what is applied.
                 let saved = self.save_typed();
@@ -524,7 +649,7 @@ impl Compare {
                 if apply_blocked(&shown) {
                     return changed(saved);
                 }
-                Outcome::Approve(Box::new(frozen(&self.draft, &shown)))
+                Outcome::Approve(Box::new(frozen(&self.draft, &shown, mine)))
             }
             CompareMsg::Cancel => Outcome::Discard,
         }
@@ -536,11 +661,14 @@ impl Compare {
 
     /// Sets every pair row to `choice`; true when any changed.
     fn choose_pairs(&mut self, choice: Choice, mine: &[Mine]) -> bool {
+        let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
+        let joined = self.joined(&v, &r);
         let mut any = false;
-        for r in self.rows(mine).rows {
-            if let Row::Pair { ai, choice: now, .. } = r
-                && now != choice
-            {
+        for row in r.rows {
+            let Row::Pair { ai, choice: now, .. } = row else { continue };
+            // A row the AI filed into one of yours: the AI's choice is to join it.
+            let choice = if joined.contains_key(&ai) { Choice::Yours } else { choice };
+            if now != choice {
                 self.draft.edits.entry(ai).or_default().choice = Some(choice);
                 any = true;
             }
@@ -573,12 +701,10 @@ impl Compare {
     /// ("Make room in Tiede") and its members ("A + B").
     pub(crate) fn merge_lines(&self, mine: &[Mine], groups: &[Group]) -> Vec<(String, String)> {
         self.shown_merges(mine)
+            .into_iter()
             .map(|m| {
-                let names: Vec<&str> = m
-                    .members
-                    .iter()
-                    .filter_map(|id| mine.iter().find(|x| x.id == *id).map(|x| x.name.as_str()))
-                    .collect();
+                let names: Vec<String> =
+                    m.members.iter().filter_map(|id| mine.iter().find(|x| x.id == *id).map(with_terms)).collect();
                 let group = mine.iter().find(|x| x.id == m.kept).and_then(|x| x.group_id);
                 let group =
                     group.and_then(|g| groups.iter().find(|x| x.id == g)).map_or("Ungrouped", |g| g.name.as_str());
@@ -587,8 +713,36 @@ impl Compare {
             .collect()
     }
 
-    fn shown_merges<'s>(&'s self, mine: &'s [Mine]) -> impl Iterator<Item = &'s AiMerge> + 's {
-        self.draft.proposal.merges.iter().filter(move |m| mergeable(m, mine))
+    /// The AI's merges with your edits to their members, those that can run.
+    fn shown_merges(&self, mine: &[Mine]) -> Vec<AiMerge> {
+        effective_merges(&self.draft, mine).into_iter().filter(|m| mergeable(m, mine)).collect()
+    }
+
+    /// The members of merge `temp` as they stand (none for an unknown merge).
+    fn merge_members(&self, temp: u32, mine: &[Mine]) -> Vec<CategoryId> {
+        self.draft
+            .proposal
+            .merges
+            .iter()
+            .find(|m| m.temp == temp)
+            .map_or_else(Vec::new, |m| effective_merge(&self.draft, m, mine).members)
+    }
+
+    /// Stores `members` for merge `temp`; the AI's own members store no edit. True if it changed.
+    fn set_merge_members(&mut self, temp: u32, members: Vec<CategoryId>) -> bool {
+        let Some(ai) = self.draft.proposal.merges.iter().find(|m| m.temp == temp) else { return false };
+        let same = members.iter().collect::<BTreeSet<_>>() == ai.members.iter().collect::<BTreeSet<_>>();
+        let value = (!same).then_some(members);
+        let e = self.draft.merges.entry(temp).or_default();
+        std::mem::replace(&mut e.members, value.clone()) != value
+    }
+
+    /// The categories that can join merge `temp`, for its "+ add" list.
+    pub(crate) fn merge_adds(&self, temp: u32, mine: &[Mine]) -> Vec<MemberPick> {
+        addable(&self.draft, temp, mine)
+            .into_iter()
+            .filter_map(|id| mine.iter().find(|m| m.id == id).map(|m| MemberPick(id, with_terms(m))))
+            .collect()
     }
 
     /// One "Make room" line: heading, members, the name field and Merge / Skip.
@@ -604,11 +758,11 @@ impl Compare {
             return None;
         }
         let mut col = column![].spacing(SPACE[1]);
-        for (merge, (heading, members)) in self.shown_merges(mine).zip(lines) {
+        for (merge, (heading, _)) in self.shown_merges(mine).into_iter().zip(lines) {
             let temp = merge.temp;
             let edit = self.draft.merges.get(&temp);
             let skip = edit.is_some_and(|e| e.skip);
-            let (placeholder, value) = self.merge_field(merge, mine);
+            let (placeholder, value) = self.merge_field(&merge, mine);
             let name: Element<'a, CompareMsg> = if open {
                 text_input(&placeholder, &value)
                     .style(style::text_input)
@@ -618,24 +772,47 @@ impl Compare {
                     .width(220)
                     .into()
             } else {
-                text(merge_name(&self.draft, merge, mine)).size(SIZE_BODY).into()
+                text(merge_name(&self.draft, &merge, mine)).size(SIZE_BODY).into()
             };
             let pick: Element<'a, CompareMsg> = if open {
                 style::segmented([(true, "Merge"), (false, "Skip")], !skip, move |b| CompareMsg::MergeChoice(temp, b))
             } else {
                 style::note(if skip { "Skip" } else { "Merge" }).into()
             };
+            // Each member, removable while three or more are left; then "+ add".
+            let removable = open && merge.members.len() > 2;
+            let mut members = row![].spacing(SPACE[0]).align_y(Center);
+            for (i, id) in merge.members.iter().enumerate() {
+                let Some(m) = mine.iter().find(|m| m.id == *id) else { continue };
+                if i > 0 {
+                    members = members.push(text("+").size(SIZE_BODY).style(style::muted));
+                }
+                members = members.push(if removable {
+                    style::quiet_button(
+                        Some(Icon::Close),
+                        with_terms(m),
+                        style::quiet,
+                        Some(CompareMsg::RemoveMergeMember(temp, *id)),
+                    )
+                } else {
+                    text(with_terms(m)).size(SIZE_BODY).style(style::body).into()
+                });
+            }
+            let adds = if open { self.merge_adds(temp, mine) } else { Vec::new() };
+            if !adds.is_empty() {
+                members = members.push(
+                    pick_list(adds, None::<MemberPick>, move |p| CompareMsg::AddMergeMember(temp, p.0))
+                        .placeholder("+ add")
+                        .text_size(SIZE_SMALL)
+                        .padding([2.0, SPACE[1]])
+                        .style(style::pick_list)
+                        .menu_style(style::menu),
+                );
+            }
             let mut line = column![
                 style::note(heading),
-                row![
-                    text(members).size(SIZE_BODY).style(style::body),
-                    text("→").size(SIZE_BODY),
-                    name,
-                    Space::new().width(Fill),
-                    pick
-                ]
-                .spacing(SPACE[1])
-                .align_y(Center),
+                members.wrap(),
+                row![text("→").size(SIZE_BODY), name, Space::new().width(Fill), pick].spacing(SPACE[1]).align_y(Center),
             ]
             .spacing(2.0);
             if taken.contains(&temp) && !skip {
@@ -672,11 +849,24 @@ impl Compare {
     ) -> Element<'a, CompareMsg> {
         let (v, r) = merged_rows(&self.draft, mine, &self.fill, self.detail);
         let (to_move, stays) = moves(&v.draft, &v.mine, &r);
-        let has_pairs = r.rows.iter().any(|x| matches!(x, Row::Pair { .. }));
         let make_room = self.view_merges(mine, groups, &r.merge_name_taken);
         let groups = self.group_picks(groups).into();
         let kept: BTreeSet<CategoryId> = v.draft.proposal.merges.iter().map(|m| m.kept).collect();
-        let ctx = Ctx { mine, merged: &v.mine, kept: &kept, terms, rows: &r, to_move: &to_move, stays: &stays, groups };
+        let joined = self.joined(&v, &r);
+        let folded = self.folded_in(&joined, &r, mine, &kept);
+        let nothing = self.nothing_in(&r, &folded, mine);
+        let has_pairs = r.rows.iter().any(|x| matches!(*x, Row::Pair { ai, .. } if !folded.contains(&ai)));
+        let ctx = Ctx {
+            mine,
+            merged: &v.mine,
+            kept: &kept,
+            joined: &joined,
+            terms,
+            rows: &r,
+            to_move: &to_move,
+            stays: &stays,
+            groups,
+        };
         let open = !self.closing;
 
         let mut header = column![
@@ -706,10 +896,56 @@ impl Compare {
         if r.matches_yours {
             body = body.push(text("The AI's categories match yours.").size(SIZE_BODY).style(style::success));
         }
-        let yours = shows_yours(mine).then(|| style::note("Yours").into());
-        body = body.push(columns(yours, style::note("AI").into(), style::note("Choice").into()));
-        for line in &r.rows {
+        if let Some(line) = nothing {
+            body = body.push(text(line).size(SIZE_BODY).style(style::success));
+        }
+        let temp_of = |line: &Row| match *line {
+            Row::Pair { ai, .. } | Row::New { ai, .. } => Some(ai),
+            Row::Kept { .. } => None,
+        };
+        let is_folded = |line: &Row| temp_of(line).is_some_and(|t| folded.contains(&t));
+        let is_kept = |line: &Row| matches!(line, Row::Kept { .. });
+        let decide: Vec<&Row> = r.rows.iter().filter(|l| !is_folded(l) && !is_kept(l)).collect();
+        if !decide.is_empty() {
+            let yours = shows_yours(mine).then(|| style::note("Yours").into());
+            body = body.push(columns(yours, style::note("AI").into(), style::note("Choice").into()));
+        }
+        for line in decide {
             body = body.push(self.view_row(line, &ctx));
+        }
+        if !folded.is_empty() {
+            let label = if self.show_joined { "Hide" } else { "Show" };
+            body = body.push(
+                row![
+                    icon(Icon::Check).size(SIZE_BODY).style(style::success),
+                    text(joined_text(folded.len(), added_as_new(&r, &folded))).size(SIZE_BODY),
+                    style::quiet_button(None, label, style::quiet, Some(CompareMsg::ToggleJoined)),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            );
+            if self.show_joined {
+                for line in r.rows.iter().filter(|l| is_folded(l)) {
+                    body = body.push(self.view_row(line, &ctx));
+                }
+            }
+        }
+        let kept_rows = r.rows.iter().filter(|l| is_kept(l)).count();
+        if kept_rows > 0 {
+            let label = if self.show_kept { "Hide" } else { "Show" };
+            body = body.push(
+                row![
+                    text(kept_text(kept_rows)).size(SIZE_BODY).style(style::muted),
+                    style::quiet_button(None, label, style::quiet, Some(CompareMsg::ToggleKept)),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            );
+            if self.show_kept {
+                for line in r.rows.iter().filter(|l| is_kept(l)) {
+                    body = body.push(self.view_row(line, &ctx));
+                }
+            }
         }
 
         let footer = row![
@@ -743,12 +979,8 @@ impl Compare {
             Row::Kept { mine } => columns(Some(yours_cell(ctx.mine_of(mine))), dash(), style::note("kept").into()),
             Row::Pair { ai, mine, shared, choice } => {
                 let m = ctx.mine_of(mine);
-                let pick = choice_pick(
-                    ai,
-                    choice,
-                    &[(Choice::Yours, "Yours"), (Choice::Ai, "AI"), (Choice::Both, "Both")],
-                    open,
-                );
+                let joined = ctx.joined.get(&ai).and_then(|id| ctx.merged.iter().find(|m| m.id == *id));
+                let pick = choice_pick(ai, choice, &pair_options(joined.map(|m| m.name.as_str())), open);
                 let shared = format!("{shared} shared {}", if shared == 1 { "term" } else { "terms" });
                 // An ungrouped category of yours takes the row's group.
                 let ungrouped = m.is_some_and(|m| m.group_id.is_none());
@@ -756,7 +988,7 @@ impl Compare {
                 columns(Some(yours_cell(m)), self.ai_cell(ai, Some(shared), ungrouped, target, ctx), pick)
             }
             Row::New { ai, choice } => {
-                let pick = choice_pick(ai, choice, &[(Choice::Add, "Add"), (Choice::Skip, "Skip")], open);
+                let pick = choice_pick(ai, choice, &[(Choice::Add, "Add".into()), (Choice::Skip, "Skip".into())], open);
                 // First-time setup (none of yours) shows only the AI and choice columns.
                 let yours = shows_yours(ctx.mine).then(dash);
                 columns(yours, self.ai_cell(ai, None, true, Target::NewFrom(ai), ctx), pick)
@@ -912,6 +1144,8 @@ struct Ctx<'a, 'r> {
     merged: &'r [Mine],
     /// The categories the accepted merges keep (they take the merge's name).
     kept: &'r BTreeSet<CategoryId>,
+    /// The rows the AI filed into one of yours, with the category each shows.
+    joined: &'r HashMap<u32, CategoryId>,
     terms: &'a HashMap<TermId, TermRow>,
     rows: &'r Rows,
     to_move: &'r [Move],
@@ -951,6 +1185,22 @@ impl<'a> Ctx<'a, '_> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairPick(pub Pairing, pub String);
 
+/// A "+ add" entry of a merge: one of yours and its label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberPick(pub CategoryId, pub String);
+
+impl std::fmt::Display for MemberPick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+/// "Name (6 terms)".
+fn with_terms(m: &Mine) -> String {
+    let n = m.terms.len();
+    format!("{} ({n} {})", m.name, if n == 1 { "term" } else { "terms" })
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many "Pair with…" lists were built, so tests can tell closed rows build none.
@@ -986,16 +1236,48 @@ impl std::fmt::Display for GroupPick {
 }
 
 /// The row's choice: a segmented control, or just the chosen word once Apply or Cancel runs.
-fn choice_pick<'a>(
-    temp: u32,
-    choice: Choice,
-    options: &[(Choice, &'static str)],
-    open: bool,
-) -> Element<'a, CompareMsg> {
+fn choice_pick<'a>(temp: u32, choice: Choice, options: &[(Choice, String)], open: bool) -> Element<'a, CompareMsg> {
     if open {
-        style::segmented(options.iter().copied(), choice, move |c| CompareMsg::Choose(temp, c))
+        style::segmented(options.iter().cloned(), choice, move |c| CompareMsg::Choose(temp, c))
     } else {
-        style::note(options.iter().find(|o| o.0 == choice).map_or("", |o| o.1)).into()
+        style::note(options.iter().find(|o| o.0 == choice).map_or(String::new(), |o| o.1.clone())).into()
+    }
+}
+
+/// The folded rows set to Add as new.
+fn added_as_new(r: &Rows, folded: &BTreeSet<u32>) -> usize {
+    r.rows.iter().filter(|x| matches!(**x, Row::Pair { ai, choice: Choice::Both, .. } if folded.contains(&ai))).count()
+}
+
+/// The line your categories the AI has no match for fold into.
+fn kept_text(n: usize) -> String {
+    if n == 1 {
+        "1 of your categories has no match in the AI's set and stays as it is.".to_string()
+    } else {
+        format!("{n} of your categories have no match in the AI's set and stay as they are.")
+    }
+}
+
+/// The line the rows the AI filed into yours fold into.
+fn joined_text(n: usize, added: usize) -> String {
+    let mut out = if n == 1 {
+        "1 of the AI's categories matches yours. Its new terms go into yours.".to_string()
+    } else {
+        format!("{n} of the AI's categories match yours. Their new terms go into yours.")
+    };
+    match added {
+        0 => {}
+        1 => out.push_str(" 1 is added as new."),
+        k => out.push_str(&format!(" {k} are added as new.")),
+    }
+    out
+}
+
+/// A pair row's choices; `joined`: the name of yours the AI filed it into.
+fn pair_options(joined: Option<&str>) -> Vec<(Choice, String)> {
+    match joined {
+        Some(name) => vec![(Choice::Yours, format!("Join {name}")), (Choice::Both, "Add as new".into())],
+        None => vec![(Choice::Yours, "Yours".into()), (Choice::Ai, "AI".into()), (Choice::Both, "Both".into())],
     }
 }
 
@@ -1159,8 +1441,58 @@ mod tests {
         let _ = c.view(&m, &groups, &HashMap::new(), None);
         assert_eq!(
             c.merge_lines(&m, &groups),
-            vec![("Make room in Tiede".to_string(), "Environment + Technology".to_string())]
+            vec![("Make room in Tiede".to_string(), "Environment (2 terms) + Technology (2 terms)".to_string())]
         );
+    }
+
+    /// [`compare_with_merge`] with a third category of yours, Weather, in group 7 (now 3 of 3).
+    fn compare_with_merge_and_weather() -> (Compare, Vec<Mine>) {
+        let (mut c, mut m) = compare_with_merge();
+        m.push(Mine { id: 12, name: "Weather".into(), group_id: Some(7), hidden: false, terms: vec![6] });
+        m.push(Mine { id: 13, name: "Elsewhere".into(), group_id: None, hidden: false, terms: vec![] });
+        let mut fill = Room::empty(Detail::Detailed);
+        fill.groups.insert(7, juttusihti_core::category_limits::GroupFill { count: 3, limit: 3, own_limit: Some(3) });
+        c.set_limits(fill, Detail::Detailed);
+        (c, m)
+    }
+
+    #[test]
+    fn merge_members_can_be_added_and_removed() {
+        let (mut c, m) = compare_with_merge_and_weather();
+        let groups = [Group { id: 7, name: "Tiede".into() }];
+        assert_eq!(c.merge_adds(1, &m), vec![MemberPick(12, "Weather (1 term)".into())]);
+        // Two members: removing one would leave nothing to merge (Skip does that).
+        assert_eq!(c.update(CompareMsg::RemoveMergeMember(1, 11), &m), Outcome::None);
+        assert_eq!(c.update(CompareMsg::AddMergeMember(1, 13), &m), Outcome::None, "not in the group");
+        assert_eq!(c.update(CompareMsg::AddMergeMember(1, 10), &m), Outcome::None, "already a member");
+
+        assert_eq!(c.update(CompareMsg::AddMergeMember(1, 12), &m), Outcome::Changed);
+        assert_eq!(c.draft.merges[&1].members, Some(vec![10, 11, 12]));
+        assert_eq!(c.merge_lines(&m, &groups)[0].1, "Environment (2 terms) + Technology (2 terms) + Weather (1 term)");
+        assert!(c.merge_adds(1, &m).is_empty());
+        c.saved();
+        assert!(c.rows(&m).full.is_empty(), "three merged into one makes room");
+
+        assert_eq!(c.update(CompareMsg::RemoveMergeMember(1, 10), &m), Outcome::Changed);
+        assert_eq!(c.draft.merges[&1].members, Some(vec![11, 12]));
+        c.saved();
+        // Back to the AI's members: no edit is kept.
+        c.update(CompareMsg::AddMergeMember(1, 10), &m);
+        c.saved();
+        assert_eq!(c.update(CompareMsg::RemoveMergeMember(1, 12), &m), Outcome::Changed);
+        assert_eq!(c.draft.merges[&1].members, None);
+        let _ = c.view(&m, &groups, &HashMap::new(), None);
+    }
+
+    #[test]
+    fn a_pairing_to_an_added_member_is_kept_when_frozen() {
+        let (mut c, m) = compare_with_merge_and_weather();
+        c.update(CompareMsg::AddMergeMember(1, 12), &m);
+        c.draft
+            .edits
+            .insert(1, RowEdit { pairing: Pairing::With(12), choice: Some(Choice::Yours), ..RowEdit::default() });
+        let Outcome::Approve(frozen) = c.update(CompareMsg::Apply, &m) else { panic!("Apply runs") };
+        assert_eq!(frozen.edits[&1].pairing, Pairing::With(12));
     }
 
     #[test]
@@ -1209,6 +1541,143 @@ mod tests {
         assert_eq!(c.draft.edits[&2].choice, Some(Choice::Both), "the edit is kept");
         assert!(c.saved(), "the second change is saved next");
         assert!(!c.saved(), "and then nothing is left");
+    }
+
+    /// [`compare`] where the AI filed its "Climate" into your Environment (10).
+    fn compare_with_join() -> (Compare, Vec<Mine>) {
+        let (c, m) = compare();
+        let mut proposal = c.draft.proposal.clone();
+        proposal.categories[0].into = Some(10);
+        (Compare::new(7, CompareDraft::from_proposal(proposal), 0), m)
+    }
+
+    fn labels(options: &[(Choice, String)]) -> Vec<(Choice, &str)> {
+        options.iter().map(|(c, l)| (*c, l.as_str())).collect()
+    }
+
+    #[test]
+    fn a_row_the_ai_joined_offers_join_or_add_as_new() {
+        let (mut c, m) = compare_with_join();
+        assert_eq!(c.joined_to(1, &m), Some(10));
+        assert_eq!(labels(&c.pair_options(1, &m)), [(Choice::Yours, "Join Environment"), (Choice::Both, "Add as new")]);
+        assert_eq!(c.joined_to(2, &m), None, "paired by shared terms, not by the AI");
+        assert_eq!(
+            labels(&c.pair_options(2, &m)),
+            [(Choice::Yours, "Yours"), (Choice::Ai, "AI"), (Choice::Both, "Both")]
+        );
+        // Add as new is today's Both: a new category beside yours.
+        assert_eq!(c.update(CompareMsg::Choose(1, Choice::Both), &m), Outcome::Changed);
+        assert!(matches!(c.rows(&m).rows[0], Row::Pair { ai: 1, mine: 10, choice: Choice::Both, .. }));
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+        // Paired by hand with another of yours: the usual choices.
+        c.saved();
+        c.update(CompareMsg::PairWith(1, Pairing::With(11)), &m);
+        assert_eq!(c.joined_to(1, &m), None);
+    }
+
+    #[test]
+    fn a_join_into_a_merged_category_names_the_merge() {
+        let (mut c, mut m) = compare_with_join();
+        for x in &mut m {
+            x.group_id = Some(7);
+        }
+        c.draft.proposal.merges = vec![AiMerge { temp: 1, name: "Nature".into(), kept: 11, members: vec![10, 11] }];
+        c.draft.proposal.categories[1].terms = vec![9];
+        assert_eq!(c.joined_to(1, &m), Some(11));
+        assert_eq!(c.pair_options(1, &m)[0].1, "Join Nature");
+    }
+
+    #[test]
+    fn rows_the_ai_joined_fold_into_one_line() {
+        let (mut c, m) = compare_with_join();
+        assert_eq!(c.folded(&m), BTreeSet::from([1]), "the row needing no decision is folded");
+        assert_eq!(
+            c.joined_line(&m).as_deref(),
+            Some("1 of the AI's categories matches yours. Its new terms go into yours.")
+        );
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+        assert_eq!(c.update(CompareMsg::ToggleJoined, &m), Outcome::None, "only the view changes");
+        assert!(c.show_joined);
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+        // Add as new stays folded, and the line says so.
+        c.update(CompareMsg::Choose(1, Choice::Both), &m);
+        assert_eq!(c.folded(&m), BTreeSet::from([1]));
+        assert_eq!(
+            c.joined_line(&m).as_deref(),
+            Some("1 of the AI's categories matches yours. Its new terms go into yours. 1 is added as new.")
+        );
+    }
+
+    /// The AI's only category is your Environment (10); your Technology (11) has no match.
+    fn compare_nothing_to_decide() -> (Compare, Vec<Mine>) {
+        let (_, m) = compare();
+        let mut climate = ai(1, "Climate", &[1, 2]);
+        climate.into = Some(10);
+        let proposal = AiProposal { categories: vec![climate], ..Default::default() };
+        (Compare::new(7, CompareDraft::from_proposal(proposal), 0), m)
+    }
+
+    #[test]
+    fn a_note_says_when_there_is_nothing_to_add_or_merge() {
+        let (mut c, m) = compare_nothing_to_decide();
+        assert_eq!(
+            c.nothing_line(&m).as_deref(),
+            Some(
+                "Nothing to add or merge: the AI's categories fit into yours. Apply files their new terms into your categories."
+            )
+        );
+        assert_eq!(
+            c.kept_line(&m).as_deref(),
+            Some("1 of your categories has no match in the AI's set and stays as it is.")
+        );
+        assert_eq!(c.update(CompareMsg::ToggleKept, &m), Outcome::None);
+        assert!(c.show_kept);
+        let _ = c.view(&m, &[], &HashMap::new(), None);
+        // Add as new is a change: no note.
+        c.update(CompareMsg::Choose(1, Choice::Both), &m);
+        assert_eq!(c.nothing_line(&m), None);
+        // Nor with rows to decide.
+        let (c, m) = compare_with_join();
+        assert_eq!(c.nothing_line(&m), None);
+    }
+
+    #[test]
+    fn kept_line_counts() {
+        assert_eq!(kept_text(40), "40 of your categories have no match in the AI's set and stay as they are.");
+    }
+
+    #[test]
+    fn joined_line_counts() {
+        assert_eq!(joined_text(22, 0), "22 of the AI's categories match yours. Their new terms go into yours.");
+        assert_eq!(
+            joined_text(3, 2),
+            "3 of the AI's categories match yours. Their new terms go into yours. 2 are added as new."
+        );
+    }
+
+    #[test]
+    fn a_joined_row_with_a_problem_is_not_folded() {
+        let (mut c, mut m) = compare_with_join();
+        for x in &mut m {
+            x.group_id = Some(7);
+        }
+        let mut fill = Room::empty(Detail::Detailed);
+        fill.groups.insert(7, juttusihti_core::category_limits::GroupFill { count: 2, limit: 2, own_limit: Some(2) });
+        c.set_limits(fill, Detail::Detailed);
+        c.update(CompareMsg::Choose(1, Choice::Both), &m);
+        assert!(c.rows(&m).full.contains_key(&1), "Add as new overfills the group");
+        assert!(c.folded(&m).is_empty(), "shown in the list, with its note, so Apply's block is visible");
+    }
+
+    #[test]
+    fn use_all_ai_keeps_joined_rows_joined() {
+        let (mut c, m) = compare_with_join();
+        c.update(CompareMsg::Choose(1, Choice::Both), &m);
+        c.saved();
+        assert_eq!(c.update(CompareMsg::AllAi, &m), Outcome::Changed);
+        let r = c.rows(&m);
+        assert!(matches!(r.rows[0], Row::Pair { ai: 1, choice: Choice::Yours, .. }), "{:?}", r.rows);
+        assert!(matches!(r.rows[1], Row::Pair { ai: 2, choice: Choice::Ai, .. }), "{:?}", r.rows);
     }
 
     #[test]
