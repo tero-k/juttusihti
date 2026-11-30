@@ -357,10 +357,7 @@ impl Sender<'_> {
             }
             Outcome::Refused(why) => Err(failed_in(self.what, &format!("the provider declined: {why}"))),
             Outcome::Truncated => Err(failed_in(self.what, "the answer hit its output limit")),
-            Outcome::NotJson(text) => {
-                tracing::warn!(request = %req.schema_name, %text, "category answer was not JSON");
-                Err(failed_in(self.what, "the answer was not JSON"))
-            }
+            Outcome::NotJson(_) => Err(failed_in(self.what, "the answer was not JSON")),
         }
     }
 }
