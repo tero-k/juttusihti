@@ -126,7 +126,9 @@ You then see both sides next to each other:
 - For each pair, choose **Yours**, **AI** or **Both**. (**Use all AI** leaves the folded rows on
   **Join …**.)
 - For each new AI category, choose **Add** or **Skip**.
-- Your categories the AI has no match for are kept.
+- Your categories the AI has no match for are kept; they are folded into one line (**Show**
+  lists them).
+- When there is nothing to add or merge, a note at the top says so.
 - **Use all AI** and **Keep all mine** set every pair at once.
 - Your ungrouped categories that pair with one of the AI's go into its group, whichever you
   choose; you can change that on the row.
