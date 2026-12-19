@@ -404,6 +404,59 @@ impl Parser {
     }
 }
 
+/// Splits submitted search text into separately removable terms.
+///
+/// Words outside quotes and parentheses become one term each, so `Macron
+/// Ranska` gives two. When a piece cannot stand beside a plain word (an
+/// `OR`, a bare `NOT`, a `title:` with nothing after it), the whole input
+/// stays one term so its meaning does not change. Errors when the input
+/// itself does not parse.
+pub fn split_terms(input: &str) -> Result<Vec<String>> {
+    if parse_query(input)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let pieces = top_level_pieces(input);
+    // A piece is its own term only if it is valid next to a plain word.
+    let stands_alone = |p: &str| parse_query(&format!("x {p}")).is_ok_and(|n| n.is_some());
+    if pieces.iter().all(|p| stands_alone(p)) { Ok(pieces) } else { Ok(vec![input.trim().to_string()]) }
+}
+
+/// Joins terms from [`split_terms`] into one query in which every term must match.
+/// A term of several pieces, such as `a OR b`, is put in parentheses.
+pub fn join_terms(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|t| if top_level_pieces(t).len() > 1 { format!("({t})") } else { t.clone() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Splits on whitespace outside quotes and parentheses.
+fn top_level_pieces(input: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    let (mut quoted, mut depth) = (false, 0usize);
+    for c in input.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth = depth.saturating_sub(1),
+            c if c.is_whitespace() && !quoted && depth == 0 => {
+                if !current.is_empty() {
+                    pieces.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+    pieces
+}
+
 /// A complete, serializable search: text plus structured filters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchQuery {
@@ -738,6 +791,33 @@ mod tests {
         }
         assert!(parse_query("   ").unwrap().is_none());
         assert!(parse_query(&"a ".repeat(100)).is_err());
+    }
+
+    fn split(q: &str) -> Vec<String> {
+        split_terms(q).unwrap()
+    }
+
+    #[test]
+    fn splits_terms_for_chips() {
+        assert_eq!(split("Macron  Ranska"), ["Macron", "Ranska"]);
+        assert_eq!(split("\"city council\" tram"), ["\"city council\"", "tram"]);
+        assert_eq!(split("a -b lumi* title:sää"), ["a", "-b", "lumi*", "title:sää"]);
+        assert_eq!(split("NEAR(council tram, 5) x"), ["NEAR(council tram, 5)", "x"]);
+        // Operators keep the input whole so its meaning does not change.
+        assert_eq!(split("a OR b"), ["a OR b"]);
+        assert_eq!(split("a NOT b"), ["a NOT b"]);
+        assert_eq!(split("title: sää"), ["title: sää"]);
+        assert!(split("   ").is_empty());
+        assert!(split_terms("\"open").is_err());
+    }
+
+    #[test]
+    fn joins_terms_so_each_must_match() {
+        let terms = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(join_terms(&terms(&["Macron", "Ranska"])), "Macron Ranska");
+        assert_eq!(join_terms(&terms(&["a OR b", "c"])), "(a OR b) c");
+        assert_eq!(fts(&join_terms(&terms(&["a OR b", "c"]))), "((\"a\" OR \"b\") AND \"c\")");
+        assert_eq!(join_terms(&[]), "");
     }
 
     #[test]

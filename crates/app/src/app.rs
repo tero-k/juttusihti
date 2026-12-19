@@ -42,6 +42,8 @@ const STATUS_BAR_HEIGHT: f32 = 36.0;
 const LIST_HEADER_PAD: f32 = 12.0;
 /// Width of the label filter by the search box, so long label names cannot squeeze the search.
 const LABEL_FILTER_WIDTH: f32 = 200.0;
+/// The search term chips take at most this much of the top bar, then scroll.
+const SEARCH_CHIPS_MAX_WIDTH: f32 = 480.0;
 /// Width of the ⋯ menu above the article list.
 const LIST_MENU_WIDTH: f32 = 280.0;
 /// Width of the right-click menu on the article body.
@@ -437,6 +439,8 @@ pub enum Message {
     StateChanged(Result<(), String>),
     SearchInput(String),
     SearchSubmit,
+    /// Removes one search term chip and searches with the rest.
+    RemoveSearchTerm(usize),
     ClearSearch,
     FocusSearch,
     /// Shows only articles with this confirmed label, or any label.
@@ -530,8 +534,10 @@ pub struct App {
     scope: Scope,
     unread_only: bool,
     screen: Screen,
+    /// The text being typed in the search field; applied only on Enter.
     search: String,
-    active_search: String,
+    /// The applied search, one removable chip per term; every term must match.
+    search_terms: Vec<String>,
     /// The label the list is filtered by.
     label_filter: Option<LabelId>,
     /// The group or category the list is narrowed to (the categories sidebar).
@@ -614,7 +620,7 @@ impl App {
             unread_only: false,
             screen: Screen::Reader,
             search: String::new(),
-            active_search: String::new(),
+            search_terms: Vec::new(),
             label_filter: None,
             category: Selection::All,
             page: Page::first(PAGE_SIZE),
@@ -776,7 +782,13 @@ impl App {
         if let Some(name) = self.label_filter_name() {
             scope = format!("{scope} labelled “{name}”");
         }
-        if self.active_search.is_empty() { scope } else { format!("{scope} matching “{}”", self.active_search) }
+        let search = self.active_search();
+        if search.is_empty() { scope } else { format!("{scope} matching “{search}”") }
+    }
+
+    /// The query text of the search term chips.
+    fn active_search(&self) -> String {
+        juttusihti_core::search::join_terms(&self.search_terms)
     }
 
     fn label_filter_name(&self) -> Option<&str> {
@@ -786,7 +798,7 @@ impl App {
 
     /// Whether search text, a label or a category narrows the list.
     fn is_filtered(&self) -> bool {
-        !self.active_search.is_empty() || self.label_filter.is_some() || self.category != Selection::All
+        !self.search_terms.is_empty() || self.label_filter.is_some() || self.category != Selection::All
     }
 
     /// Replaces the status bar line.
@@ -806,7 +818,7 @@ impl App {
     fn list_query(&self) -> SearchQuery {
         let filter = self.list_filter();
         SearchQuery {
-            text: self.active_search.clone(),
+            text: self.active_search(),
             view: filter.view,
             feed_ids: filter.feed_id.into_iter().collect(),
             folder_ids: filter.folder_id.into_iter().collect(),
@@ -1131,14 +1143,46 @@ impl App {
                 Task::none()
             }
             Message::SearchSubmit => {
-                self.active_search = self.search.trim().to_string();
-                self.page = Page::first(PAGE_SIZE);
+                let new = match juttusihti_core::search::split_terms(&self.search) {
+                    Ok(new) => new,
+                    Err(e) => {
+                        // The text stays in the field to be fixed.
+                        self.show_error(e.to_string());
+                        return Task::none();
+                    }
+                };
+                self.search.clear();
+                let before = self.search_terms.len();
+                for term in new {
+                    if !self.search_terms.contains(&term) {
+                        self.search_terms.push(term);
+                    }
+                }
                 self.screen = Screen::Reader;
+                if self.search_terms.len() == before {
+                    return Task::none();
+                }
+                self.page = Page::first(PAGE_SIZE);
+                self.load_list()
+            }
+            Message::RemoveSearchTerm(i) => {
+                if i >= self.search_terms.len() {
+                    return Task::none();
+                }
+                self.search_terms.remove(i);
+                // Excluded words cannot make a search on their own.
+                if juttusihti_core::search::parse_query(&self.active_search()).is_err() {
+                    self.search_terms.retain(|t| !t.starts_with('-'));
+                    if juttusihti_core::search::parse_query(&self.active_search()).is_err() {
+                        self.search_terms.clear();
+                    }
+                }
+                self.page = Page::first(PAGE_SIZE);
                 self.load_list()
             }
             Message::ClearSearch => {
                 self.search.clear();
-                self.active_search.clear();
+                self.search_terms.clear();
                 self.label_filter = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.load_list()
@@ -1858,7 +1902,8 @@ impl App {
 
     fn view_top_bar(&self) -> Element<'_, Message> {
         let brand = text("Juttusihti").size(SIZE_TITLE).font(Font { weight: font::Weight::Bold, ..Font::DEFAULT });
-        let search = text_input("Search news…", &self.search)
+        let placeholder = if self.search_terms.is_empty() { "Search news…" } else { "Add search word… (Enter)" };
+        let search = text_input(placeholder, &self.search)
             .style(style::text_input)
             .id(SEARCH_ID)
             .on_input(Message::SearchInput)
@@ -1866,6 +1911,24 @@ impl App {
             .size(SIZE_BODY)
             .padding(SPACE[1])
             .width(Fill);
+        // The applied search, one chip per term, each with its own ×.
+        let terms = (!self.search_terms.is_empty()).then(|| {
+            let chips = row(self.search_terms.iter().enumerate().map(|(i, term)| {
+                let chip = row![
+                    text(term.as_str()).size(SIZE_SMALL),
+                    style::icon_button(Icon::Close, "Remove", SIZE_SMALL, Some(Message::RemoveSearchTerm(i))),
+                ]
+                .spacing(SPACE[0])
+                .align_y(Center);
+                container(chip).padding([2.0, SPACE[1]]).style(style::chip).into()
+            }))
+            .spacing(SPACE[1])
+            .align_y(Center);
+            container(scrollable(chips).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(2.0).scroller_width(2.0),
+            )))
+            .max_width(SEARCH_CHIPS_MAX_WIDTH)
+        });
         let help = tooltip(
             icon(Icon::Help).style(style::faint),
             style::tip("Search: words, \"phrases\", OR, -exclude, prefix*, title:…"),
@@ -1884,7 +1947,7 @@ impl App {
                 .width(LABEL_FILTER_WIDTH)
         });
         // Clear clears the search and the label; the category stays picked in the sidebar.
-        let clear = (!self.active_search.is_empty() || self.label_filter.is_some())
+        let clear = (!self.search_terms.is_empty() || self.label_filter.is_some())
             .then(|| style::quiet_button(None, "Clear", style::quiet, Some(Message::ClearSearch)));
         let refresh_tip =
             if self.refreshing > 0 { format!("Refreshing {}", self.refreshing) } else { "Refresh all feeds".into() };
@@ -1905,7 +1968,10 @@ impl App {
             tooltip::Position::Bottom,
         );
         container(
-            row![brand, search, help]
+            row![brand]
+                .push(terms)
+                .push(search)
+                .push(help)
                 .push(label_filter)
                 .push(clear)
                 .push(refresh)
@@ -3078,9 +3144,9 @@ mod tests {
         assert!(app.list_query().label_ids.is_empty(), "categories are not labels");
         assert!(app.is_filtered());
         // Clear clears the search, not the category.
-        app.active_search = "vaalit".into();
+        app.search_terms = vec!["vaalit".into()];
         let _ = app.update(Message::ClearSearch);
-        assert!(app.active_search.is_empty());
+        assert!(app.search_terms.is_empty());
         assert_eq!(app.category, Selection::Category(c.ai));
     }
 
@@ -3281,14 +3347,61 @@ mod tests {
     }
 
     #[test]
+    fn search_terms_are_chips_that_can_be_removed() {
+        let (mut app, _) = app_with_feed();
+        let search = |app: &mut App, s: &str| {
+            let _ = app.update(Message::SearchInput(s.into()));
+            let _ = app.update(Message::SearchSubmit);
+        };
+        // Typed text is not applied until Enter.
+        let _ = app.update(Message::SearchInput("Macron".into()));
+        assert_eq!(app.list_query().text, "");
+        search(&mut app, "Macron Ranska");
+        assert_eq!(app.search_terms, ["Macron", "Ranska"]);
+        assert_eq!(app.search, "", "Enter empties the field");
+        assert_eq!(app.list_query().text, "Macron Ranska");
+        // Emptying the field leaves the chips as they are.
+        let _ = app.update(Message::SearchInput(String::new()));
+        assert_eq!(app.list_query().text, "Macron Ranska");
+        search(&mut app, "Macron a OR b");
+        assert_eq!(app.search_terms, ["Macron", "Ranska", "Macron a OR b"]);
+        assert_eq!(app.list_query().text, "Macron Ranska (Macron a OR b)");
+        let _ = app.update(Message::RemoveSearchTerm(2));
+        search(&mut app, "macron");
+        search(&mut app, "Ranska");
+        assert_eq!(app.search_terms, ["Macron", "Ranska", "macron"], "the same term is added once");
+        let _ = app.update(Message::RemoveSearchTerm(2));
+        let _ = app.update(Message::RemoveSearchTerm(0));
+        assert_eq!(app.list_query().text, "Ranska");
+        let _ = app.update(Message::RemoveSearchTerm(0));
+        assert_eq!(app.list_query().text, "");
+        assert!(!app.is_filtered());
+    }
+
+    #[test]
+    fn a_bad_search_stays_in_the_field_and_lone_exclusions_go() {
+        let (mut app, _) = app_with_feed();
+        let _ = app.update(Message::SearchInput("\"open".into()));
+        let _ = app.update(Message::SearchSubmit);
+        assert!(app.search_terms.is_empty());
+        assert_eq!(app.search, "\"open");
+        assert!(app.status_error);
+        let _ = app.update(Message::SearchInput("vaalit -kunta".into()));
+        let _ = app.update(Message::SearchSubmit);
+        assert_eq!(app.search_terms, ["vaalit", "-kunta"]);
+        let _ = app.update(Message::RemoveSearchTerm(0));
+        assert!(app.search_terms.is_empty(), "an excluded word alone is no search");
+    }
+
+    #[test]
     fn ai_popover_title_names_the_search() {
         let (mut app, _) = app_with_feed();
         assert_eq!(app.quick_label(), "All feeds");
-        app.active_search = "vaalit".into();
+        app.search_terms = vec!["vaalit".into()];
         assert_eq!(app.quick_label(), "All feeds matching “vaalit”");
         let _ = app.update(Message::SetUnreadOnly(true));
         assert_eq!(app.quick_label(), "Unread in All feeds matching “vaalit”");
-        app.active_search.clear();
+        app.search_terms.clear();
         assert_eq!(app.quick_label(), "Unread in All feeds");
         let _ = app.update(Message::GoPlace(Place::Saved));
         assert_eq!(app.quick_label(), "Saved");
@@ -3752,10 +3865,10 @@ mod tests {
         assert!(!read(&app, b), "an article outside the category stays unread");
         // A search narrows it the same way; with neither, the whole scope is marked.
         select(&mut app, Selection::All);
-        app.active_search = "nothing-matches-this".into();
+        app.search_terms = vec!["nothing-matches-this".into()];
         app.read_scope().apply(&app.db.shared().lock().unwrap()).unwrap();
         assert!(!read(&app, b));
-        app.active_search.clear();
+        app.search_terms.clear();
         app.read_scope().apply(&app.db.shared().lock().unwrap()).unwrap();
         assert!(read(&app, b));
     }
