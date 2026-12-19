@@ -102,8 +102,9 @@ pub const RECOMMENDED: [Recommendation; 8] = [
     Recommendation {
         provider: Provider::Mistral,
         tier: Tier::Quality,
-        model: "mistral-large-4-0",
-        note: "Mistral Large 4: stronger summaries and story relations ($0.70 / $2.10 per million tokens in/out).",
+        model: "mistral-small-2603",
+        note: "Mistral Small 4, as for Fast: Mistral Large 4 takes minutes per request, which is too slow here \
+               ($0.15 / $0.60 per million tokens in/out).",
     },
 ];
 
@@ -294,6 +295,12 @@ mod tests {
                 assert_eq!(recommended(p, t).unwrap().provider, p);
             }
         }
+    }
+
+    #[test]
+    fn mistral_quality_uses_small_4() {
+        // Large 4 always reasons and takes minutes per request; Small 4 does the work in seconds.
+        assert_eq!(recommended(Provider::Mistral, Tier::Quality).unwrap().model, "mistral-small-2603");
     }
 
     #[test]
