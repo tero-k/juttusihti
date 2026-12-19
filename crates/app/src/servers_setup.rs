@@ -60,20 +60,21 @@ pub fn use_server(d: &mut AiDefaults, s: &Server) {
     d.model = None;
 }
 
-/// Clears a removed server from the defaults, if it was the default; the note says so.
-/// The provider falls back to OpenAI here; the caller detects a better one.
+/// Clears a removed server from the defaults. Only when it was the default in use does
+/// the provider fall back (to OpenAI here; the caller detects a better one), with a note.
 pub fn forget_server(d: &mut AiDefaults, removed: &Server) -> Option<String> {
     if d.server != Some(removed.id) {
         return None;
     }
-    let fallback = AiDefaults::default();
     d.server = None;
-    if d.provider == Provider::OpenaiCompatible {
-        d.provider = fallback.provider;
-        d.billing = fallback.billing;
-        d.model = None;
-        d.parallel_requests = fallback.parallel_requests;
+    if d.provider != Provider::OpenaiCompatible {
+        return None;
     }
+    let fallback = AiDefaults::default();
+    d.provider = fallback.provider;
+    d.billing = fallback.billing;
+    d.model = None;
+    d.parallel_requests = fallback.parallel_requests;
     Some(format!("{} was your default; pick another provider.", removed.name))
 }
 
@@ -192,9 +193,20 @@ async fn save(db: Db, id: ServerId, name: String, address: String, key: String) 
 
 async fn remove(db: Db, server: Server) -> Result<Server, String> {
     let id = server.id;
+    // The record first, so a failure never leaves a server without its key.
+    remove_record(&db, id).await?;
     blocking(move || secrets::delete_server_key(id)).await?;
-    db.call(move |s| s.remove_server(id)).await?;
     Ok(server)
+}
+
+/// Removes the server's record and its cached model list.
+async fn remove_record(db: &Db, id: ServerId) -> Result<(), String> {
+    let key = model_lists::cache_key(Provider::OpenaiCompatible, Some(id));
+    db.call(move |s| -> juttusihti_core::Result<()> {
+        s.remove_server(id)?;
+        s.remove_model_list(&key)
+    })
+    .await
 }
 
 impl State {
@@ -582,5 +594,33 @@ mod tests {
         assert_ne!(d.provider, Provider::OpenaiCompatible);
         assert_eq!(d.model, None);
         assert_eq!(d.billing, Billing::ApiKey);
+    }
+
+    #[test]
+    fn removing_a_server_left_behind_keeps_the_chosen_provider() {
+        let mut d = AiDefaults::default();
+        use_server(&mut d, &server(2, true));
+        d.provider = Provider::Anthropic;
+        d.model = Some("claude-haiku-5-5".into());
+        assert_eq!(forget_server(&mut d, &server(2, true)), None, "no note: the server was not in use");
+        assert_eq!((d.provider, d.server, d.model.as_deref()), (Provider::Anthropic, None, Some("claude-haiku-5-5")));
+    }
+
+    #[tokio::test]
+    async fn removal_deletes_the_record_and_its_cached_list() {
+        let db = Db::new(juttusihti_core::store::Store::open_in_memory().unwrap());
+        let s = db.call(|s| s.save_server(Server { id: 0, ..server(0, true) })).await.unwrap();
+        let key = model_lists::cache_key(Provider::OpenaiCompatible, Some(s.id));
+        let list = ModelList { fetched_at: jiff::Timestamp::from_second(5).unwrap(), models: vec!["m".into()] };
+        let k = key.clone();
+        db.call(move |st| st.set_model_list(&k, &list)).await.unwrap();
+        // Only the record and list: the test must not touch the real secret store.
+        remove_record(&db, s.id).await.unwrap();
+        let (servers, cached) = db
+            .call(move |st| -> juttusihti_core::Result<_> { Ok((st.servers()?, st.model_list(&key)?)) })
+            .await
+            .unwrap();
+        assert!(servers.is_empty());
+        assert_eq!(cached, None);
     }
 }

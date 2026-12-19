@@ -99,6 +99,11 @@ impl Store {
     pub fn set_model_list(&self, key: &str, l: &ModelList) -> Result<()> {
         self.set_setting(&format!("{MODEL_LIST_PREFIX}{key}"), &serde_json::to_string(l)?)
     }
+
+    /// Forgets the cached list under `key` (e.g. of a removed server).
+    pub fn remove_model_list(&self, key: &str) -> Result<()> {
+        self.remove_setting(&format!("{MODEL_LIST_PREFIX}{key}"))
+    }
 }
 
 #[cfg(test)]
@@ -140,5 +145,7 @@ mod tests {
         store.set_model_list("models:openai_compatible:1", &l).unwrap();
         assert_eq!(store.model_list("models:openai_compatible:1").unwrap(), Some(l));
         assert_eq!(store.model_list("models:openai_compatible:2").unwrap(), None);
+        store.remove_model_list("models:openai_compatible:1").unwrap();
+        assert_eq!(store.model_list("models:openai_compatible:1").unwrap(), None);
     }
 }

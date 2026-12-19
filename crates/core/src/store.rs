@@ -390,6 +390,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn remove_setting(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     pub fn save_search(&self, name: &str, q: &SearchQuery) -> Result<i64> {
         let name = non_empty(name, "search name")?;
         // Validate before storing so saved searches always run.

@@ -207,11 +207,14 @@ impl State {
             }
             Some(servers_setup::Event::Removed(s)) => {
                 let Some(mut d) = self.defaults.clone() else { return cmd };
+                let remembered = d.server == Some(s.id);
                 match servers_setup::forget_server(&mut d, &s) {
                     Some(note) => {
                         self.servers.set_message(Ok(format!("Removed {}. {note}", s.name)));
                         Cmd::perform(ai_setup::detect(d), Msg::Detected)
                     }
+                    // A server chosen earlier but not in use: forget it quietly.
+                    None if remembered => self.change(|x| x.server = None),
                     None => Cmd::none(),
                 }
             }
@@ -307,6 +310,7 @@ impl State {
                 return self.change_and_list(|d| {
                     if d.provider == Provider::OpenaiCompatible && p != d.provider {
                         d.parallel_requests = AiDefaults::default().parallel_requests;
+                        d.server = None;
                     }
                     d.provider = p;
                     d.model = None;
