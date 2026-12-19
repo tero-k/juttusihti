@@ -9,6 +9,12 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-19
+
+Juttusihti now shows its version and tells you, quietly, when a newer one is out. Search words
+become removable chips, the article picture scales with the reading pane, and dependencies are
+updated, including fixes for several security advisories.
+
 ### Added
 
 - The version is shown under About in Help and at the bottom of Settings.
@@ -33,6 +39,9 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - The full-article helper uses Servo 0.9 (was 0.8). Servo now uses the released `rsa` 0.10.0
   itself, so the helper's patched copies of `rsa` and Servo's WebCrypto were removed. The helper
   needs Rust 1.89, and its SQLite is now 3.55.0, the same as the app's.
+- The article picture above the text now scales with the reading pane. Its height follows the
+  picture's shape, between 30 % and 45 % of the pane, so a wide window no longer shows only a
+  thin band. Tall pictures are cut mostly from the bottom, so faces stay in view.
 
 ## [0.8.1] - 2026-11-30
 
@@ -528,7 +537,8 @@ for Windows and Linux.
 - FTS5 has no Finnish stemmer: search inflected words with a prefix, such as
   `työttömyysturva*`.
 
-[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/tero-k/juttusihti/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/tero-k/juttusihti/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/tero-k/juttusihti/compare/v0.7.9...v0.8.0
 [0.7.9]: https://github.com/tero-k/juttusihti/compare/v0.7.8...v0.7.9

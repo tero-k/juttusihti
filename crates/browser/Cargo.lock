@@ -3372,7 +3372,7 @@ dependencies = [
 
 [[package]]
 name = "juttusihti-article"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "image",
  "serde",
@@ -3381,7 +3381,7 @@ dependencies = [
 
 [[package]]
 name = "juttusihti-browser"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "adblock",
  "base64 0.23.1",
