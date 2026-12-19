@@ -253,8 +253,8 @@ impl AiDefaults {
                 max_tokens: self.max_tokens,
                 max_cost: self.max_cost,
                 max_calls: None,
-                // A plan has no per-token price; API keys need a known price.
-                allow_unknown_cost: false,
+                // An unpriced model runs only under a token limit.
+                allow_unknown_cost: self.max_tokens.is_some(),
             },
             max_articles: self.max_articles,
             reuse_cached: true,
@@ -348,8 +348,17 @@ mod tests {
         assert!(c.reuse_cached, "analyzed articles are never paid for twice");
         assert_eq!(c.max_articles, 50);
         assert_eq!(c.limits.max_cost, Some(250_000));
-        assert!(!c.limits.allow_unknown_cost);
+        assert!(c.limits.allow_unknown_cost, "a token limit is set");
         assert_eq!(c.scope.text, "sähkö");
+    }
+
+    #[test]
+    fn quick_config_allows_unknown_cost_only_with_token_limit() {
+        let tasks: BTreeSet<Task> = [Task::Headlines].into_iter().collect();
+        let with = AiDefaults { max_tokens: Some(1000), ..Default::default() };
+        assert!(with.quick_config(SearchQuery::default(), "All", &tasks).unwrap().limits.allow_unknown_cost);
+        let without = AiDefaults { max_tokens: None, ..Default::default() };
+        assert!(!without.quick_config(SearchQuery::default(), "All", &tasks).unwrap().limits.allow_unknown_cost);
     }
 
     #[test]

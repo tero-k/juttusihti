@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use iced::widget::{button, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Task as Cmd};
+use jiff::civil::Date;
 use juttusihti_ai::factcheck::{ArticleForCheck, FactCheckError, FactCheckJob, FactCheckProgress, run_fact_check};
 use juttusihti_ai::sources::Sources;
 use juttusihti_ai::{Client, Control, RetryPolicy};
@@ -41,14 +42,30 @@ pub fn can_check(has_fulltext: bool, feed_content: Option<&str>, body: &str) -> 
 }
 
 /// The defaults' provider with its Quality model; an explicit model only
-/// when the defaults are on the Quality tier.
-fn fact_check_model(d: &AiDefaults) -> Result<String, String> {
-    match (&d.model, d.tier) {
-        (Some(m), Tier::Quality) => Ok(m.clone()),
-        _ => recommended(d.provider, Tier::Quality)
-            .map(|r| r.model.to_string())
-            .or_else(|| d.model.clone())
-            .ok_or_else(|| juttusihti_core::ai_defaults::NO_MODEL.to_string()),
+/// when the defaults are on the Quality tier. A model with no known price
+/// falls back to the provider's recommended Quality model: a fact check only
+/// has a dollar limit, so it needs a price. `None` when the provider has no
+/// web search or nothing priced is available.
+fn fact_check_model(d: &AiDefaults, catalog: &Catalog, day: Date) -> Option<String> {
+    if !d.provider.supports_web_search() {
+        return None;
+    }
+    let recommended = recommended(d.provider, Tier::Quality).map(|r| r.model.to_string());
+    let chosen = match (&d.model, d.tier) {
+        (Some(m), Tier::Quality) => Some(m.clone()),
+        _ => recommended.clone().or_else(|| d.model.clone()),
+    };
+    let priced = |m: &String| catalog.price_for(d.provider, m, d.billing(), day).is_some();
+    chosen.filter(priced).or_else(|| recommended.filter(priced))
+}
+
+/// Why no fact check is possible with the defaults.
+fn unavailable(d: &AiDefaults, catalog: &Catalog, day: Date) -> String {
+    debug_assert!(fact_check_model(d, catalog, day).is_none());
+    if d.provider.supports_web_search() {
+        "Fact check needs a model with a known price. Pick one under AI setup.".into()
+    } else {
+        format!("Fact check needs web search, which isn't available with {}.", d.provider)
     }
 }
 
@@ -321,7 +338,9 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// Google Fact Check key is stored; sends nothing.
 async fn plan(db: Db, catalog: Catalog, id: ArticleId) -> Result<Box<Plan>, String> {
     let d = ai_setup::defaults(&db).await?;
-    let (provider, billing, model) = (d.provider, d.billing(), fact_check_model(&d)?);
+    let today = jiff::ZonedDateTime::now().date();
+    let (provider, billing) = (d.provider, d.billing());
+    let model = fact_check_model(&d, &catalog, today).ok_or_else(|| unavailable(&d, &catalog, today))?;
     // The clickbait check plays no part in a fact check, so its key is not needed.
     let mut credentials = d;
     credentials.clickbait.enabled = false;
@@ -332,7 +351,7 @@ async fn plan(db: Db, catalog: Catalog, id: ArticleId) -> Result<Box<Plan>, Stri
             Ok((s.article(id)?, s.article_text(id)?, s.fact_check_limit()?))
         })
         .await?;
-    let price = catalog.price_for(provider, &model, billing, jiff::ZonedDateTime::now().date());
+    let price = catalog.price_for(provider, &model, billing, today);
     let web_search = price.as_ref().is_none_or(|p| p.web_search_per_1k.is_some());
     // Without a search price the check runs without searches: estimate it so.
     let price = price.map(|p| Price { web_search_per_1k: p.web_search_per_1k.or(Some(0)), ..p });
@@ -590,15 +609,61 @@ mod tests {
         assert!(!can_check(false, Some(""), &body), "empty feed content is no content");
     }
 
+    fn day() -> jiff::civil::Date {
+        "2026-12-19".parse().unwrap()
+    }
+
     #[test]
     fn fact_check_uses_quality_model() {
+        let c = Catalog::builtin();
         let p = Provider::Anthropic;
-        let fast = AiDefaults { provider: p, tier: Tier::Fast, model: Some("my-fast".into()), ..Default::default() };
-        assert_eq!(fact_check_model(&fast).unwrap(), recommended(p, Tier::Quality).unwrap().model);
+        let q = recommended(p, Tier::Quality).unwrap().model;
+        let fast = AiDefaults { provider: p, tier: Tier::Fast, model: Some(q.into()), ..Default::default() };
+        assert_eq!(fact_check_model(&fast, &c, day()).unwrap(), q);
+        let other = recommended(p, Tier::Fast).unwrap().model;
+        let fast = AiDefaults { model: Some(other.into()), ..fast };
+        assert_eq!(fact_check_model(&fast, &c, day()).unwrap(), q);
         let quality = AiDefaults { tier: Tier::Quality, ..fast.clone() };
-        assert_eq!(fact_check_model(&quality).unwrap(), "my-fast");
+        assert_eq!(fact_check_model(&quality, &c, day()).unwrap(), other);
         let plain = AiDefaults { model: None, ..quality };
-        assert_eq!(fact_check_model(&plain).unwrap(), recommended(p, Tier::Quality).unwrap().model);
+        assert_eq!(fact_check_model(&plain, &c, day()).unwrap(), q);
+    }
+
+    #[test]
+    fn fact_check_falls_back_to_priced_model() {
+        let c = Catalog::builtin();
+        let d = AiDefaults {
+            provider: Provider::Openai,
+            tier: Tier::Quality,
+            model: Some("gpt-unpriced".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            fact_check_model(&d, &c, day()).unwrap(),
+            recommended(Provider::Openai, Tier::Quality).unwrap().model
+        );
+    }
+
+    #[test]
+    fn fact_check_unavailable_for_mistral_and_servers() {
+        let c = Catalog::builtin();
+        for provider in [Provider::Mistral, Provider::OpenaiCompatible] {
+            let d = AiDefaults { provider, model: Some("m".into()), ..Default::default() };
+            assert_eq!(fact_check_model(&d, &c, day()), None);
+            assert_eq!(
+                unavailable(&d, &c, day()),
+                format!("Fact check needs web search, which isn't available with {provider}.")
+            );
+        }
+        let none = AiDefaults { provider: Provider::Openai, model: None, tier: Tier::Quality, ..Default::default() };
+        assert!(fact_check_model(&none, &c, day()).is_some());
+        // A provider with no priced Quality model on offer.
+        let empty = Catalog::default();
+        assert_eq!(fact_check_model(&none, &empty, day()), None);
+        assert_eq!(
+            unavailable(&none, &empty, day()),
+            "Fact check needs a model with a known price. Pick one under AI setup."
+        );
     }
 
     fn plan(article: i64) -> Plan {

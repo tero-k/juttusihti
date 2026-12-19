@@ -10,8 +10,8 @@ use iced::{Center, Element, Fill, Task as Cmd};
 use juttusihti_ai::{Control, Progress};
 use juttusihti_core::ai_defaults::{AiDefaults, task_hint};
 use juttusihti_core::analysis::{AnalysisConfig, Task};
-use juttusihti_core::estimate::Estimate;
-use juttusihti_core::pricing::Catalog;
+use juttusihti_core::estimate::{Estimate, unknown_price_note};
+use juttusihti_core::pricing::{Billing, Catalog};
 use juttusihti_core::search::SearchQuery;
 
 use crate::ai_setup;
@@ -425,8 +425,12 @@ impl State {
         }
         let expected = e.expected();
         let cost = cost_text(Some(config.billing), expected.cost);
-        let over_limit = e.warnings.iter().find(|w| w.contains("limit") || w.contains("No price"));
-        let can_send = self.run.is_none() && matches!(self.ready, Some(Ok(()))) && e.price_known;
+        // An unpriced API-key model runs under the token limit, cost unknown.
+        let unpriced = config.billing == Billing::ApiKey && expected.cost.is_none();
+        let over_limit = e.warnings.iter().find(|w| w.contains("limit") || (!unpriced && w.contains("No price")));
+        let can_send = self.run.is_none()
+            && matches!(self.ready, Some(Ok(())))
+            && (e.price_known || config.limits.allow_unknown_cost);
         let mut col = column![small(format!(
             "{} new of the newest {} articles · {} requests · about {} tokens · {}",
             s.to_process,
@@ -436,6 +440,9 @@ impl State {
             cost
         ))]
         .spacing(SPACE[2]);
+        if unpriced {
+            col = col.push(small(unknown_price_note(&config.model, config.limits.max_tokens, config.limits.max_cost)));
+        }
         if let Some(w) = over_limit {
             col = col.push(small(format!("⚠ {w}")));
         }

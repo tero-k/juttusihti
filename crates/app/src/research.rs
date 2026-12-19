@@ -10,7 +10,7 @@ use juttusihti_ai::{Approval, Control, Progress, RunSummary};
 use juttusihti_core::ai_defaults::PayWith;
 use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task};
 use juttusihti_core::budget::Limits;
-use juttusihti_core::estimate::{Estimate, Scenario};
+use juttusihti_core::estimate::{Estimate, Scenario, unknown_price_note};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 use juttusihti_core::search::SearchQuery;
 use juttusihti_core::{Feed, Folder, Label, SessionStatus};
@@ -932,7 +932,19 @@ impl State {
             .size(SIZE_SMALL)
             .style(style::faint),
         );
-        for w in &e.warnings {
+        let unpriced = config.billing == Billing::ApiKey && e.expected().cost.is_none();
+        if unpriced {
+            col = col.push(
+                container(
+                    text(unknown_price_note(&config.model, limits.max_tokens, limits.max_cost))
+                        .size(SIZE_SMALL)
+                        .style(style::body),
+                )
+                .padding(SPACE[1])
+                .style(style::card),
+            );
+        }
+        for w in e.warnings.iter().filter(|w| !(unpriced && w.starts_with("No price is known"))) {
             col = col.push(
                 container(text(format!("⚠ {w}")).size(SIZE_SMALL).style(style::body))
                     .padding(SPACE[1])

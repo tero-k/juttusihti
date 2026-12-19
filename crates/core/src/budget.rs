@@ -188,6 +188,15 @@ mod tests {
     }
 
     #[test]
+    fn unpriced_run_stops_at_token_limit() {
+        let mut g = Guard::new(Limits { allow_unknown_cost: true, ..limits(1000, 500) }, Totals::default());
+        let r = g.reserve(600, None).unwrap();
+        assert!(matches!(g.reserve(600, None), Err(Refusal::Tokens { remaining: 400, .. })));
+        g.settle(r, Some((600, None)));
+        assert!(matches!(g.reserve(600, None), Err(Refusal::Tokens { remaining: 400, .. })));
+    }
+
+    #[test]
     fn unknown_actual_usage_charges_worst_case() {
         let mut g = Guard::new(limits(1000, 1000), Totals::default());
         let r = g.reserve(300, Some(200)).unwrap();
