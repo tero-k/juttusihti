@@ -8,7 +8,6 @@ use std::rc::Rc;
 use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text, text_input, tooltip};
 use iced::{Center, Element, Fill, Length};
 use juttusihti_ai::categorize::{self, MAX_TERMS};
-use juttusihti_ai::{Client, RetryPolicy};
 use juttusihti_core::ai_defaults::AiDefaults;
 use juttusihti_core::budget::Limits;
 use juttusihti_core::categories::{CategoryId, Group, TermId, TermRow};
@@ -23,6 +22,7 @@ use juttusihti_core::category_compare_merge::{
 use juttusihti_core::category_limits::{Detail, Fill as Room};
 use juttusihti_core::estimate::unknown_price_note;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
+use juttusihti_core::servers::ServerId;
 
 use crate::db::Db;
 use crate::icons::{Icon, icon};
@@ -37,6 +37,8 @@ use crate::{ai_setup, research};
 #[derive(Debug, Clone)]
 pub struct ComparePlan {
     pub provider: Provider,
+    /// The self-hosted server, when the provider is one.
+    pub server: Option<ServerId>,
     pub billing: Billing,
     pub model: String,
     /// Exactly what is sent.
@@ -56,6 +58,7 @@ impl ComparePlan {
         let cost = price.as_ref().and_then(|p| p.cost(&worst, false));
         Self {
             provider: d.provider,
+            server: d.server,
             billing: d.billing(),
             model: d.model().unwrap_or_default(),
             input,
@@ -182,7 +185,7 @@ pub async fn plan(db: Db, catalog: Catalog) -> Result<Box<ComparePlan>, String> 
     let mut d = ai_setup::defaults(&db).await?;
     // The clickbait check plays no part here, so its key is not needed.
     d.clickbait.enabled = false;
-    let ready = ai_setup::readiness(&d).await;
+    let ready = ai_setup::readiness(&db, &d).await;
     let input = db.call(|s| s.compare_input(MAX_TERMS, MAX_HEADLINES)).await?;
     let price =
         catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
@@ -207,12 +210,11 @@ pub struct Proposed {
 
 /// Sends the consented request and saves the validated answer as the pending draft.
 pub async fn run(db: Db, plan: ComparePlan) -> Result<Proposed, String> {
-    let endpoint = research::endpoint(plan.provider, plan.billing).await?;
-    let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| e.to_string())?;
-    let proposal =
-        categorize::propose(&client, &plan.model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
-            .await
-            .map_err(|e| e.to_string())?;
+    let model = research::model_to_send(&plan.model)?;
+    let client = research::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
+    let proposal = categorize::propose(&client, &model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
+        .await
+        .map_err(|e| e.to_string())?;
     let draft = CompareDraft::from_proposal(nonempty(proposal)?);
     let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
     let (id, mine) = db
@@ -1535,6 +1537,19 @@ mod tests {
             "No price is known for m1. This run is limited to 1000000 tokens instead of a dollar limit; cost will show as unknown."
         );
         assert_eq!(unknown_note(Billing::OwnServer, Some(0), "m1", &with_tokens.limits), None);
+    }
+
+    #[test]
+    fn own_server_limit_line_says_no_charge() {
+        let tokens = Limits { max_tokens: Some(50_000), max_cost: Some(1_000_000), ..Default::default() };
+        assert_eq!(
+            limit_line(Billing::OwnServer, &tokens),
+            format!("Limit {} tokens per run. No charge on your own server.", thousands(50_000))
+        );
+        assert_eq!(
+            limit_line(Billing::OwnServer, &Limits::default()),
+            "No per-run limit. No charge on your own server."
+        );
     }
 
     #[test]

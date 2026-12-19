@@ -1436,3 +1436,55 @@ async fn list_models_follows_pages() {
     assert!(seen[0].headers.starts_with("GET /v1/models?limit=1000 "));
     assert!(seen[0].headers.to_ascii_lowercase().contains("x-api-key: test-key-123"));
 }
+
+// ---- self-hosted servers --------------------------------------------------------------
+
+#[tokio::test]
+async fn server_run_notes_model_loading() {
+    let db = seed(2);
+    let mut cfg = config(Provider::OpenaiCompatible, &[Task::Labels]);
+    cfg.billing = Billing::OwnServer;
+    cfg.parallel_requests = 1;
+    let sid = session(&db, &cfg);
+    let m = mock(Arc::new(|r: &Recorded, _| {
+        let user = r.body["messages"][1]["content"].as_str().unwrap_or_default().to_string();
+        let items = articles_in(&user);
+        let payload = json!({"articles": items.iter().map(|a| json!({
+            "id": a["id"], "labels": ["Politiikka"], "entities": [], "relevance": null, "headline": null
+        })).collect::<Vec<_>>()});
+        ok(json!({
+            "choices": [{"message": {"content": payload.to_string()}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20}
+        }))
+    }))
+    .await;
+    let client = Client::new(Endpoint::server(m.base.clone(), None, true), fast()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let runner = Runner::new(db.clone(), client, Catalog::builtin(), Control::default()).with_progress(tx);
+    runner.run(sid, YES).await.unwrap();
+    drop(runner);
+    let mut notes = Vec::new();
+    while let Some(p) = rx.recv().await {
+        if let Progress::Note(n) = p {
+            notes.push(n);
+        }
+    }
+    let loading = "Waiting for the model to load…";
+    assert_eq!(notes.first().map(String::as_str), Some(loading));
+    assert_eq!(notes.iter().filter(|n| *n == loading).count(), 1, "once per run");
+}
+
+#[tokio::test]
+async fn other_providers_do_not_note_model_loading() {
+    let db = seed(1);
+    let cfg = config(Provider::Anthropic, &[Task::Labels]);
+    let sid = session(&db, &cfg);
+    let m = mock(Arc::new(good_model(Provider::Anthropic))).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let runner = runner(&db, Provider::Anthropic, &m.base, Control::default()).with_progress(tx);
+    runner.run(sid, YES).await.unwrap();
+    drop(runner);
+    while let Some(p) = rx.recv().await {
+        assert!(!matches!(p, Progress::Note(n) if n.contains("load")));
+    }
+}

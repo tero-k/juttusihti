@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use juttusihti_ai::chatgpt::Registration;
 use juttusihti_core::pricing::Provider;
+use juttusihti_core::servers::ServerId;
 
 const SERVICE: &str = "fi.juttusihti.Juttusihti";
 /// Rotating refresh token of the ChatGPT sign-in. Access tokens are only
@@ -18,15 +19,24 @@ const CHATGPT_REGISTRATION: &str = "openai-chatgpt-registration";
 /// Optional key for the Google Fact Check Tools API.
 const GOOGLE_FACTCHECK: &str = "google-factcheck-api-key";
 
-fn account(p: Provider) -> &'static str {
+/// The stored account of a provider's key. A self-hosted server has no provider-wide key:
+/// each server's key is kept under [`server_account`].
+fn account(p: Provider) -> Option<&'static str> {
     match p {
-        Provider::Anthropic => "anthropic-api-key",
-        Provider::Openai => "openai-api-key",
-        Provider::Gemini => "gemini-api-key",
-        Provider::Mistral => "mistral-api-key",
-        // Keys of self-hosted servers are stored per server in a later task.
-        Provider::OpenaiCompatible => "openai-compatible-api-key",
+        Provider::Anthropic => Some("anthropic-api-key"),
+        Provider::Openai => Some("openai-api-key"),
+        Provider::Gemini => Some("gemini-api-key"),
+        Provider::Mistral => Some("mistral-api-key"),
+        Provider::OpenaiCompatible => None,
     }
+}
+
+fn server_account(id: ServerId) -> String {
+    format!("openai-compatible-api-key-{id}")
+}
+
+fn account_of(p: Provider) -> Result<&'static str, String> {
+    account(p).ok_or_else(|| "A self-hosted server's key is stored with the server.".to_string())
 }
 
 /// Sets up the platform's secret store on first use, and again on every use after a failure,
@@ -72,7 +82,7 @@ fn remove(account: &str, what: &str) -> Result<(), String> {
 }
 
 pub fn get(p: Provider) -> Result<Option<String>, String> {
-    read(account(p), "API key")
+    read(account_of(p)?, "API key")
 }
 
 /// The trimmed key, or an error when it cannot be a key.
@@ -85,7 +95,23 @@ fn checked(key: &str) -> Result<&str, String> {
 }
 
 pub fn set(p: Provider, key: &str) -> Result<(), String> {
-    entry(account(p))?.set_password(checked(key)?).map_err(|e| format!("could not store the API key: {e}"))
+    entry(account_of(p)?)?.set_password(checked(key)?).map_err(|e| format!("could not store the API key: {e}"))
+}
+
+/// The key of a self-hosted server, if it has one (many need none).
+pub fn get_server_key(id: ServerId) -> Result<Option<String>, String> {
+    read(&server_account(id), "server key")
+}
+
+// Used by the server form in AI setup.
+#[allow(dead_code)]
+pub fn set_server_key(id: ServerId, key: &str) -> Result<(), String> {
+    entry(&server_account(id))?.set_password(checked(key)?).map_err(|e| format!("could not store the server key: {e}"))
+}
+
+#[allow(dead_code)]
+pub fn delete_server_key(id: ServerId) -> Result<(), String> {
+    remove(&server_account(id), "server key")
 }
 
 pub fn google_factcheck_key() -> Result<Option<String>, String> {
@@ -103,16 +129,12 @@ pub fn delete_google_factcheck_key() -> Result<(), String> {
 }
 
 pub fn delete(p: Provider) -> Result<(), String> {
-    remove(account(p), "API key")
+    remove(account_of(p)?, "API key")
 }
 
 /// Which providers have a stored key.
 pub fn status() -> Vec<(Provider, Result<bool, String>)> {
-    Provider::ALL
-        .iter()
-        .filter(|p| **p != Provider::OpenaiCompatible)
-        .map(|p| (*p, get(*p).map(|k| k.is_some())))
-        .collect()
+    Provider::ALL.iter().filter(|p| account(**p).is_some()).map(|p| (*p, get(*p).map(|k| k.is_some()))).collect()
 }
 
 pub fn chatgpt_registration() -> Result<Option<Registration>, String> {
@@ -137,5 +159,23 @@ pub fn set_chatgpt_refresh_token(token: Option<&str>) -> Result<(), String> {
             entry(CHATGPT_TOKEN)?.set_password(t).map_err(|e| format!("could not store the ChatGPT sign-in: {e}"))
         }
         None => remove(CHATGPT_TOKEN, "ChatGPT sign-in"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_accounts_are_per_id() {
+        assert_eq!(server_account(3), "openai-compatible-api-key-3");
+        assert_ne!(server_account(3), server_account(4));
+        assert_eq!(account(Provider::Mistral), Some("mistral-api-key"));
+        assert_eq!(account(Provider::OpenaiCompatible), None, "a server's key belongs to the server");
+    }
+
+    #[test]
+    fn status_leaves_out_servers() {
+        assert!(status().iter().all(|(p, _)| *p != Provider::OpenaiCompatible));
     }
 }

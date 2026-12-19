@@ -7,11 +7,11 @@
 use iced::widget::{column, row, text};
 use iced::{Center, Element, Fill};
 use juttusihti_ai::categorize_articles::{self, MAX_ARTICLES};
-use juttusihti_ai::{Client, RetryPolicy};
 use juttusihti_core::ai_defaults::AiDefaults;
 use juttusihti_core::budget::Limits;
 use juttusihti_core::categories::{ApplyStats, ArticleForCategorizing, Vocabulary};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage};
+use juttusihti_core::servers::ServerId;
 use juttusihti_core::store::ListFilter;
 
 use crate::category_sidebar::Msg;
@@ -25,6 +25,8 @@ use crate::{ai_setup, research};
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub provider: Provider,
+    /// The self-hosted server, when the provider is one.
+    pub server: Option<ServerId>,
     pub billing: Billing,
     pub model: String,
     /// Exactly the articles that are sent.
@@ -54,6 +56,7 @@ impl Plan {
         let worst = Usage { input: worst_in, output: worst_out, ..Default::default() };
         Self {
             provider: d.provider,
+            server: d.server,
             billing: d.billing(),
             model: d.model().unwrap_or_default(),
             tokens: worst.total(),
@@ -116,7 +119,7 @@ pub async fn plan(db: Db, catalog: Catalog, filter: ListFilter) -> Result<Box<Pl
     let mut d = ai_setup::defaults(&db).await?;
     // The clickbait check plays no part here, so its key is not needed.
     d.clickbait.enabled = false;
-    let ready = ai_setup::readiness(&d).await;
+    let ready = ai_setup::readiness(&db, &d).await;
     let (articles, eligible, vocabulary) = db
         .call(move |s| -> juttusihti_core::Result<_> {
             let (articles, eligible) = s.articles_to_categorize(filter, MAX_ARTICLES)?;
@@ -130,11 +133,11 @@ pub async fn plan(db: Db, catalog: Catalog, filter: ListFilter) -> Result<Box<Pl
 
 /// Sends the consented request, saves what came back and returns the summary line.
 pub async fn run(db: Db, plan: Plan) -> Result<String, String> {
-    let endpoint = research::endpoint(plan.provider, plan.billing).await?;
-    let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| e.to_string())?;
+    let model = research::model_to_send(&plan.model)?;
+    let client = research::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
     let result = categorize_articles::categorize(
         &client,
-        &plan.model,
+        &model,
         &plan.articles,
         &plan.vocabulary,
         plan.price.as_ref(),
@@ -240,6 +243,18 @@ mod tests {
             summary(full(1), 4, 0),
             "Categorized 3 of 4 articles; 1 new category; 1 left uncategorized (its group is full)."
         );
+    }
+
+    #[test]
+    fn the_plan_carries_the_chosen_server() {
+        let d = AiDefaults {
+            provider: Provider::OpenaiCompatible,
+            server: Some(4),
+            model: Some("m".into()),
+            ..Default::default()
+        };
+        let p = Plan::build(&d, Vec::new(), 0, Vocabulary::default(), None, Ok(()));
+        assert_eq!((p.provider, p.server, p.model.as_str()), (Provider::OpenaiCompatible, Some(4), "m"));
     }
 
     #[test]

@@ -297,6 +297,8 @@ pub struct Client {
     http: reqwest::Client,
     endpoint: Endpoint,
     policy: RetryPolicy,
+    /// Name of the self-hosted server, for the usage ledger.
+    server_name: Option<String>,
     /// Set once the model rejected a reasoning effort, so later requests
     /// do not repeat the failed attempt.
     no_reasoning_effort: Arc<std::sync::atomic::AtomicBool>,
@@ -320,7 +322,25 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AiError::NotSent(e.to_string()))?;
-        Ok(Self { http, endpoint, policy, no_reasoning_effort: Default::default(), no_json_schema: Default::default() })
+        Ok(Self {
+            http,
+            endpoint,
+            policy,
+            server_name: None,
+            no_reasoning_effort: Default::default(),
+            no_json_schema: Default::default(),
+        })
+    }
+
+    /// Names the self-hosted server this client talks to, so the usage ledger can record it.
+    pub fn with_server_name(mut self, name: Option<String>) -> Self {
+        self.server_name = name;
+        self
+    }
+
+    /// The self-hosted server's name, if this client talks to one.
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 
     pub fn provider(&self) -> Provider {

@@ -155,9 +155,16 @@ struct Run<'a> {
 impl Run<'_> {
     fn ledger(&self, operation: &str, usage: &Usage, reasoning: u64, cost: Option<Micros>) {
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(e) =
-            db.record_usage(None, self.client.provider(), self.model, operation, usage, reasoning, cost, None)
-        {
+        if let Err(e) = db.record_usage(
+            None,
+            self.client.provider(),
+            self.model,
+            operation,
+            usage,
+            reasoning,
+            cost,
+            self.client.server_name(),
+        ) {
             tracing::error!(error = %e, "could not write usage ledger");
         }
     }

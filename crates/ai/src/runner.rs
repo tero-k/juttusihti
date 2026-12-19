@@ -262,6 +262,10 @@ impl Runner {
             summary: RunSummary { cost: Some(0), ..Default::default() },
         };
         let scope = self.db(|s| s.session_scope(session, &ctx.config))?;
+        // A self-hosted server may have to load the model before its first reply.
+        if ctx.config.provider == juttusihti_core::pricing::Provider::OpenaiCompatible {
+            self.emit(Progress::Note("Waiting for the model to load…".into()));
+        }
         let result = self.execute(&mut ctx, &scope).await;
         let (status, error) = match result {
             Ok(()) => (SessionStatus::Completed, None),

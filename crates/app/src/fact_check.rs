@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use iced::widget::{button, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Task as Cmd};
 use jiff::civil::Date;
+use juttusihti_ai::Control;
 use juttusihti_ai::factcheck::{ArticleForCheck, FactCheckError, FactCheckJob, FactCheckProgress, run_fact_check};
 use juttusihti_ai::sources::Sources;
-use juttusihti_ai::{Client, Control, RetryPolicy};
 use juttusihti_core::ArticleId;
 use juttusihti_core::ai_defaults::{AiDefaults, Tier, recommended};
 use juttusihti_core::factcheck::{
@@ -344,7 +344,7 @@ async fn plan(db: Db, catalog: Catalog, id: ArticleId) -> Result<Box<Plan>, Stri
     // The clickbait check plays no part in a fact check, so its key is not needed.
     let mut credentials = d;
     credentials.clickbait.enabled = false;
-    let ready = ai_setup::readiness(&credentials).await;
+    let ready = ai_setup::readiness(&db, &credentials).await;
     let has_google = blocking(|| matches!(secrets::google_factcheck_key(), Ok(Some(_)))).await?;
     let (article, text, limit) = db
         .call(move |s| -> juttusihti_core::Result<_> {
@@ -394,8 +394,9 @@ async fn check(
     out: &mut iced::futures::channel::mpsc::Sender<Msg>,
 ) -> Result<FactCheck, Stopped> {
     use iced::futures::SinkExt;
-    let endpoint = research::endpoint(provider, billing).await?;
-    let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| Stopped::Failed(e.to_string()))?;
+    research::model_to_send(&job.model).map_err(Stopped::Failed)?;
+    // A fact check never runs on a self-hosted server, so there is none to name.
+    let client = research::client(provider, billing, None, &db).await.map_err(Stopped::Failed)?;
     let key = blocking(secrets::google_factcheck_key).await?.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not read the Google Fact Check key; checking without it");
         None
@@ -732,6 +733,12 @@ mod tests {
         assert_eq!(estimate_line(Billing::ApiKey, &estimate("x", None)), "Cost unknown");
         assert_eq!(limit_line(Billing::ApiKey, 1_000_000), "Limit $1.00 per check");
         assert_eq!(limit_line(Billing::ChatGptPlan, 1_000_000), "Your ChatGPT plan's usage limits apply.");
+    }
+
+    #[test]
+    fn own_server_lines_say_no_charge() {
+        assert_eq!(limit_line(Billing::OwnServer, 1_000_000), "No charge on your own server.");
+        assert_eq!(estimate_line(Billing::OwnServer, &estimate("x", None)), "On your own server, no charge");
     }
 
     fn result(verdicts: &[Verdict]) -> FactCheck {

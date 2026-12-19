@@ -11,7 +11,7 @@ use juttusihti_ai::{Control, Progress};
 use juttusihti_core::ai_defaults::{AiDefaults, task_hint};
 use juttusihti_core::analysis::{AnalysisConfig, Task};
 use juttusihti_core::estimate::{Estimate, unknown_price_note};
-use juttusihti_core::pricing::{Billing, Catalog};
+use juttusihti_core::pricing::{Billing, Catalog, Provider};
 use juttusihti_core::search::SearchQuery;
 
 use crate::ai_setup;
@@ -25,7 +25,8 @@ use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 const QUICK_TASKS: [Task; 5] = [Task::Headlines, Task::Labels, Task::Related, Task::Entities, Task::Summary];
 
 /// The defaults in effect and whether their credentials are set up.
-type Setup = Box<(AiDefaults, Result<(), String>)>;
+/// The defaults, whether their credentials are set up, and the chosen server's name.
+type Setup = Box<(AiDefaults, Result<(), String>, Option<String>)>;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -62,6 +63,7 @@ pub struct State {
     scope_label: String,
     defaults: Option<AiDefaults>,
     ready: Option<Result<(), String>>,
+    server_name: Option<String>,
     tasks: BTreeSet<Task>,
     generation: u64,
     estimate: Option<(AnalysisConfig, Estimate)>,
@@ -82,6 +84,7 @@ impl State {
             scope_label: String::new(),
             defaults: None,
             ready: None,
+            server_name: None,
             tasks: BTreeSet::new(),
             generation: 0,
             estimate: None,
@@ -143,8 +146,10 @@ impl State {
         Cmd::perform(
             async move {
                 let d = ai_setup::defaults(&db).await?;
-                let ready = ai_setup::readiness(&d).await;
-                Ok(Box::new((d, ready)))
+                let ready = ai_setup::readiness(&db, &d).await;
+                let servers = db.call(|s| s.servers()).await?;
+                let name = ai_setup::server_ref(d.server, &servers).map(|s| s.name);
+                Ok(Box::new((d, ready, name)))
             },
             Msg::Loaded,
         )
@@ -162,10 +167,14 @@ impl State {
                 return Cmd::none();
             }
         };
-        let (db, catalog) = (self.db.clone(), self.catalog.clone());
+        let (db, catalog, server) = (self.db.clone(), self.catalog.clone(), d.server);
         Cmd::perform(
             async move {
                 db.call(move |s| -> juttusihti_core::Result<_> {
+                    let mut config = config;
+                    if config.provider == Provider::OpenaiCompatible {
+                        config.server = ai_setup::server_ref(server, &s.servers()?);
+                    }
                     let scope = s.analysis_scope(&config)?;
                     let vocab = s.labels()?.len();
                     let e = juttusihti_core::estimate::estimate(
@@ -186,7 +195,8 @@ impl State {
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
             Msg::Loaded(Ok(b)) => {
-                let (d, ready) = *b;
+                let (d, ready, server_name) = *b;
+                self.server_name = server_name;
                 if self.tasks.is_empty() {
                     self.tasks = d.tasks.clone();
                 }
@@ -244,15 +254,7 @@ impl State {
                     tokens: 0,
                     cost: Some(0),
                 });
-                let stream = run_session(
-                    self.db.shared(),
-                    self.catalog.clone(),
-                    id,
-                    config.provider,
-                    config.billing,
-                    config.check_on_api_credit(),
-                    control,
-                );
+                let stream = run_session(self.db.shared(), self.catalog.clone(), id, config, control);
                 return Cmd::run(stream, Msg::Run);
             }
             Msg::Saved(Err(e)) => self.result = Some((Err(e), None)),
@@ -361,7 +363,7 @@ impl State {
 
         let mut col = column![header, tasks].spacing(SPACE[2]);
         if let Some(d) = &self.defaults {
-            col = col.push(small(format!("Model: {}", ai_setup::describe(d))));
+            col = col.push(small(format!("Model: {}", ai_setup::describe(d, self.server_name.as_deref()))));
         }
         col = col.push(self.view_send());
 

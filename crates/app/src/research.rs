@@ -2,6 +2,7 @@
 //! saving a session for approval. Nothing here contacts an AI provider.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use iced::widget::{Space, button, column, container, pick_list, row, rule, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length, Task as Cmd};
@@ -10,9 +11,11 @@ use juttusihti_ai::{Approval, Control, Progress, RunSummary};
 use juttusihti_core::ai_defaults::PayWith;
 use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task};
 use juttusihti_core::budget::Limits;
-use juttusihti_core::estimate::{Estimate, Scenario, unknown_price_note};
+use juttusihti_core::estimate::{Estimate, Scenario};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 use juttusihti_core::search::SearchQuery;
+use juttusihti_core::servers::{Server, ServerId};
+use juttusihti_core::store::Store;
 use juttusihti_core::{Feed, Folder, Label, SessionStatus};
 
 use crate::db::Db;
@@ -26,6 +29,7 @@ pub struct Lists {
     labels: Vec<Label>,
     sessions: Vec<SessionSummary>,
     defaults: Option<juttusihti_core::ai_defaults::AiDefaults>,
+    servers: Vec<Server>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,8 +224,7 @@ impl State {
         if !self.consent || self.run.is_some() {
             return Cmd::none();
         }
-        let (id, provider, billing) = (detail.id, detail.config.provider, detail.config.billing);
-        let check_on_api_credit = detail.config.check_on_api_credit();
+        let (id, billing) = (detail.id, detail.config.billing);
         let control = Control::default();
         self.run = Some(ActiveRun {
             session: id,
@@ -231,10 +234,7 @@ impl State {
             cost: Some(0),
             billing,
         });
-        Cmd::run(
-            run_session(self.db.shared(), self.catalog.clone(), id, provider, billing, check_on_api_credit, control),
-            Msg::Run,
-        )
+        Cmd::run(run_session(self.db.shared(), self.catalog.clone(), id, &detail.config, control), Msg::Run)
     }
 
     pub fn load(&self) -> Cmd<Msg> {
@@ -249,6 +249,7 @@ impl State {
                         labels: s.labels()?,
                         sessions: s.recent_sessions(20)?,
                         defaults,
+                        servers: s.servers()?,
                     })
                 })
                 .await
@@ -312,7 +313,11 @@ impl State {
             },
             range_label: format!("{} – {}{tz}", show_date(from), show_date(to)),
             provider: self.provider,
-            server: None,
+            server: if self.provider == Provider::OpenaiCompatible {
+                crate::ai_setup::server_ref(defaults.server, self.lists.as_ref().map_or(&[], |l| &l.servers))
+            } else {
+                None
+            },
             billing,
             model: self.model.trim().to_string(),
             depth: self.depth,
@@ -1079,24 +1084,25 @@ pub fn run_session(
     shared: std::sync::Arc<std::sync::Mutex<juttusihti_core::store::Store>>,
     catalog: Catalog,
     id: i64,
-    provider: Provider,
-    billing: Billing,
-    check_on_api_credit: bool,
+    config: &AnalysisConfig,
     control: Control,
-) -> impl iced::futures::Stream<Item = RunEvent> {
+) -> impl iced::futures::Stream<Item = RunEvent> + use<> {
+    let (provider, billing, server) = (config.provider, config.billing, config.server.as_ref().map(|s| s.id));
+    let check_on_api_credit = config.check_on_api_credit();
     iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<RunEvent>| {
         use iced::futures::SinkExt;
-        let endpoint = endpoint(provider, billing).await;
-        let client = |e: Result<juttusihti_ai::Endpoint, String>| {
-            e.and_then(|e| {
-                juttusihti_ai::Client::new(e, juttusihti_ai::RetryPolicy::default()).map_err(|e| e.to_string())
-            })
-        };
+        let client = client(provider, billing, server, &shared).await;
         let check_client = match check_on_api_credit {
-            true => client(api_key_endpoint(Provider::Openai).await).map(Some),
+            true => api_key_endpoint(Provider::Openai)
+                .await
+                .and_then(|e| {
+                    let policy = juttusihti_ai::RetryPolicy::for_provider(e.provider);
+                    juttusihti_ai::Client::new(e, policy).map_err(|e| e.to_string())
+                })
+                .map(Some),
             false => Ok(None),
         };
-        let (client, check_client) = match client(endpoint).and_then(|c| check_client.map(|k| (c, k))) {
+        let (client, check_client) = match client.and_then(|c| check_client.map(|k| (c, k))) {
             Ok(c) => c,
             Err(e) => {
                 let _ = out.send(RunEvent::Finished(Err(e))).await;
@@ -1121,14 +1127,80 @@ pub fn run_session(
     })
 }
 
-/// The endpoint for a run billed with `billing`: the shared ChatGPT plan
-/// session, or the provider's stored API key.
-pub(crate) async fn endpoint(provider: Provider, billing: Billing) -> Result<juttusihti_ai::Endpoint, String> {
+/// A client for a run billed with `billing`: the shared ChatGPT plan session, the provider's
+/// stored API key, or the chosen self-hosted server. It has the retry policy of its provider and, for a self-hosted
+/// server, the server's name for the usage ledger.
+pub(crate) async fn client(
+    provider: Provider,
+    billing: Billing,
+    server: Option<ServerId>,
+    db: &Arc<Mutex<Store>>,
+) -> Result<juttusihti_ai::Client, String> {
+    let (endpoint, name) = resolve(provider, billing, server, db).await?;
+    let policy = juttusihti_ai::RetryPolicy::for_provider(endpoint.provider);
+    juttusihti_ai::Client::new(endpoint, policy).map(|c| c.with_server_name(name)).map_err(|e| e.to_string())
+}
+
+/// The model of a run, which is never empty.
+pub(crate) fn model_to_send(model: &str) -> Result<String, String> {
+    match model.trim() {
+        "" => Err(juttusihti_core::ai_defaults::NO_MODEL.into()),
+        m => Ok(m.to_string()),
+    }
+}
+
+async fn resolve(
+    provider: Provider,
+    billing: Billing,
+    server: Option<ServerId>,
+    db: &Arc<Mutex<Store>>,
+) -> Result<(juttusihti_ai::Endpoint, Option<String>), String> {
+    if provider == Provider::OpenaiCompatible {
+        let db = db.clone();
+        let found = tokio::task::spawn_blocking(move || -> Result<Option<Server>, String> {
+            let store = db.lock().map_err(|_| "database lock poisoned".to_string())?;
+            Ok(store.servers().map_err(|e| e.to_string())?.into_iter().find(|s| Some(s.id) == server))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let key = match found.as_ref() {
+            Some(s) => {
+                let id = s.id;
+                tokio::task::spawn_blocking(move || crate::secrets::get_server_key(id))
+                    .await
+                    .map_err(|e| e.to_string())??
+            }
+            None => None,
+        };
+        let name = found.as_ref().map(|s| s.name.clone());
+        return server_endpoint(found, billing, key).await.map(|e| (e, name));
+    }
     match billing {
         Billing::ChatGptPlan => crate::plan::session().await.map(juttusihti_ai::Endpoint::chatgpt),
         Billing::ApiKey => api_key_endpoint(provider).await,
-        Billing::OwnServer => Err("Your own server is not set up yet.".into()),
+        Billing::OwnServer => Err("Only a self-hosted server can run as your own server.".into()),
     }
+    .map(|e| (e, None))
+}
+
+/// The endpoint of a self-hosted server. Its address is checked again here, as it may
+/// have been saved on another network or resolve somewhere else now.
+async fn server_endpoint(
+    server: Option<Server>,
+    billing: Billing,
+    key: Option<String>,
+) -> Result<juttusihti_ai::Endpoint, String> {
+    let Some(server) = server else {
+        return Err("The server chosen in AI setup no longer exists. Pick one under AI setup.".into());
+    };
+    let reach = juttusihti_ai::server_address::check(&server.base_url).await.map_err(|e| e.to_string())?;
+    if billing == Billing::OwnServer && !reach.home {
+        return Err(format!(
+            "{} is no longer on your home network, so it can't run as a free server. Check its address under AI setup.",
+            server.name
+        ));
+    }
+    Ok(juttusihti_ai::Endpoint::server(server.base_url, key, reach.home))
 }
 
 /// The endpoint for a provider's stored API key.
@@ -1150,8 +1222,6 @@ fn paid_with(c: &AnalysisConfig) -> String {
     }
 }
 
-/// Dollar cost, or the plan for runs charged to a ChatGPT plan. A plan's own
-/// cost is a known zero, so any other cost is a clickbait check on API credit.
 /// The unknown-price note, when an API-key run goes ahead under a token
 /// limit, and the estimate's warnings (minus the plain unknown-price warning
 /// that the note replaces). Without a token limit the warning stays: the
@@ -1162,6 +1232,8 @@ fn estimate_notes<'a>(config: &AnalysisConfig, e: &'a Estimate) -> (Option<Strin
     (note, warnings)
 }
 
+/// Dollar cost, or the plan for runs charged to a ChatGPT plan. A plan's own
+/// cost is a known zero, so any other cost is a clickbait check on API credit.
 pub fn cost_text(billing: Option<Billing>, cost: Option<Micros>) -> String {
     match (billing, cost) {
         (Some(Billing::ChatGptPlan), Some(0)) => "on your ChatGPT plan".into(),
@@ -1213,7 +1285,50 @@ fn iana_hint() -> String {
 
 #[cfg(test)]
 mod tests {
+    use juttusihti_core::servers::Server;
+
     use super::*;
+
+    fn server(url: &str, home: bool) -> Server {
+        Server { id: 1, name: "Spark".into(), base_url: url.into(), home }
+    }
+
+    #[tokio::test]
+    async fn server_endpoint_checks_the_address_again() {
+        let e =
+            server_endpoint(Some(server("http://192.168.1.50:11434", true)), Billing::OwnServer, None).await.unwrap();
+        assert_eq!(e.provider, Provider::OpenaiCompatible);
+        assert_eq!(e.billing(), Billing::OwnServer);
+        // Plain http to a public address is refused even if it was saved as a home address.
+        let err =
+            server_endpoint(Some(server("http://8.8.8.8:11434", true)), Billing::OwnServer, None).await.unwrap_err();
+        assert!(err.contains("https"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn own_server_billing_needs_a_home_address() {
+        let err = server_endpoint(Some(server("https://8.8.8.8", false)), Billing::OwnServer, None).await.unwrap_err();
+        assert_eq!(
+            err,
+            "Spark is no longer on your home network, so it can't run as a free server. Check its address under AI setup."
+        );
+        // Paid as an API key, a public server is fine.
+        let e =
+            server_endpoint(Some(server("https://8.8.8.8", false)), Billing::ApiKey, Some("k".into())).await.unwrap();
+        assert_eq!(e.billing(), Billing::ApiKey);
+    }
+
+    #[tokio::test]
+    async fn missing_server_is_named() {
+        let err = server_endpoint(None, Billing::OwnServer, None).await.unwrap_err();
+        assert_eq!(err, "The server chosen in AI setup no longer exists. Pick one under AI setup.");
+    }
+
+    #[test]
+    fn no_empty_model_is_ever_sent() {
+        assert_eq!(model_to_send("  "), Err(juttusihti_core::ai_defaults::NO_MODEL.to_string()));
+        assert_eq!(model_to_send(" m1 "), Ok("m1".to_string()));
+    }
 
     #[test]
     fn unpriced_run_notes_depend_on_the_token_limit() {
