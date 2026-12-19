@@ -9,6 +9,29 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+### Added
+
+- Mistral as an AI provider, with costs at list price and a clear message when a plan's API
+  allowance is used up.
+- Your own OpenAI-compatible servers (Ollama, llama.cpp, vLLM and others): any number, each with
+  an address and optional key, a Test connection button, and $0 cost for home addresses.
+- Model lists fetched from the providers (kept for a day, with a Refresh button), replacing the
+  fixed lists. Models with an unknown price can be used under a token limit and show their cost
+  as unknown.
+- The usage report has a server column.
+
+### Changed
+
+- Refreshed the recommended models and prices; OpenAI's Quality model is now `gpt-6.2-sol`.
+- Fact check stays limited to models with a known price; it is not available on Mistral or
+  self-hosted servers, which have no web search.
+
+### Security
+
+- Plain `http` is accepted only for home addresses (your network, the computer itself,
+  Tailscale); the address is checked again before each run. Server keys are kept per server in
+  the system's secret store.
+
 ## [0.8.2] - 2026-12-19
 
 Juttusihti now shows its version and tells you, quietly, when a newer one is out. Search words

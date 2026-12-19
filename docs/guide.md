@@ -287,6 +287,11 @@ searches can run slightly over the limit with OpenAI and Gemini. Any article lan
 explanations are in English. Only the latest check per article is kept, and if credit or sign-in
 runs out the check stops without replacing an earlier result.
 
+Fact check needs the provider's web search and a model with a known price, so it is not available
+with Mistral or a self-hosted server; the panel says so. With OpenAI, Anthropic or Gemini, if the
+model you picked has no known price, the check uses the provider's recommended Quality model
+instead.
+
 How the check works in detail (prompts, evidence rules, cost limits, storage and code) is in
 [fact-check.md](fact-check.md).
 
@@ -330,9 +335,10 @@ not pending AI suggestions); it works with or without search text, and **Clear**
 Nothing is sent to an AI provider until you ask.
 
 1. Connect a provider on **AI setup** (the robot icon): sign in with ChatGPT, or add an
-   OpenAI, Anthropic (Claude) or Gemini API key. The screen explains step by step how to get a
-   key. Keys are stored in the system's secret store, never in the database. Set the default
-   provider, Fast/Quality model and per-run spending limits here too.
+   OpenAI, Anthropic (Claude), Gemini or Mistral API key, or add a server of your own (see
+   below). The screen explains step by step how to get a key. Keys are stored in the system's
+   secret store, never in the database. Set the default provider, Fast/Quality model and per-run
+   spending limits here too.
 2. Press **✨** above the article list. It works on what the list shows: a feed, a folder, a
    view or a search.
 3. Pick tasks (clickbait headlines, labels, related stories, people and places, summary), check the
@@ -368,6 +374,41 @@ the rewrites, so the run goes on without the check and sends every headline for 
 credit on
 [OpenAI's billing page](https://platform.openai.com/settings/organization/billing/), then press
 **Resume** under **Custom analysis**: finished work is kept and never paid for twice.
+
+**Mistral.** Add an API key from [console.mistral.ai](https://console.mistral.ai/api-keys). A
+Mistral Pro or Team plan includes a monthly API allowance; when it is used up, Mistral refuses
+requests (HTTP 402) and the run stops with a message saying so, until next month or until
+pay-as-you-go is enabled in the Mistral console. Costs are shown at Mistral's list price, which
+is what an API key pays after any allowance.
+
+**Your own servers.** Under **Your own servers (OpenAI-compatible)** on **AI setup** you can add
+any number of named servers, for example a Spark or AMD AI Max machine at home. Any server that
+offers an OpenAI-compatible API works; Ollama, llama.cpp server and vLLM are known to work. Give
+the server a name and its address (for example `http://192.168.1.50:11434`), add a key if it
+wants one, and press **Test connection**, which lists the models it found. Each server can be
+made the default with **Use as default**, and removing one that is not in use forgets it quietly.
+
+- **Plain `http` is only accepted for home addresses**: your own network (such as 192.168.x.x),
+  the computer itself, and Tailscale (100.64.x.x). For any other address the server must use
+  `https`. The address is checked again before each run.
+- **Cost.** A server at a home address costs $0. A server at a public address has an unknown
+  cost, like any model without a known price.
+- Big local models can be slow, so a request may take up to 15 minutes. Requests go one at a time
+  by default, and "Waiting for the model to load…" shows while the server loads a model.
+- The server's own key is kept in the system's secret store, one per server.
+- Fact check is not available on a server, because there is no web search (see
+  [Fact check](#fact-check)).
+
+**Choosing models.** The model pickers on **AI setup** and in **Custom analysis** list the models
+the provider itself reports, fetched when you open them and kept for a day; **Refresh** fetches
+them again. Models that do not produce text (embeddings, speech, moderation and so on) are left
+out, except on your own servers, which show everything. The list starts with the recommended
+models, then models with a known price, then those whose cost is unknown.
+
+**Models without a known price.** A model whose price Juttusihti does not know can still be
+used, but only with a token limit for the run, since there is no way to turn tokens into money.
+Its cost shows as unknown in the estimate, in the organise views and in the usage report, which
+also has a server column.
 
 ![AI setup](screenshots/ai-setup.png)
 

@@ -109,7 +109,7 @@ marks articles whose latest check found contradicted or misleading claims.
 
 | Recipient | What it receives | When |
 | --- | --- | --- |
-| AI provider (OpenAI, Anthropic or Google Gemini) | The article's title and text, its URL, each claim, and the Wikipedia and Google results for that claim | Every check |
+| AI provider (OpenAI, Anthropic or Google Gemini; not Mistral or a self-hosted server) | The article's title and text, its URL, each claim, and the Wikipedia and Google results for that claim | Every check |
 | The provider's web search | Search queries the model writes | When the model supports search and its price is known |
 | Wikipedia (`<lang>.wikipedia.org` REST search) | A short search phrase per claim | Every check |
 | Google Fact Check Tools (`claims:search`) | A short search phrase per claim, and the user's key | Only when a key is stored |
@@ -469,9 +469,13 @@ newer schema.
   Tools API). Stored in the secret store, with a remove button.
 
 The provider and billing (API key or ChatGPT sign-in) come from the AI defaults. The model is the
-provider's **Quality** tier model: `gpt-6.1-sol` (OpenAI), `claude-sonnet-5-5` (Anthropic) or
+provider's **Quality** tier model: `gpt-6.2-sol` (OpenAI), `claude-sonnet-5-5` (Anthropic) or
 `gemini-3.8-flash` (Gemini), or the explicitly chosen model when the defaults are already on the
-Quality tier ([`fact_check_model`](../crates/app/src/fact_check.rs)).
+Quality tier ([`fact_check_model`](../crates/app/src/fact_check.rs)). A chosen model whose price is
+unknown is replaced by the provider's recommended Quality model, since a check needs a price to
+reserve its worst case. Mistral and self-hosted servers have no web search, so there the check is
+unavailable ("Fact check needs web search, which isn't available with Mistral AI." or, on a
+server, "Fact check needs web search. Web search isn't available on a self-hosted server.") and stays priced-only.
 
 ## Code map
 

@@ -80,7 +80,9 @@ data is one SQLite file you can copy, back up or delete.
 ## AI is optional, and you stay in charge
 
 Juttusihti works fully without AI. If you want it, connect your own provider: sign in with
-ChatGPT, or use an OpenAI, Anthropic or Gemini API key (kept in your system's secret store).
+ChatGPT, or use an OpenAI, Anthropic, Gemini or Mistral API key (kept in your system's secret store),
+or point it at your own OpenAI-compatible server such as Ollama, llama.cpp or vLLM, at home or
+anywhere you can reach.
 
 - **Nothing is sent until you press the button.** Before every run you see what will be sent,
   to whom, and an estimate of the cost.
