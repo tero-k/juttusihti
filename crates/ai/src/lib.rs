@@ -238,12 +238,25 @@ pub enum AiError {
     /// The ChatGPT plan (or this app's weekly cap) is used up for now.
     #[error("ChatGPT plan usage limit reached: {0}")]
     PlanLimit(String),
-    /// The OpenAI API account has no credit left. Retrying cannot help.
-    #[error("the OpenAI API account has no credit left: {0}")]
+    /// The account has no credit (OpenAI) or allowance (Mistral) left; the message says which
+    /// and where to add more. Retrying cannot help.
+    #[error("{0}")]
     NoCredit(String),
     /// The feature is not available with this kind of credential.
     #[error("{0}")]
     Unsupported(&'static str),
+}
+
+/// `message` followed by what to do once more credit is available ("resume", "check again").
+pub(crate) fn then(message: &str, next: &str) -> String {
+    match message.strip_suffix('.') {
+        Some(_) => {
+            let mut chars = next.chars();
+            let upper: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+            format!("{message} {upper}.")
+        }
+        None => format!("{message}, {next}."),
+    }
 }
 
 impl AiError {
@@ -306,11 +319,25 @@ pub struct Client {
     no_json_schema: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Model ids go into URL paths (Gemini); allow only safe characters.
+/// Strict model id check for ids that may go into a URL path (Gemini puts them there); allows
+/// only safe characters.
 pub(crate) fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 128
         && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+}
+
+/// Whether `model` is a valid id for `provider`. Chat Completions providers (Mistral and
+/// self-hosted servers) send the id only in the JSON body, so ids such as `qwen3:14b` (Ollama)
+/// or `meta-llama/Llama-3.1-8B-Instruct` (vLLM) are fine there: any printable text without
+/// whitespace, up to 256 characters. The other providers keep the strict rule.
+pub fn valid_model_for(provider: Provider, model: &str) -> bool {
+    match provider {
+        Provider::Mistral | Provider::OpenaiCompatible => {
+            !model.is_empty() && model.len() <= 256 && model.chars().all(|c| !c.is_whitespace() && !c.is_control())
+        }
+        Provider::Openai | Provider::Anthropic | Provider::Gemini => valid_model(model),
+    }
 }
 
 impl Client {
@@ -351,9 +378,19 @@ impl Client {
         self.endpoint.billing()
     }
 
+    /// A failed request in words for the user. For a self-hosted server, "nothing answered"
+    /// and "model not loaded" replace the raw error ([`server_address::failure_message`]).
+    pub fn describe_error(&self, model: &str, e: &AiError) -> String {
+        match self.endpoint.provider {
+            Provider::OpenaiCompatible => server_address::failure_message(&self.endpoint.base_url, model, e),
+            _ => None,
+        }
+        .unwrap_or_else(|| e.to_string())
+    }
+
     /// Sends a structured-output request, retrying transient failures.
     pub async fn complete(&self, req: &Request) -> Result<Reply, AiError> {
-        if !valid_model(&req.model) {
+        if !valid_model_for(self.endpoint.provider, &req.model) {
             return Err(AiError::InvalidModel);
         }
         use std::sync::atomic::Ordering;
@@ -399,7 +436,7 @@ impl Client {
     /// This sends the request content to the provider: only call it after
     /// the user consented to that.
     pub async fn count_tokens(&self, req: &Request) -> Result<u64, AiError> {
-        if !valid_model(&req.model) {
+        if !valid_model_for(self.endpoint.provider, &req.model) {
             return Err(AiError::InvalidModel);
         }
         if self.billing() == Billing::ChatGptPlan {
@@ -536,7 +573,8 @@ impl Client {
                 && status == StatusCode::TOO_MANY_REQUESTS
                 && providers::is_no_credit(&bytes)
             {
-                return Err((AiError::NoCredit(providers::error_message(&bytes)), None));
+                tracing::info!(message = %providers::error_message(&bytes), "OpenAI API account has no credit");
+                return Err((AiError::NoCredit(NO_CREDIT.into()), None));
             }
             return Err((
                 AiError::Status { status: status.as_u16(), message: providers::error_message(&bytes) },
@@ -561,6 +599,34 @@ mod tests {
         assert!(!valid_model("../../v1/files"));
         assert!(!valid_model("model:generateContent?x"));
         assert!(!valid_model(""));
+    }
+
+    #[test]
+    fn body_only_providers_accept_server_model_ids() {
+        for p in [Provider::OpenaiCompatible, Provider::Mistral] {
+            assert!(valid_model_for(p, "qwen3:14b"));
+            assert!(valid_model_for(p, "meta-llama/Llama-3.1-8B-Instruct"));
+            assert!(valid_model_for(p, "/models/llama.gguf"));
+            assert!(!valid_model_for(p, "two words"));
+            assert!(!valid_model_for(p, "a\nb"));
+            assert!(!valid_model_for(p, ""));
+            assert!(!valid_model_for(p, &"x".repeat(257)));
+        }
+        for p in [Provider::Gemini, Provider::Openai, Provider::Anthropic] {
+            assert!(!valid_model_for(p, "model:generateContent?x"));
+            assert!(!valid_model_for(p, "../x"));
+            assert!(!valid_model_for(p, "qwen3:14b"));
+        }
+    }
+
+    #[test]
+    fn no_credit_messages_say_what_to_do_next() {
+        assert_eq!(
+            then(NO_CREDIT, "then resume"),
+            "Your OpenAI API account has no credit left. Add credit at https://platform.openai.com/settings/organization/billing/, then resume."
+        );
+        assert_eq!(then("Allowance used up.", "then resume"), "Allowance used up. Then resume.");
+        assert_eq!(AiError::NoCredit(MISTRAL_NO_CREDIT.into()).to_string(), MISTRAL_NO_CREDIT);
     }
 
     #[test]

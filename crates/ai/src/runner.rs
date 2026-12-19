@@ -162,9 +162,10 @@ struct InFlight {
     worst_cost: Option<Micros>,
 }
 
-/// A run stopped by an empty OpenAI API account; it resumes after a top-up.
-fn no_credit() -> Stop {
-    Stop::Paused(format!("{}, then resume.", crate::NO_CREDIT))
+/// A run stopped by an empty account (OpenAI credit, Mistral allowance); it resumes after a
+/// top-up. `message` is the error's own text, which names the provider.
+fn no_credit(message: &str) -> Stop {
+    Stop::Paused(crate::then(message, "then resume"))
 }
 
 enum Stop {
@@ -253,13 +254,15 @@ impl Runner {
         self.control.reset();
         self.db(|s| s.set_session_status(session, SessionStatus::Running, None))?;
 
+        let known_cost = price.as_ref().map(|_| 0);
         let mut ctx = Ctx {
             session,
             config,
             price,
             check_price,
             guard,
-            summary: RunSummary { cost: Some(0), ..Default::default() },
+            // An unpriced model's cost is unknown from the start, never $0.
+            summary: RunSummary { cost: known_cost, ..Default::default() },
         };
         let scope = self.db(|s| s.session_scope(session, &ctx.config))?;
         // A self-hosted server may have to load the model before its first reply.
@@ -401,7 +404,7 @@ impl Runner {
                 }
                 match e {
                     // Resumable later; the plan resets on OpenAI's schedule.
-                    AiError::NoCredit(_) => Err(no_credit()),
+                    AiError::NoCredit(m) => Err(no_credit(&m)),
                     AiError::PlanLimit(m) => Err(Stop::Paused(format!(
                         "ChatGPT plan usage limit reached ({m}). Check ChatGPT settings → Usage, then resume."
                     ))),
@@ -411,7 +414,7 @@ impl Runner {
                     AiError::Status { status: 401 | 403, .. } => {
                         Err(Stop::Failed("The provider rejected the API key.".into()))
                     }
-                    other => Err(Stop::Failed(other.to_string())),
+                    other => Err(Stop::Failed(self.client.describe_error(&ctx.config.model, &other))),
                 }
             }
         }
@@ -720,8 +723,8 @@ impl Runner {
                     ctx.summary.headlines.check_errors += 1;
                     tracing::warn!(error = %e, "clickbait check failed");
                     // The rewrite would be refused too: pause, resumable after topping up.
-                    if matches!(e, AiError::NoCredit(_)) && !ctx.config.check_on_api_credit() {
-                        stop.get_or_insert(no_credit());
+                    if let (AiError::NoCredit(m), false) = (&e, ctx.config.check_on_api_credit()) {
+                        stop.get_or_insert(no_credit(m));
                         broken = true;
                         done += 1;
                         continue;

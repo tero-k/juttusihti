@@ -214,7 +214,7 @@ impl AiDefaults {
     /// can be billed as your own server.
     pub fn billing(&self) -> Billing {
         match self.provider {
-            Provider::Openai => self.billing,
+            Provider::Openai if self.billing != Billing::OwnServer => self.billing,
             Provider::OpenaiCompatible if matches!(self.billing, Billing::ApiKey | Billing::OwnServer) => self.billing,
             _ => Billing::ApiKey,
         }
@@ -305,6 +305,11 @@ mod tests {
         let m = AiDefaults { provider: Provider::Mistral, billing: Billing::OwnServer, ..Default::default() };
         assert_eq!(m.billing(), Billing::ApiKey);
         assert!(m.model().is_some());
+        // Switching from a server to OpenAI must not keep the server's free billing.
+        let o = AiDefaults { provider: Provider::Openai, billing: Billing::OwnServer, ..Default::default() };
+        assert_eq!(o.billing(), Billing::ApiKey);
+        let plan = AiDefaults { provider: Provider::Openai, billing: Billing::ChatGptPlan, ..Default::default() };
+        assert_eq!(plan.billing(), Billing::ChatGptPlan);
     }
 
     #[test]

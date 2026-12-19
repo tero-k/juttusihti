@@ -601,7 +601,7 @@ fn is_wikipedia_host(host: &str) -> bool {
 /// A provider failure in words the user can act on.
 fn provider_message(e: &AiError, billing: Billing) -> String {
     match e {
-        AiError::NoCredit(_) => format!("{}, then check again.", crate::NO_CREDIT),
+        AiError::NoCredit(m) => crate::then(m, "then check again"),
         AiError::PlanLimit(m) => format!("ChatGPT plan usage limit reached ({m})."),
         AiError::Status { status: 401 | 403, .. } if billing == Billing::ChatGptPlan => {
             "OpenAI rejected the ChatGPT sign-in; sign in again under AI setup.".into()

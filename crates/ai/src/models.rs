@@ -5,7 +5,7 @@ use std::time::Duration;
 use juttusihti_core::pricing::Provider;
 use serde_json::Value;
 
-use crate::valid_model;
+use crate::valid_model_for;
 
 /// Request timeout for a list request (also used by Test connection).
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,7 +93,7 @@ pub fn parse(provider: Provider, v: &Value) -> (Vec<ModelInfo>, Option<String>) 
         .flatten()
         .filter(|e| is_text_model(provider, e))
         .filter_map(|e| {
-            let id = id_of(provider, e).filter(|id| valid_model(id))?;
+            let id = id_of(provider, e).filter(|id| valid_model_for(provider, id))?;
             let name = match provider {
                 Provider::Anthropic => e["display_name"].as_str(),
                 Provider::Gemini => e["displayName"].as_str(),
@@ -131,6 +131,17 @@ mod tests {
         let (m, next) = parse(Provider::Openai, &v);
         assert_eq!(ids(&m), ["gpt-6-luna", "gpt-6-mini"]);
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn server_list_keeps_ollama_and_hugging_face_ids() {
+        let v = json!({"data": [
+            {"id": "llama3.2:latest"}, {"id": "meta-llama/Llama-3.1-8B-Instruct"}, {"id": "bad id"}, {"id": ""}
+        ]});
+        let (m, _) = parse(Provider::OpenaiCompatible, &v);
+        assert_eq!(ids(&m), ["llama3.2:latest", "meta-llama/Llama-3.1-8B-Instruct"]);
+        let (m, _) = parse(Provider::Mistral, &json!({"data": [{"id": "ft:open-mistral:abc"}]}));
+        assert_eq!(ids(&m), ["ft:open-mistral:abc"]);
     }
 
     #[test]

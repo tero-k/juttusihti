@@ -130,9 +130,77 @@ pub async fn check(base_url: &str) -> Result<Reach, AddressError> {
     })
 }
 
+/// "192.168.1.50:11434" for display; the address itself when it cannot be parsed.
+pub fn host_port(base_url: &str) -> String {
+    match Url::parse(base_url) {
+        Ok(u) => match (u.host(), u.port_or_known_default()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_string(),
+            _ => base_url.to_string(),
+        },
+        Err(_) => base_url.to_string(),
+    }
+}
+
+/// "Nothing answered at …" when a request to the server at `base_url` never got an answer
+/// (not sent, timed out or dropped); `None` for other errors. Shared by Test connection and
+/// runs, so a home server that is off is never reported as a raw HTTP error.
+pub fn unreachable_message(base_url: &str, e: &crate::AiError) -> Option<String> {
+    matches!(e, crate::AiError::NotSent(_) | crate::AiError::Unknown(_)).then(|| {
+        format!("Nothing answered at {}. Is the server running and reachable from this computer?", host_port(base_url))
+    })
+}
+
+/// A failed request to a self-hosted server in plain words, when there is one: nothing
+/// answered, or the server doesn't have `model` loaded (a 404, or a 400 saying the model was
+/// not found). `None` means the error's own text is the best there is.
+pub fn failure_message(base_url: &str, model: &str, e: &crate::AiError) -> Option<String> {
+    if let Some(m) = unreachable_message(base_url, e) {
+        return Some(m);
+    }
+    let not_loaded = match e {
+        crate::AiError::Status { status: 404, .. } => true,
+        crate::AiError::Status { status: 400, message } => {
+            let m = message.to_ascii_lowercase();
+            ["not found", "does not exist", "not loaded", "no such model", "unknown model"]
+                .iter()
+                .any(|k| m.contains(k))
+        }
+        _ => false,
+    };
+    not_loaded.then(|| format!("The server doesn't have {model} loaded."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AiError;
+
+    const BASE: &str = "http://192.168.1.50:11434";
+    const NOTHING: &str =
+        "Nothing answered at 192.168.1.50:11434. Is the server running and reachable from this computer?";
+
+    #[test]
+    fn unreachable_servers_and_missing_models_are_named() {
+        let sent =
+            AiError::NotSent("error sending request for url (http://192.168.1.50:11434/v1/chat/completions)".into());
+        assert_eq!(failure_message(BASE, "qwen3:14b", &sent).as_deref(), Some(NOTHING));
+        let timeout = AiError::Unknown("operation timed out".into());
+        assert_eq!(failure_message(BASE, "qwen3:14b", &timeout).as_deref(), Some(NOTHING));
+        assert_eq!(unreachable_message(BASE, &timeout).as_deref(), Some(NOTHING));
+        let loaded = Some("The server doesn't have qwen3:14b loaded.");
+        let ollama =
+            AiError::Status { status: 404, message: "model \"qwen3:14b\" not found, try pulling it first".into() };
+        assert_eq!(failure_message(BASE, "qwen3:14b", &ollama).as_deref(), loaded);
+        let vllm = AiError::Status { status: 400, message: "The model `qwen3:14b` does not exist.".into() };
+        assert_eq!(failure_message(BASE, "qwen3:14b", &vllm).as_deref(), loaded);
+        let other = AiError::Status { status: 400, message: "bad request".into() };
+        assert_eq!(failure_message(BASE, "qwen3:14b", &other), None);
+        assert_eq!(failure_message(BASE, "m", &AiError::Status { status: 500, message: "x".into() }), None);
+        assert_eq!(unreachable_message(BASE, &ollama), None);
+        assert_eq!(host_port("https://ai.example.com"), "ai.example.com:443");
+        assert_eq!(host_port("http://[fd00::1]:8080"), "[fd00::1]:8080");
+    }
 
     #[test]
     fn normalizes_trailing_v1_and_slash() {

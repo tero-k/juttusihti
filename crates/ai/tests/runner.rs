@@ -24,8 +24,12 @@ use common::{Mock, MockReply, Recorded, mock};
 
 const API_KEY: &str = "test-key-123";
 
-/// Providers with a wire format so far (Mistral and OpenAI-compatible come with Task 4).
-const WIRE_FORMATS: [Provider; 3] = [Provider::Anthropic, Provider::Openai, Provider::Gemini];
+/// Every provider's wire format; Mistral and servers share Chat Completions.
+const WIRE_FORMATS: [Provider; 5] =
+    [Provider::Anthropic, Provider::Openai, Provider::Gemini, Provider::Mistral, Provider::OpenaiCompatible];
+
+/// Providers with their own token counter (Chat Completions has none).
+const COUNTING: [Provider; 3] = [Provider::Anthropic, Provider::Openai, Provider::Gemini];
 
 // ---- provider envelopes --------------------------------------------------------------
 
@@ -36,7 +40,7 @@ fn user_text(provider: Provider, body: &Value) -> String {
         // the only item on a ChatGPT plan (system text is in `instructions`).
         Provider::Openai => body["input"].as_array().and_then(|a| a.last()).and_then(|m| m["content"].as_str()),
         Provider::Gemini => body["contents"][0]["parts"][0]["text"].as_str(),
-        Provider::Mistral | Provider::OpenaiCompatible => unreachable!("no wire format yet"),
+        Provider::Mistral | Provider::OpenaiCompatible => body["messages"][1]["content"].as_str(),
     }
     .unwrap_or_default()
     .to_string()
@@ -64,7 +68,10 @@ fn envelope(provider: Provider, payload: &Value, input: u64, output: u64) -> Val
             "candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}],
             "usageMetadata": {"promptTokenCount": input, "candidatesTokenCount": output, "thoughtsTokenCount": 0}
         }),
-        Provider::Mistral | Provider::OpenaiCompatible => unreachable!("no wire format yet"),
+        Provider::Mistral | Provider::OpenaiCompatible => json!({
+            "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": input, "completion_tokens": output}
+        }),
     }
 }
 
@@ -79,7 +86,9 @@ fn good_model(provider: Provider) -> impl Fn(&Recorded, usize) -> MockReply + Se
             Provider::Anthropic => r.body["output_config"]["format"]["schema"]["properties"].clone(),
             Provider::Openai => r.body["text"]["format"]["schema"]["properties"].clone(),
             Provider::Gemini => r.body["generationConfig"]["responseJsonSchema"]["properties"].clone(),
-            Provider::Mistral | Provider::OpenaiCompatible => unreachable!("no wire format yet"),
+            Provider::Mistral | Provider::OpenaiCompatible => {
+                r.body["response_format"]["json_schema"]["schema"]["properties"].clone()
+            }
         };
         let user = user_text(provider, &r.body);
         let items = articles_in(&user);
@@ -221,13 +230,27 @@ fn ledger_rows(db: &Arc<Mutex<Store>>) -> Vec<(String, Option<i64>)> {
 async fn full_run_on_every_provider() {
     for provider in WIRE_FORMATS {
         let db = seed(3);
-        let cfg = config(provider, &[Task::Labels, Task::Entities, Task::Relevance, Task::Related, Task::Summary]);
+        let mut cfg = config(provider, &[Task::Labels, Task::Entities, Task::Relevance, Task::Related, Task::Summary]);
+        if provider == Provider::OpenaiCompatible {
+            cfg.billing = Billing::OwnServer;
+        }
         let sid = session(&db, &cfg);
         let m = mock(Arc::new(good_model(provider))).await;
-        let summary = runner(&db, provider, &m.base, Control::default()).run(sid, YES).await.unwrap();
+        let run = match provider {
+            // A home server with a key of its own: free, the key still goes in a header.
+            Provider::OpenaiCompatible => {
+                let client = Client::new(Endpoint::server(m.base.clone(), Some(API_KEY.into()), true), fast()).unwrap();
+                Runner::new(db.clone(), client, Catalog::builtin(), Control::default())
+            }
+            _ => runner(&db, provider, &m.base, Control::default()),
+        };
+        let summary = run.run(sid, YES).await.unwrap();
         assert_eq!(summary.final_status, Some(SessionStatus::Completed), "{provider:?}");
         assert_eq!(m.count(), 3, "{provider:?}: extraction, related, summary");
-        assert!(summary.cost.unwrap() > 0, "{provider:?} priced from the catalog");
+        match provider {
+            Provider::OpenaiCompatible => assert_eq!(summary.cost, Some(0), "a home server costs nothing"),
+            _ => assert!(summary.cost.unwrap() > 0, "{provider:?} priced from the catalog"),
+        }
 
         // Requests carry auth in headers, never the body; OpenAI is told not to store.
         for r in m.requests() {
@@ -237,7 +260,7 @@ async fn full_run_on_every_provider() {
                 Provider::Openai => assert_eq!(r.body["store"], false),
                 Provider::Anthropic => assert!(r.headers.contains("anthropic-version: 2026-10-21")),
                 Provider::Gemini => assert!(r.path.starts_with("/v1beta/models/gemini-3.8-flash:generateContent")),
-                Provider::Mistral | Provider::OpenaiCompatible => unreachable!(),
+                Provider::Mistral | Provider::OpenaiCompatible => assert_eq!(r.path, "/v1/chat/completions"),
             }
         }
 
@@ -331,6 +354,7 @@ async fn unknown_price_is_refused_without_acceptance() {
     let r = runner(&db, Provider::Openai, &m.base, Control::default()).run(sid, YES).await.unwrap();
     assert_eq!(r.final_status, Some(SessionStatus::Paused));
     assert_eq!(m.count(), 0);
+    assert_eq!(r.cost, None, "an unpriced run's cost is unknown from the start, never $0");
 
     // Accepting unknown pricing lets it run; cost stays unknown, never zero.
     let mut cfg = cfg.clone();
@@ -564,7 +588,7 @@ async fn preconditions_are_enforced() {
 
 #[tokio::test]
 async fn provider_token_counting() {
-    for provider in WIRE_FORMATS {
+    for provider in COUNTING {
         let m = mock(Arc::new(move |r: &Recorded, _| {
             ok(match provider {
                 Provider::Gemini => {
@@ -1415,6 +1439,23 @@ async fn mistral_402_is_allowance_message() {
 }
 
 #[tokio::test]
+async fn mistral_402_pauses_a_run_with_the_allowance_message() {
+    let db = seed(3);
+    let sid = session(&db, &config(Provider::Mistral, &[Task::Labels]));
+    let m = mock(Arc::new(|_: &Recorded, _| MockReply {
+        status: 402,
+        body: json!({"message": "payment required"}),
+        delay: Duration::ZERO,
+    }))
+    .await;
+    let r = runner(&db, Provider::Mistral, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(r.final_status, Some(SessionStatus::Paused));
+    let reason = r.stop_reason.unwrap();
+    assert!(reason.starts_with("Your Mistral plan's API allowance is used up."), "{reason}");
+    assert!(!reason.contains("OpenAI"), "{reason}");
+}
+
+#[tokio::test]
 async fn list_models_follows_pages() {
     let m = mock(Arc::new(|r, _| {
         if r.path.contains("after_id=m2") {
@@ -1435,6 +1476,37 @@ async fn list_models_follows_pages() {
     assert_eq!(seen.len(), 2);
     assert!(seen[0].headers.starts_with("GET /v1/models?limit=1000 "));
     assert!(seen[0].headers.to_ascii_lowercase().contains("x-api-key: test-key-123"));
+}
+
+#[tokio::test]
+async fn server_model_ids_with_colons_and_slashes_are_sent() {
+    let m = mock(Arc::new(|_: &Recorded, _| chat_ok())).await;
+    let client = Client::new(Endpoint::server(m.base.clone(), None, true), fast()).unwrap();
+    for id in ["qwen3:14b", "meta-llama/Llama-3.1-8B-Instruct", "llama3.2:latest"] {
+        let req = juttusihti_ai::Request { model: id.into(), ..chat_request() };
+        client.complete(&req).await.unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    let seen = m.requests();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].body["model"], "qwen3:14b");
+    assert_eq!(seen[1].body["model"], "meta-llama/Llama-3.1-8B-Instruct");
+    assert!(seen.iter().all(|r| r.path == "/v1/chat/completions"), "the id stays out of the URL");
+}
+
+#[tokio::test]
+async fn gemini_still_rejects_ids_that_would_change_the_url() {
+    let m = mock(Arc::new(|_: &Recorded, _| chat_ok())).await;
+    let client = Client::new(
+        Endpoint { provider: Provider::Gemini, base_url: m.base.clone(), auth: Auth::ApiKey(API_KEY.into()) },
+        fast(),
+    )
+    .unwrap();
+    for id in ["model:generateContent?x", "../x", "org/model"] {
+        let req = juttusihti_ai::Request { model: id.into(), ..chat_request() };
+        assert!(matches!(client.complete(&req).await, Err(AiError::InvalidModel)), "{id}");
+        assert!(matches!(client.count_tokens(&req).await, Err(AiError::InvalidModel)), "{id}");
+    }
+    assert_eq!(m.count(), 0);
 }
 
 // ---- self-hosted servers --------------------------------------------------------------
@@ -1472,6 +1544,62 @@ async fn server_run_notes_model_loading() {
     let loading = "Waiting for the model to load…";
     assert_eq!(notes.first().map(String::as_str), Some(loading));
     assert_eq!(notes.iter().filter(|n| *n == loading).count(), 1, "once per run");
+}
+
+fn server_run(db: &Arc<Mutex<Store>>, base: &str) -> (Runner, i64) {
+    let mut cfg = config(Provider::OpenaiCompatible, &[Task::Labels]);
+    cfg.billing = Billing::OwnServer;
+    cfg.model = "qwen3:14b".into();
+    cfg.parallel_requests = 1;
+    let sid = session(db, &cfg);
+    let client = Client::new(Endpoint::server(base.into(), None, true), fast()).unwrap();
+    (Runner::new(db.clone(), client, Catalog::builtin(), Control::default()), sid)
+}
+
+#[tokio::test]
+async fn an_unreachable_server_is_named_in_plain_words() {
+    let db = seed(2);
+    // A port nothing listens on: bind, note the address, close.
+    let base = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let (runner, sid) = server_run(&db, &base);
+    let r = runner.run(sid, YES).await.unwrap();
+    assert_eq!(r.final_status, Some(SessionStatus::Failed));
+    let reason = r.stop_reason.unwrap();
+    let host = base.trim_start_matches("http://");
+    assert_eq!(reason, format!("Nothing answered at {host}. Is the server running and reachable from this computer?"));
+}
+
+#[tokio::test]
+async fn a_server_without_the_model_says_so() {
+    let db = seed(2);
+    let m = mock(Arc::new(|_: &Recorded, _| MockReply {
+        status: 404,
+        body: json!({"error": {"message": "model \"qwen3:14b\" not found, try pulling it first"}}),
+        delay: Duration::ZERO,
+    }))
+    .await;
+    let (runner, sid) = server_run(&db, &m.base);
+    let r = runner.run(sid, YES).await.unwrap();
+    assert_eq!(r.final_status, Some(SessionStatus::Failed));
+    assert_eq!(r.stop_reason.as_deref(), Some("The server doesn't have qwen3:14b loaded."));
+}
+
+#[test]
+fn only_servers_get_plain_failure_words() {
+    // Categorize, compare and simplify in the app report errors through `describe_error`.
+    let down = AiError::NotSent("error sending request".into());
+    let server = Client::new(Endpoint::server("http://192.168.1.50:11434".into(), None, true), fast()).unwrap();
+    assert_eq!(
+        server.describe_error("qwen3:14b", &down),
+        "Nothing answered at 192.168.1.50:11434. Is the server running and reachable from this computer?"
+    );
+    let missing = AiError::Status { status: 404, message: "not found".into() };
+    assert_eq!(server.describe_error("qwen3:14b", &missing), "The server doesn't have qwen3:14b loaded.");
+    let mistral = Client::new(Endpoint::official(Provider::Mistral, API_KEY.into()), fast()).unwrap();
+    assert_eq!(mistral.describe_error("m", &missing), missing.to_string());
 }
 
 #[tokio::test]
