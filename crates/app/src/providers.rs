@@ -141,7 +141,8 @@ fn is_connected(
 /// A service's status on its Connect row.
 fn service_status(p: Provider, keys: &[(Provider, Result<bool, String>)], signed_in: bool) -> String {
     if p == Provider::Openai && signed_in {
-        return "✓ Signed in with ChatGPT".into();
+        let has_key = keys.iter().any(|(x, k)| *x == p && matches!(k, Ok(true)));
+        return if has_key { "✓ Signed in with ChatGPT · ✓ API key saved" } else { "✓ Signed in with ChatGPT" }.into();
     }
     match keys.iter().find(|(x, _)| *x == p).map(|(_, k)| k) {
         Some(Ok(true)) => "✓ Key saved".into(),
@@ -1150,6 +1151,13 @@ mod tests {
         assert!(is_connected(Provider::Openai, &none, true, None));
         assert!(is_connected(Provider::Openai, &keys(&[(Provider::Openai, Ok(true))]), false, None));
         assert_eq!(service_status(Provider::Openai, &none, true), "✓ Signed in with ChatGPT");
+    }
+
+    #[test]
+    fn openai_shows_a_key_next_to_the_sign_in() {
+        let key = keys(&[(Provider::Openai, Ok(true))]);
+        assert_eq!(service_status(Provider::Openai, &key, true), "✓ Signed in with ChatGPT · ✓ API key saved");
+        assert_eq!(service_status(Provider::Openai, &key, false), "✓ Key saved");
     }
 
     #[test]
