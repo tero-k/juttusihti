@@ -5,7 +5,6 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use chrono::Local;
 use iced::widget::{button, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Task as Cmd};
 use juttusihti_ai::factcheck::{ArticleForCheck, FactCheckError, FactCheckJob, FactCheckProgress, run_fact_check};
@@ -330,7 +329,7 @@ async fn plan(db: Db, catalog: Catalog, id: ArticleId) -> Result<Box<Plan>, Stri
             Ok((s.article(id)?, s.article_text(id)?, s.fact_check_limit()?))
         })
         .await?;
-    let price = catalog.price_for(provider, &model, billing, Local::now().date_naive());
+    let price = catalog.price_for(provider, &model, billing, jiff::ZonedDateTime::now().date());
     let web_search = price.as_ref().is_none_or(|p| p.web_search_per_1k.is_some());
     // Without a search price the check runs without searches: estimate it so.
     let price = price.map(|p| Price { web_search_per_1k: p.web_search_per_1k.or(Some(0)), ..p });

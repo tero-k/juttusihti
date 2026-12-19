@@ -5,7 +5,6 @@
 
 use std::collections::BTreeSet;
 
-use chrono::Local;
 use iced::widget::{button, checkbox, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Task as Cmd};
 use juttusihti_ai::{Control, Progress};
@@ -167,7 +166,7 @@ impl State {
                         &scope,
                         vocab,
                         &catalog,
-                        Local::now().date_naive(),
+                        jiff::ZonedDateTime::now().date(),
                     );
                     Ok(Box::new((config, e)))
                 })

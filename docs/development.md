@@ -274,7 +274,8 @@ tokenizer, or AI-assisted query expansion.
   public opening). Servo does not expose HTTP status codes, so a refusing site shows up as "no
   article text". Released in 0.4.0 (signed on Windows); the Linux packages are built and tested
   in CI but not yet tried on a desktop machine. 0.7.0 moved it to Servo 0.8 and builds patched
-  copies of four crates Servo pins (see crates/browser/vendor/README.md).
+  copies of four crates Servo pins; the next release moves it to Servo 0.9, which needs only three
+  of them (see crates/browser/vendor/README.md).
 - **Fact check**: done. One extraction call picks up to 8 claims and judges four JSN points; one
   call per claim searches with the provider's own web search, Wikipedia and (with a key) Google
   Fact Check Tools, with evidence rules enforced in code. Tried against OpenAI on a ChatGPT plan;

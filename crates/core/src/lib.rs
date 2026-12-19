@@ -61,5 +61,5 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Current UTC time as unix seconds.
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }

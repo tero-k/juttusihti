@@ -4,7 +4,7 @@
 //! arithmetic is exact. A missing price is `None` and stays unknown in every
 //! calculation; it is never treated as free.
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -89,9 +89,9 @@ pub struct Price {
     pub provider: Provider,
     pub model: String,
     pub currency: String,
-    pub valid_from: Option<NaiveDate>,
+    pub valid_from: Option<Date>,
     /// Exclusive.
-    pub valid_until: Option<NaiveDate>,
+    pub valid_until: Option<Date>,
     pub rates: Rates,
     pub long_context: Option<LongContext>,
     /// Multiplier for batch processing in per-mille (500 = 50%), if offered.
@@ -101,7 +101,7 @@ pub struct Price {
     /// Micro-USD per 1000 web searches; `None` when unknown.
     pub web_search_per_1k: Option<Micros>,
     pub source: String,
-    pub verified_on: Option<NaiveDate>,
+    pub verified_on: Option<Date>,
     /// True for user-entered overrides.
     pub manual: bool,
 }
@@ -137,7 +137,7 @@ impl Price {
         Some((searches as u128 * per_1k as u128).div_ceil(1000) as Micros)
     }
 
-    fn valid_on(&self, day: NaiveDate) -> bool {
+    fn valid_on(&self, day: Date) -> bool {
         self.valid_from.is_none_or(|f| day >= f) && self.valid_until.is_none_or(|u| day < u)
     }
 
@@ -225,8 +225,8 @@ struct RawPrice {
     model: String,
     #[serde(default = "usd")]
     currency: String,
-    valid_from: Option<NaiveDate>,
-    valid_until: Option<NaiveDate>,
+    valid_from: Option<Date>,
+    valid_until: Option<Date>,
     input: Option<f64>,
     cached_input: Option<f64>,
     cache_write: Option<f64>,
@@ -237,7 +237,7 @@ struct RawPrice {
     reasoning: bool,
     web_search_per_1k: Option<f64>,
     source: String,
-    verified_on: Option<NaiveDate>,
+    verified_on: Option<Date>,
 }
 
 #[derive(Deserialize)]
@@ -323,14 +323,14 @@ impl Catalog {
 
     /// The price for a model on a given day. Manual overrides win; otherwise
     /// the catalog entry valid on that day.
-    pub fn lookup(&self, provider: Provider, model: &str, day: NaiveDate) -> Option<&Price> {
+    pub fn lookup(&self, provider: Provider, model: &str, day: Date) -> Option<&Price> {
         let matches = |p: &&Price| p.provider == provider && p.model == model && p.valid_on(day);
         self.entries.iter().filter(matches).find(|p| p.manual).or_else(|| self.entries.iter().find(matches))
     }
 
     /// Distinct model ids known for a provider.
     /// The price a run with `billing` is charged at.
-    pub fn price_for(&self, provider: Provider, model: &str, billing: Billing, day: NaiveDate) -> Option<Price> {
+    pub fn price_for(&self, provider: Provider, model: &str, billing: Billing, day: Date) -> Option<Price> {
         match billing {
             Billing::ChatGptPlan if provider == Provider::Openai => Some(Price::chatgpt_plan(model)),
             Billing::ChatGptPlan => None,
@@ -359,7 +359,7 @@ pub fn format_usd(m: Micros) -> String {
 mod tests {
     use super::*;
 
-    fn day(s: &str) -> NaiveDate {
+    fn day(s: &str) -> Date {
         s.parse().unwrap()
     }
 

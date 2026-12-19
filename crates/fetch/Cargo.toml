@@ -12,7 +12,8 @@ reqwest = { version = "0.13", default-features = false, features = ["default-tls
 tokio = { version = "1", features = ["rt", "time", "sync"] }
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+semver = "1"
+jiff.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

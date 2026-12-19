@@ -6,6 +6,7 @@
 //! glue a fetch outcome onto the store.
 
 pub mod tiles;
+pub mod update;
 
 use std::time::Duration;
 

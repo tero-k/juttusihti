@@ -4,7 +4,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use chrono::Utc;
 use futures_util::StreamExt;
 use juttusihti_core::budget::{Guard, Limits, Refusal, Reservation, Totals};
 use juttusihti_core::estimate::approx_tokens;
@@ -92,8 +91,12 @@ pub async fn run_fact_check(
     control: &Control,
     progress: mpsc::UnboundedSender<FactCheckProgress>,
 ) -> Result<FactCheck, FactCheckError> {
-    let Some(price) = catalog.price_for(client.provider(), &job.model, client.billing(), Utc::now().date_naive())
-    else {
+    let Some(price) = catalog.price_for(
+        client.provider(),
+        &job.model,
+        client.billing(),
+        jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+    ) else {
         return Err(FactCheckError::Ai(UNKNOWN_PRICE.into()));
     };
     // Without a search price the limit cannot cover searches: check without them.

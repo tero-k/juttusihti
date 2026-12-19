@@ -345,13 +345,7 @@ fn main() {
     );
     let catalog = Catalog::builtin();
     res.time("Estimate for that scope", || {
-        juttusihti_core::estimate::estimate(
-            &config,
-            &scope,
-            8,
-            &catalog,
-            chrono::NaiveDate::from_ymd_opt(2026, 10, 25).unwrap(),
-        );
+        juttusihti_core::estimate::estimate(&config, &scope, 8, &catalog, jiff::civil::date(2026, 10, 25));
     });
     res.time("Timeline: 30 days (≤2,000 articles)", || {
         store

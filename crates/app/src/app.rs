@@ -42,6 +42,8 @@ const STATUS_BAR_HEIGHT: f32 = 36.0;
 const LIST_HEADER_PAD: f32 = 12.0;
 /// Width of the label filter by the search box, so long label names cannot squeeze the search.
 const LABEL_FILTER_WIDTH: f32 = 200.0;
+/// The search term chips take at most this much of the top bar, then scroll.
+const SEARCH_CHIPS_MAX_WIDTH: f32 = 480.0;
 /// Width of the ⋯ menu above the article list.
 const LIST_MENU_WIDTH: f32 = 280.0;
 /// Width of the right-click menu on the article body.
@@ -59,11 +61,18 @@ const HEADLINE_LINE: f32 = SIZE_BODY * 1.3;
 /// Drops the small ✨ before a rewritten headline onto the headline's text line
 /// (the icon is `SIZE_SMALL`, the headline `SIZE_BODY`).
 const SPARKLE_DROP: f32 = 3.0;
-/// Height of the article picture across the top of the reading pane.
-const HERO_HEIGHT: f32 = 260.0;
-/// How far down the picture the meta line, headline and actions start: they
-/// overlap its lower, faded half.
-const HERO_TEXT_TOP: f32 = HERO_HEIGHT - 130.0;
+/// Least height of the picture strip, so the text over it has room.
+const HERO_MIN_HEIGHT: f32 = 200.0;
+/// Least share of the reading pane's height the picture strip takes.
+const HERO_MIN_SHARE: f32 = 0.3;
+/// Most share of the reading pane's height the picture strip takes.
+const HERO_MAX_SHARE: f32 = 0.45;
+/// How much of the cut from a picture taller than its strip comes off the
+/// top; the rest comes off the bottom, so faces in the upper part stay.
+const HERO_FOCUS_Y: f32 = 0.3;
+/// How far above the picture's bottom edge the meta line, headline and
+/// actions start: they overlap its lower, faded part.
+const HERO_TEXT_OVERLAP: f32 = 130.0;
 /// Shown at the end of a fetched article the site keeps for subscribers.
 pub const PAYWALL_NOTE: &str = "The rest of this article is for subscribers.";
 
@@ -314,6 +323,45 @@ async fn load_preview(db: Db, data_dir: PathBuf, id: ArticleId, mark_read: bool)
     Ok(Box::new(preview))
 }
 
+/// The article picture strip across the top of the reading pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeroLayout {
+    /// Height of the strip, which the picture fills edge to edge.
+    strip: f32,
+    /// The part of the picture (in its pixels) that shows; `None` for all of it.
+    crop: Option<iced::Rectangle<u32>>,
+}
+
+/// Lays out the article picture for the pane's size. The strip is the
+/// picture's own height at the pane's width, kept between [`HERO_MIN_SHARE`]
+/// and [`HERO_MAX_SHARE`] of the pane's height (and at least
+/// [`HERO_MIN_HEIGHT`]), so it grows and shrinks with the window at any
+/// resolution or display scale. The picture always fills the strip; what does
+/// not fit is cut evenly from the sides, or from the top and bottom around
+/// [`HERO_FOCUS_Y`] of the way down.
+fn hero_layout(pane: Size, pic_width: u32, pic_height: u32) -> HeroLayout {
+    let least = (pane.height * HERO_MIN_SHARE).max(HERO_MIN_HEIGHT);
+    let most = (pane.height * HERO_MAX_SHARE).max(least);
+    if pane.width <= 0.0 || pic_width == 0 || pic_height == 0 {
+        return HeroLayout { strip: least, crop: None };
+    }
+    let (pw, ph) = (pic_width as f32, pic_height as f32);
+    let strip = (pane.width * ph / pw).clamp(least, most);
+    let shown_aspect = pane.width / strip;
+    let crop = if pw / ph > shown_aspect {
+        // Wider than the strip: cut the sides evenly.
+        let w = (ph * shown_aspect).round().max(1.0) as u32;
+        iced::Rectangle { x: (pic_width - w.min(pic_width)) / 2, y: 0, width: w, height: pic_height }
+    } else {
+        // Taller than the strip: keep the part around the focus line.
+        let h = (pw / shown_aspect).round().max(1.0) as u32;
+        let spare = pic_height - h.min(pic_height);
+        iced::Rectangle { x: 0, y: (spare as f32 * HERO_FOCUS_Y).round() as u32, width: pic_width, height: h }
+    };
+    let whole = crop.width >= pic_width && crop.height >= pic_height;
+    HeroLayout { strip, crop: (!whole).then_some(crop) }
+}
+
 /// Decodes a cached JPEG to RGBA. A missing or broken file shows no picture.
 fn decode_picture(path: &std::path::Path) -> Option<iced::widget::image::Handle> {
     let bytes = std::fs::read(path).ok()?;
@@ -391,6 +439,8 @@ pub enum Message {
     StateChanged(Result<(), String>),
     SearchInput(String),
     SearchSubmit,
+    /// Removes one search term chip and searches with the rest.
+    RemoveSearchTerm(usize),
     ClearSearch,
     FocusSearch,
     /// Shows only articles with this confirmed label, or any label.
@@ -469,6 +519,16 @@ pub enum Message {
     /// Copy the selected body text to the clipboard.
     CopySelection,
     DismissStatus,
+    /// Checks for a newer release if the check is on and due (see `update_check`).
+    CheckForUpdate,
+    UpdateChecked(Option<crate::update_check::Notice>),
+    /// Opens the release page of the version in the update notice.
+    OpenUpdate,
+    /// Hides the update notice until a newer release comes out.
+    DismissUpdate,
+    UpdateDismissed(Result<(), String>),
+    /// Opens one of the app's own fixed web links (Help → About).
+    OpenLink(&'static str),
 }
 
 pub struct App {
@@ -484,8 +544,10 @@ pub struct App {
     scope: Scope,
     unread_only: bool,
     screen: Screen,
+    /// The text being typed in the search field; applied only on Enter.
     search: String,
-    active_search: String,
+    /// The applied search, one removable chip per term; every term must match.
+    search_terms: Vec<String>,
     /// The label the list is filtered by.
     label_filter: Option<LabelId>,
     /// The group or category the list is narrowed to (the categories sidebar).
@@ -529,6 +591,8 @@ pub struct App {
     quick: crate::quick::State,
     fact_check: crate::fact_check::State,
     settings: crate::settings::State,
+    /// A newer release to mention in the top bar.
+    update_notice: Option<crate::update_check::Notice>,
 }
 
 impl App {
@@ -568,7 +632,7 @@ impl App {
             unread_only: false,
             screen: Screen::Reader,
             search: String::new(),
-            active_search: String::new(),
+            search_terms: Vec::new(),
             label_filter: None,
             category: Selection::All,
             page: Page::first(PAGE_SIZE),
@@ -596,12 +660,16 @@ impl App {
             body_menu: None,
             confirm_unsubscribe: None,
             reports: crate::reports::State::new(analytics.clone()),
+            update_notice: None,
         };
         let task = Task::batch([
             app.categories.load_open().map(Message::Categories),
             app.load_sidebar(),
             app.load_list(),
             app.settings.load().map(Message::Settings),
+            Task::perform(async { tokio::time::sleep(crate::update_check::FIRST_CHECK_DELAY).await }, |()| {
+                Message::CheckForUpdate
+            }),
         ]);
         (app, task)
     }
@@ -644,7 +712,12 @@ impl App {
         } else {
             Subscription::none()
         };
-        Subscription::batch([keys, refresh, organise, pointer])
+        let updates = if self.settings.values.check_updates {
+            iced::time::every(crate::update_check::POLL_INTERVAL).map(|_| Message::CheckForUpdate)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([keys, refresh, organise, pointer, updates])
     }
 
     /// Reloads the feeds, unread counts and labels, and the categories with their counts.
@@ -730,7 +803,13 @@ impl App {
         if let Some(name) = self.label_filter_name() {
             scope = format!("{scope} labelled “{name}”");
         }
-        if self.active_search.is_empty() { scope } else { format!("{scope} matching “{}”", self.active_search) }
+        let search = self.active_search();
+        if search.is_empty() { scope } else { format!("{scope} matching “{search}”") }
+    }
+
+    /// The query text of the search term chips.
+    fn active_search(&self) -> String {
+        juttusihti_core::search::join_terms(&self.search_terms)
     }
 
     fn label_filter_name(&self) -> Option<&str> {
@@ -740,7 +819,7 @@ impl App {
 
     /// Whether search text, a label or a category narrows the list.
     fn is_filtered(&self) -> bool {
-        !self.active_search.is_empty() || self.label_filter.is_some() || self.category != Selection::All
+        !self.search_terms.is_empty() || self.label_filter.is_some() || self.category != Selection::All
     }
 
     /// Replaces the status bar line.
@@ -760,7 +839,7 @@ impl App {
     fn list_query(&self) -> SearchQuery {
         let filter = self.list_filter();
         SearchQuery {
-            text: self.active_search.clone(),
+            text: self.active_search(),
             view: filter.view,
             feed_ids: filter.feed_id.into_iter().collect(),
             folder_ids: filter.folder_id.into_iter().collect(),
@@ -1085,14 +1164,46 @@ impl App {
                 Task::none()
             }
             Message::SearchSubmit => {
-                self.active_search = self.search.trim().to_string();
-                self.page = Page::first(PAGE_SIZE);
+                let new = match juttusihti_core::search::split_terms(&self.search) {
+                    Ok(new) => new,
+                    Err(e) => {
+                        // The text stays in the field to be fixed.
+                        self.show_error(e.to_string());
+                        return Task::none();
+                    }
+                };
+                self.search.clear();
+                let before = self.search_terms.len();
+                for term in new {
+                    if !self.search_terms.contains(&term) {
+                        self.search_terms.push(term);
+                    }
+                }
                 self.screen = Screen::Reader;
+                if self.search_terms.len() == before {
+                    return Task::none();
+                }
+                self.page = Page::first(PAGE_SIZE);
+                self.load_list()
+            }
+            Message::RemoveSearchTerm(i) => {
+                if i >= self.search_terms.len() {
+                    return Task::none();
+                }
+                self.search_terms.remove(i);
+                // Excluded words cannot make a search on their own.
+                if juttusihti_core::search::parse_query(&self.active_search()).is_err() {
+                    self.search_terms.retain(|t| !t.starts_with('-'));
+                    if juttusihti_core::search::parse_query(&self.active_search()).is_err() {
+                        self.search_terms.clear();
+                    }
+                }
+                self.page = Page::first(PAGE_SIZE);
                 self.load_list()
             }
             Message::ClearSearch => {
                 self.search.clear();
-                self.active_search.clear();
+                self.search_terms.clear();
                 self.label_filter = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.load_list()
@@ -1476,7 +1587,16 @@ impl App {
                         }
                         None => Task::none(),
                     },
-                    crate::settings::Msg::Saved(Ok(_)) => Task::batch([self.load_sidebar(), self.load_list()]),
+                    crate::settings::Msg::Saved(Ok((v, _))) => {
+                        // Turning the check off hides the notice; turning it on checks (daily at most).
+                        let update = if v.check_updates {
+                            Task::done(Message::CheckForUpdate)
+                        } else {
+                            self.update_notice = None;
+                            Task::none()
+                        };
+                        Task::batch([self.load_sidebar(), self.load_list(), update])
+                    }
                     _ => Task::none(),
                 };
                 Task::batch([self.settings.update(msg).map(Message::Settings), follow_up])
@@ -1627,7 +1747,37 @@ impl App {
                 self.status_review = None;
                 Task::none()
             }
+            Message::CheckForUpdate => Task::perform(
+                crate::update_check::run(self.db.clone(), juttusihti_fetch::update::LATEST_RELEASE_API),
+                Message::UpdateChecked,
+            ),
+            Message::UpdateChecked(notice) => {
+                self.update_notice = notice;
+                Task::none()
+            }
+            Message::OpenUpdate => {
+                if let Some(n) = &self.update_notice
+                    && let Err(e) = open::that_detached(&n.url)
+                {
+                    self.show_error(format!("Could not open browser: {e}"));
+                }
+                Task::none()
+            }
+            Message::OpenLink(url) => {
+                if let Err(e) = open::that_detached(url) {
+                    self.show_error(format!("Could not open browser: {e}"));
+                }
+                Task::none()
+            }
+            Message::DismissUpdate => match self.update_notice.take() {
+                Some(n) => {
+                    Task::perform(crate::update_check::dismiss(self.db.clone(), n.version), Message::UpdateDismissed)
+                }
+                None => Task::none(),
+            },
+            Message::UpdateDismissed(Ok(())) => Task::none(),
             Message::SidebarLoaded(Err(e))
+            | Message::UpdateDismissed(Err(e))
             | Message::ListLoaded(_, Err(e))
             | Message::PreviewLoaded(Err(e))
             | Message::StateChanged(Err(e))
@@ -1719,7 +1869,7 @@ impl App {
                 reader
                     .push(container(self.view_list()).width(list_width))
                     .push(rule::vertical(1))
-                    .push(container(self.view_preview()).width(Fill))
+                    .push(container(responsive(move |pane| self.view_preview(pane))).width(Fill))
                     .into()
             }
             Screen::Reports => self.reports.view().map(Message::Reports),
@@ -1812,7 +1962,8 @@ impl App {
 
     fn view_top_bar(&self) -> Element<'_, Message> {
         let brand = text("Juttusihti").size(SIZE_TITLE).font(Font { weight: font::Weight::Bold, ..Font::DEFAULT });
-        let search = text_input("Search news…", &self.search)
+        let placeholder = if self.search_terms.is_empty() { "Search news…" } else { "Add search word… (Enter)" };
+        let search = text_input(placeholder, &self.search)
             .style(style::text_input)
             .id(SEARCH_ID)
             .on_input(Message::SearchInput)
@@ -1820,6 +1971,24 @@ impl App {
             .size(SIZE_BODY)
             .padding(SPACE[1])
             .width(Fill);
+        // The applied search, one chip per term, each with its own ×.
+        let terms = (!self.search_terms.is_empty()).then(|| {
+            let chips = row(self.search_terms.iter().enumerate().map(|(i, term)| {
+                let chip = row![
+                    text(term.as_str()).size(SIZE_SMALL),
+                    style::icon_button(Icon::Close, "Remove", SIZE_SMALL, Some(Message::RemoveSearchTerm(i))),
+                ]
+                .spacing(SPACE[0])
+                .align_y(Center);
+                container(chip).padding([2.0, SPACE[1]]).style(style::chip).into()
+            }))
+            .spacing(SPACE[1])
+            .align_y(Center);
+            container(scrollable(chips).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(2.0).scroller_width(2.0),
+            )))
+            .max_width(SEARCH_CHIPS_MAX_WIDTH)
+        });
         let help = tooltip(
             icon(Icon::Help).style(style::faint),
             style::tip("Search: words, \"phrases\", OR, -exclude, prefix*, title:…"),
@@ -1838,7 +2007,7 @@ impl App {
                 .width(LABEL_FILTER_WIDTH)
         });
         // Clear clears the search and the label; the category stays picked in the sidebar.
-        let clear = (!self.active_search.is_empty() || self.label_filter.is_some())
+        let clear = (!self.search_terms.is_empty() || self.label_filter.is_some())
             .then(|| style::quiet_button(None, "Clear", style::quiet, Some(Message::ClearSearch)));
         let refresh_tip =
             if self.refreshing > 0 { format!("Refreshing {}", self.refreshing) } else { "Refresh all feeds".into() };
@@ -1850,6 +2019,28 @@ impl App {
             style::tip(refresh_tip),
             tooltip::Position::Bottom,
         );
+        // A newer release: a quiet pill that opens its release page, with its own ✕.
+        let update = self.update_notice.as_ref().map(|n| {
+            let pill = row![
+                button(text(format!("Update {} available", n.version)).size(SIZE_SMALL))
+                    .padding([0.0, 2.0])
+                    .style(style::icon_active)
+                    .on_press(Message::OpenUpdate),
+                style::icon_button(
+                    Icon::Close,
+                    "Hide until the next version",
+                    SIZE_SMALL,
+                    Some(Message::DismissUpdate)
+                ),
+            ]
+            .spacing(SPACE[0])
+            .align_y(Center);
+            tooltip(
+                container(pill).padding([2.0, SPACE[1]]).style(style::chip),
+                style::tip("Open the release notes and downloads"),
+                tooltip::Position::Bottom,
+            )
+        });
         let settings = tooltip(
             button(icon(Icon::Settings))
                 .padding(SPACE[1])
@@ -1859,9 +2050,13 @@ impl App {
             tooltip::Position::Bottom,
         );
         container(
-            row![brand, search, help]
+            row![brand]
+                .push(terms)
+                .push(search)
+                .push(help)
                 .push(label_filter)
                 .push(clear)
+                .push(update)
                 .push(refresh)
                 .push(settings)
                 .spacing(SPACE[2])
@@ -2186,7 +2381,8 @@ impl App {
             .into()
     }
 
-    fn view_preview(&self) -> Element<'_, Message> {
+    /// The reading pane; `pane` is its size, which sets the picture's height.
+    fn view_preview(&self, pane: Size) -> Element<'_, Message> {
         let Some(p) = &self.preview else {
             return container(
                 column![
@@ -2302,30 +2498,39 @@ impl App {
         let content: Element<'_, Message> = match picture {
             None => column![head, rest].spacing(SPACE[4]).padding(SPACE[4]).max_width(width).into(),
             Some(handle) => {
+                // The picture fills the pane's width; the strip's height scales
+                // with the pane, and the part of the picture that does not fit
+                // is cropped around its upper third, where faces usually are.
+                let (pic_w, pic_h) = match handle {
+                    iced::widget::image::Handle::Rgba { width, height, .. } => (*width, *height),
+                    _ => (0, 0),
+                };
+                let HeroLayout { strip, crop } = hero_layout(pane, pic_w, pic_h);
                 // The text sets the hero's height (at least the picture's), and the
                 // picture and its fade sit under it.
                 let text_over = row![
-                    Space::new().width(0).height(HERO_HEIGHT),
+                    Space::new().width(0).height(strip),
                     container(head)
-                        .padding(Padding { top: HERO_TEXT_TOP, right: SPACE[4], bottom: 0.0, left: SPACE[4] })
+                        .padding(Padding {
+                            top: strip - HERO_TEXT_OVERLAP.min(strip / 2.0),
+                            right: SPACE[4],
+                            bottom: 0.0,
+                            left: SPACE[4],
+                        })
                         .max_width(width),
                 ];
+                let mut picture =
+                    iced::widget::image(handle.clone()).content_fit(ContentFit::Cover).width(Fill).height(strip);
+                if let Some(crop) = crop {
+                    picture = picture.crop(crop);
+                }
                 let hero = stack![]
                     .push(text_over)
-                    .push_under(container(Space::new()).width(Fill).height(HERO_HEIGHT).style(style::hero_fade))
+                    .push_under(container(Space::new()).width(Fill).height(strip).style(style::hero_fade))
                     // The CPU renderer (tiny-skia) ignores an image's own clip
-                    // bounds, so the covered picture would spill below the hero.
+                    // bounds, so the cropped picture would spill below the hero.
                     // A clipping stack draws it in a layer cut to the hero instead.
-                    .push_under(
-                        stack![
-                            Space::new().width(Fill).height(HERO_HEIGHT),
-                            iced::widget::image(handle.clone())
-                                .content_fit(ContentFit::Cover)
-                                .width(Fill)
-                                .height(HERO_HEIGHT),
-                        ]
-                        .clip(true),
-                    )
+                    .push_under(stack![Space::new().width(Fill).height(strip), picture].height(strip).clip(true))
                     .width(Fill);
                 column![hero, container(rest).padding(SPACE[4]).max_width(width)].spacing(0).into()
             }
@@ -3022,9 +3227,9 @@ mod tests {
         assert!(app.list_query().label_ids.is_empty(), "categories are not labels");
         assert!(app.is_filtered());
         // Clear clears the search, not the category.
-        app.active_search = "vaalit".into();
+        app.search_terms = vec!["vaalit".into()];
         let _ = app.update(Message::ClearSearch);
-        assert!(app.active_search.is_empty());
+        assert!(app.search_terms.is_empty());
         assert_eq!(app.category, Selection::Category(c.ai));
     }
 
@@ -3225,14 +3430,61 @@ mod tests {
     }
 
     #[test]
+    fn search_terms_are_chips_that_can_be_removed() {
+        let (mut app, _) = app_with_feed();
+        let search = |app: &mut App, s: &str| {
+            let _ = app.update(Message::SearchInput(s.into()));
+            let _ = app.update(Message::SearchSubmit);
+        };
+        // Typed text is not applied until Enter.
+        let _ = app.update(Message::SearchInput("Macron".into()));
+        assert_eq!(app.list_query().text, "");
+        search(&mut app, "Macron Ranska");
+        assert_eq!(app.search_terms, ["Macron", "Ranska"]);
+        assert_eq!(app.search, "", "Enter empties the field");
+        assert_eq!(app.list_query().text, "Macron Ranska");
+        // Emptying the field leaves the chips as they are.
+        let _ = app.update(Message::SearchInput(String::new()));
+        assert_eq!(app.list_query().text, "Macron Ranska");
+        search(&mut app, "Macron a OR b");
+        assert_eq!(app.search_terms, ["Macron", "Ranska", "Macron a OR b"]);
+        assert_eq!(app.list_query().text, "Macron Ranska (Macron a OR b)");
+        let _ = app.update(Message::RemoveSearchTerm(2));
+        search(&mut app, "macron");
+        search(&mut app, "Ranska");
+        assert_eq!(app.search_terms, ["Macron", "Ranska", "macron"], "the same term is added once");
+        let _ = app.update(Message::RemoveSearchTerm(2));
+        let _ = app.update(Message::RemoveSearchTerm(0));
+        assert_eq!(app.list_query().text, "Ranska");
+        let _ = app.update(Message::RemoveSearchTerm(0));
+        assert_eq!(app.list_query().text, "");
+        assert!(!app.is_filtered());
+    }
+
+    #[test]
+    fn a_bad_search_stays_in_the_field_and_lone_exclusions_go() {
+        let (mut app, _) = app_with_feed();
+        let _ = app.update(Message::SearchInput("\"open".into()));
+        let _ = app.update(Message::SearchSubmit);
+        assert!(app.search_terms.is_empty());
+        assert_eq!(app.search, "\"open");
+        assert!(app.status_error);
+        let _ = app.update(Message::SearchInput("vaalit -kunta".into()));
+        let _ = app.update(Message::SearchSubmit);
+        assert_eq!(app.search_terms, ["vaalit", "-kunta"]);
+        let _ = app.update(Message::RemoveSearchTerm(0));
+        assert!(app.search_terms.is_empty(), "an excluded word alone is no search");
+    }
+
+    #[test]
     fn ai_popover_title_names_the_search() {
         let (mut app, _) = app_with_feed();
         assert_eq!(app.quick_label(), "All feeds");
-        app.active_search = "vaalit".into();
+        app.search_terms = vec!["vaalit".into()];
         assert_eq!(app.quick_label(), "All feeds matching “vaalit”");
         let _ = app.update(Message::SetUnreadOnly(true));
         assert_eq!(app.quick_label(), "Unread in All feeds matching “vaalit”");
-        app.active_search.clear();
+        app.search_terms.clear();
         assert_eq!(app.quick_label(), "Unread in All feeds");
         let _ = app.update(Message::GoPlace(Place::Saved));
         assert_eq!(app.quick_label(), "Saved");
@@ -3279,6 +3531,24 @@ mod tests {
         assert!(!app.settings.values.dark);
         let _ = app.update(Message::Settings(crate::settings::Msg::SetDark(true)));
         assert!(app.settings.values.dark);
+    }
+
+    #[test]
+    fn update_notice_hides_when_dismissed_or_turned_off() {
+        let notice = || crate::update_check::Notice {
+            version: juttusihti_fetch::update::Version::new(99, 0, 0),
+            url: "https://github.com/tero-k/juttusihti/releases/tag/v99.0.0".into(),
+        };
+        let (mut app, _) = app_with_feed();
+        let _ = app.update(Message::UpdateChecked(Some(notice())));
+        assert_eq!(app.update_notice, Some(notice()));
+        let _ = app.update(Message::DismissUpdate);
+        assert_eq!(app.update_notice, None);
+
+        let _ = app.update(Message::UpdateChecked(Some(notice())));
+        let off = crate::settings::Values { check_updates: false, ..Default::default() };
+        let _ = app.update(Message::Settings(crate::settings::Msg::Saved(Ok((off, 0)))));
+        assert_eq!(app.update_notice, None);
     }
 
     #[test]
@@ -3515,6 +3785,35 @@ mod tests {
     }
 
     #[test]
+    fn hero_scales_with_the_pane_and_crops_around_the_upper_part() {
+        use iced::Rectangle;
+        let lay = |w: f32, h: f32, pw: u32, ph: u32| hero_layout(Size::new(w, h), pw, ph);
+        // A 1000 px tall pane: the strip is 300–450 px.
+        // Narrow pane: the strip keeps its least height and the sides are cut evenly.
+        let l = lay(400.0, 1000.0, 1600, 900);
+        assert_eq!(l.strip, 300.0);
+        assert_eq!(l.crop, Some(Rectangle { x: 200, y: 0, width: 1200, height: 900 }));
+        // In between, the strip is the picture's own height and all of it shows.
+        assert_eq!(lay(640.0, 1000.0, 1600, 900), HeroLayout { strip: 360.0, crop: None });
+        // Wide pane: the strip stops at 45 % and the cut is mostly from the bottom.
+        let l = lay(1100.0, 1000.0, 1600, 900);
+        assert_eq!(l.strip, 450.0);
+        let c = l.crop.unwrap();
+        assert_eq!((c.x, c.width, c.height), (0, 1600, 655));
+        assert_eq!(c.y, 74, "30 % of the 245 px cut comes off the top");
+        // The strip follows the pane's height, never under the least height.
+        assert_eq!(lay(1100.0, 600.0, 1600, 900).strip, 270.0);
+        assert_eq!(lay(1100.0, 400.0, 1600, 900).strip, HERO_MIN_HEIGHT);
+        // A tall portrait picture shows its upper part.
+        let c = lay(600.0, 1000.0, 900, 1600).crop.unwrap();
+        assert_eq!((c.x, c.y, c.width, c.height), (0, 278, 900, 675));
+        // Empty sizes keep the least height and crop nothing.
+        for (w, pw, ph) in [(0.0, 1600, 900), (800.0, 0, 900), (800.0, 1600, 0)] {
+            assert_eq!(lay(w, 1000.0, pw, ph), HeroLayout { strip: 300.0, crop: None });
+        }
+    }
+
+    #[test]
     fn cached_jpeg_decodes_and_garbage_shows_no_picture() {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join("1.jpg");
@@ -3667,10 +3966,10 @@ mod tests {
         assert!(!read(&app, b), "an article outside the category stays unread");
         // A search narrows it the same way; with neither, the whole scope is marked.
         select(&mut app, Selection::All);
-        app.active_search = "nothing-matches-this".into();
+        app.search_terms = vec!["nothing-matches-this".into()];
         app.read_scope().apply(&app.db.shared().lock().unwrap()).unwrap();
         assert!(!read(&app, b));
-        app.active_search.clear();
+        app.search_terms.clear();
         app.read_scope().apply(&app.db.shared().lock().unwrap()).unwrap();
         assert!(read(&app, b));
     }

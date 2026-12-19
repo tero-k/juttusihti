@@ -23,7 +23,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
 use juttusihti_core::analysis::{
     AnalysisConfig, ArticleRecord, ClickbaitCheck, PROMPT_VERSION, Scope, Task, cache_key as article_cache_key,
     clickbait_key,
@@ -244,7 +243,7 @@ impl Runner {
             return Err(RunError::NoCheckClient);
         }
         let started = std::time::Instant::now();
-        let today = Utc::now().date_naive();
+        let today = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
         let price = self.catalog.price_for(config.provider, &config.model, config.billing, today);
         let check_price = config
             .clickbait_check()

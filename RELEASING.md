@@ -116,6 +116,10 @@ gh release upload vX.Y.Z (Get-ChildItem dist -File).FullName --clobber
 
 4. Read the notes, edit them on the draft if needed, then press **Publish release**.
 
+Publishing is what running apps see: within a day, those with the update check on show
+"Update X.Y.Z available" in the top bar, linking to this release. Drafts and pre-releases are
+never announced, so publish only when the Windows files are uploaded too.
+
 ## If something goes wrong
 
 - **Wrong commit tagged, nothing published:** delete the draft and the tag, fix, and tag again.

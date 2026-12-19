@@ -143,7 +143,7 @@ pub fn freshness(cache_control: Option<&str>, expires: Option<&str>, now: u64) -
 
 /// Parses an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
 fn httpdate_parse(s: &str) -> Option<u64> {
-    chrono::DateTime::parse_from_rfc2822(s.trim()).ok().map(|d| d.timestamp().max(0) as u64)
+    jiff::fmt::rfc2822::parse(s.trim()).ok().map(|d| d.timestamp().as_second().max(0) as u64)
 }
 
 /// On-disk tile cache: `<dir>/<z>/<x>/<y>.png` plus a `.json` metadata file.
@@ -303,6 +303,13 @@ impl TileClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_http_dates() {
+        assert_eq!(httpdate_parse("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(httpdate_parse(" Sun, 06 Nov 1994 08:49:37 +0200 "), Some(784_104_577));
+        assert_eq!(httpdate_parse("not a date"), None);
+    }
 
     #[test]
     fn mercator_round_trip_and_known_points() {
