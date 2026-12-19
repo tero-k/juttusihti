@@ -292,7 +292,11 @@ How the check works in detail (prompts, evidence rules, cost limits, storage and
 
 ## Searching
 
-Type in the search bar at the top (or press `/`). Search is local full-text search.
+Type in the search bar at the top (or press `/`) and press Enter. Search is local full-text search.
+Each word you search for becomes a chip next to the search field, and articles must match all of
+them. Type more words and press Enter to add chips; click a chip's × to remove it, and the list
+updates straight away. A search that uses `OR`, `NOT` or `NEAR` stays one chip so its meaning does
+not change. Text in the field does nothing until you press Enter.
 The label menu next to it narrows the list to articles with one label (confirmed labels only,
 not pending AI suggestions); it works with or without search text, and **Clear** resets both.
 

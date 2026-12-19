@@ -17,6 +17,9 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ### Changed
 
+- Search words now show as chips next to the search field. Each Enter adds chips, every chip must
+  match, and a chip's × removes it and searches again with the words left. Before, deleting the
+  text left the old search applied until Enter was pressed again.
 - Dates and times now use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543). Dates
   are shown as before. `chrono` remains only as an indirect dependency of DuckDB and Servo.
 - Updated `rusqlite` to 0.44, which bundles SQLite 3.55.0.
