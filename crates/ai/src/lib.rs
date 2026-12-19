@@ -13,6 +13,7 @@ mod chat_completions;
 pub mod chatgpt;
 pub mod decisions;
 pub mod factcheck;
+pub mod models;
 pub mod prompts;
 mod providers;
 pub mod runner;
@@ -402,13 +403,38 @@ impl Client {
         self.post_with_retries(&url, body, Some(timeout)).await
     }
 
+    /// Lists the models this endpoint offers (one attempt per page, 10 s each, so Test
+    /// connection stays quick). ChatGPT plan models come from `chatgpt::plan::models()` instead.
+    pub async fn list_models(&self) -> Result<Vec<models::ModelInfo>, AiError> {
+        if matches!(self.endpoint.auth, Auth::ChatGpt(_)) {
+            return Err(AiError::Unsupported("a ChatGPT plan has a fixed model list"));
+        }
+        let provider = self.endpoint.provider;
+        let base = self.endpoint.base_url.trim_end_matches('/');
+        let mut out: Vec<models::ModelInfo> = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..models::MAX_PAGES {
+            let url = models::page_url(provider, base, token.as_deref());
+            let json = self.send_once(&url, None, Some(models::TIMEOUT)).await.map_err(|(e, _)| e)?;
+            let (page, next) = models::parse(provider, &json);
+            out.extend(page);
+            match next {
+                Some(t) if token.as_deref() != Some(&t) => token = Some(t),
+                _ => break,
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|m| seen.insert(m.id.clone()));
+        Ok(out)
+    }
+
     /// `timeout` overrides the client's for this request.
     async fn post_with_retries(&self, url: &str, body: &Value, timeout: Option<Duration>) -> Result<Value, AiError> {
         let mut attempt = 0;
         let mut reauthorized = false;
         loop {
             attempt += 1;
-            match self.post_once(url, body, timeout).await {
+            match self.send_once(url, Some(body), timeout).await {
                 Ok(v) => return Ok(v),
                 // A plan access token can be revoked or expire early: refresh once.
                 Err((AiError::Status { status: 401, .. }, _))
@@ -431,10 +457,12 @@ impl Client {
         }
     }
 
-    async fn post_once(
+    /// One request: a POST with a JSON body, or a GET when `body` is `None`. Shared by every
+    /// request so auth headers, the size cap and error mapping are the same.
+    async fn send_once(
         &self,
         url: &str,
-        body: &Value,
+        body: Option<&Value>,
         timeout: Option<Duration>,
     ) -> Result<Value, (AiError, Option<Duration>)> {
         let token = match &self.endpoint.auth {
@@ -442,14 +470,20 @@ impl Client {
             Auth::ChatGpt(s) => Some(s.access_token().await.map_err(|e| (AiError::Auth(e), None))?),
             Auth::Server { key, .. } => key.clone().filter(|k| !k.is_empty()),
         };
-        let mut req = self.http.post(url).header(reqwest::header::CONTENT_TYPE, "application/json");
+        let mut req = match body {
+            Some(_) => self.http.post(url).header(reqwest::header::CONTENT_TYPE, "application/json"),
+            None => self.http.get(url),
+        };
         for (k, v) in providers::auth_headers(self.endpoint.provider, token.as_deref()) {
             req = req.header(k, v);
         }
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
-        let mut resp = req.body(body.to_string()).send().await.map_err(|e| {
+        if let Some(b) = body {
+            req = req.body(b.to_string());
+        }
+        let mut resp = req.send().await.map_err(|e| {
             let err = if e.is_connect() || e.is_builder() {
                 AiError::NotSent(e.to_string())
             } else {
@@ -489,7 +523,7 @@ impl Client {
                 retry_after,
             ));
         }
-        if body["stream"] == true {
+        if body.is_some_and(|b| b["stream"] == true) {
             return providers::final_response_from_stream(&bytes).map_err(|e| (e, None));
         }
         serde_json::from_slice(&bytes).map_err(|e| (AiError::Malformed(e.to_string()), None))

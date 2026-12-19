@@ -1412,3 +1412,26 @@ async fn mistral_402_is_allowance_message() {
     }
     assert_eq!(m.count(), 1, "not retried");
 }
+
+#[tokio::test]
+async fn list_models_follows_pages() {
+    let m = mock(Arc::new(|r, _| {
+        if r.path.contains("after_id=m2") {
+            ok(json!({"data": [{"id": "m3", "display_name": "Third"}], "has_more": false, "last_id": "m3"}))
+        } else {
+            ok(json!({"data": [{"id": "m1"}, {"id": "m2"}], "has_more": true, "last_id": "m2"}))
+        }
+    }))
+    .await;
+    let client = Client::new(
+        Endpoint { provider: Provider::Anthropic, base_url: m.base.clone(), auth: Auth::ApiKey(API_KEY.into()) },
+        fast(),
+    )
+    .unwrap();
+    let models = client.list_models().await.unwrap();
+    assert_eq!(models.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["m1", "m2", "m3"]);
+    let seen = m.requests();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].headers.starts_with("GET /v1/models?limit=1000 "));
+    assert!(seen[0].headers.to_ascii_lowercase().contains("x-api-key: test-key-123"));
+}
