@@ -3,9 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
 use iced::widget::{Space, button, column, container, pick_list, row, rule, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length, Task as Cmd};
+use jiff::{ToSpan, ZonedDateTime, civil::Date, tz::TimeZone};
 use juttusihti_ai::{Approval, Control, Progress, RunSummary};
 use juttusihti_core::ai_defaults::PayWith;
 use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task};
@@ -132,28 +132,28 @@ pub struct State {
 
 const DATE_FORMATS: &[&str] = &["%-d.%-m.%Y", "%d.%m.%Y", "%Y-%m-%d"];
 
-fn parse_date(s: &str) -> Option<NaiveDate> {
-    DATE_FORMATS.iter().find_map(|f| NaiveDate::parse_from_str(s.trim(), f).ok())
+fn parse_date(s: &str) -> Option<Date> {
+    DATE_FORMATS.iter().find_map(|f| Date::strptime(f, s.trim()).ok())
 }
 
-fn show_date(d: NaiveDate) -> String {
-    d.format("%-d.%-m.%Y").to_string()
+fn show_date(d: Date) -> String {
+    d.strftime("%-d.%-m.%Y").to_string()
 }
 
 /// Local midnight of `day` as UTC seconds. On a DST gap the first valid
 /// instant is used.
-fn local_midnight(day: NaiveDate) -> Option<i64> {
-    let naive = day.and_hms_opt(0, 0, 0)?;
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&(naive + Duration::hours(1))).earliest())
-        .map(|d| d.timestamp())
+fn local_midnight(day: Date) -> Option<i64> {
+    day.to_zoned_datetime(TimeZone::system()).ok().map(|d| d.timestamp().as_second())
+}
+
+/// Today's date in local time.
+fn local_today() -> Date {
+    ZonedDateTime::now().date()
 }
 
 impl State {
     pub fn new(db: Db) -> Self {
-        let today = Local::now().date_naive();
+        let today = local_today();
         let catalog = Catalog::builtin();
         let provider = Provider::Anthropic;
         let model = catalog.models(provider).into_iter().find(|m| m.contains("haiku")).unwrap_or_default();
@@ -161,7 +161,7 @@ impl State {
             db,
             catalog,
             lists: None,
-            from: show_date(today - Duration::days(29)),
+            from: show_date(today - 29.days()),
             to: show_date(today),
             query: String::new(),
             feeds: BTreeSet::new(),
@@ -266,7 +266,7 @@ impl State {
         }
         // Inclusive end date in the UI, exclusive bound internally.
         let from_ts = local_midnight(from).ok_or("Start date cannot be represented in local time.")?;
-        let to_ts = local_midnight(to + Duration::days(1)).ok_or("End date cannot be represented in local time.")?;
+        let to_ts = local_midnight(to + 1.day()).ok_or("End date cannot be represented in local time.")?;
         if self.model.trim().is_empty() {
             return Err("Choose or enter a model.".into());
         }
@@ -367,7 +367,7 @@ impl State {
                 self.invalidate();
             }
             Msg::QuickRange(days) => {
-                let today = Local::now().date_naive();
+                let today = local_today();
                 self.from = show_date(range_start(days, today));
                 self.to = show_date(today);
                 self.invalidate();
@@ -484,13 +484,8 @@ impl State {
                         db.call(move |s| -> juttusihti_core::Result<Box<(AnalysisConfig, Estimate)>> {
                             let scope = s.analysis_scope(&config)?;
                             let vocab = s.labels()?.len();
-                            let e = juttusihti_core::estimate::estimate(
-                                &config,
-                                &scope,
-                                vocab,
-                                &catalog,
-                                Local::now().date_naive(),
-                            );
+                            let e =
+                                juttusihti_core::estimate::estimate(&config, &scope, vocab, &catalog, local_today());
                             Ok(Box::new((config, e)))
                         })
                         .await
@@ -599,7 +594,7 @@ impl State {
 
     /// The quick range ("7 days", "30 days" or "This month") the dates match, if any.
     fn current_range(&self) -> Option<u32> {
-        let today = Local::now().date_naive();
+        let today = local_today();
         [7, 30, 0]
             .into_iter()
             .find(|&days| self.from == show_date(range_start(days, today)) && self.to == show_date(today))
@@ -1168,8 +1163,8 @@ fn input<'a>(placeholder: &'a str, value: &'a str, on: fn(String) -> Msg) -> ice
 }
 
 /// First day of a quick range ending `today`: the last `days` days, or this month for 0.
-fn range_start(days: u32, today: NaiveDate) -> NaiveDate {
-    if days == 0 { today.with_day(1).unwrap_or(today) } else { today - Duration::days(i64::from(days) - 1) }
+fn range_start(days: u32, today: Date) -> Date {
+    if days == 0 { today.first_of_month() } else { today - (i64::from(days) - 1).days() }
 }
 
 fn toggle(set: &mut BTreeSet<i64>, id: i64, on: bool) {
@@ -1194,7 +1189,7 @@ pub fn thousands(n: u64) -> String {
 
 /// " (UTC+03:00)" style hint for the current local offset.
 fn iana_hint() -> String {
-    format!(" (UTC{})", Local::now().format("%:z"))
+    format!(" (UTC{})", ZonedDateTime::now().strftime("%:z"))
 }
 
 #[cfg(test)]
@@ -1215,9 +1210,9 @@ mod tests {
 
     #[test]
     fn parses_finnish_and_iso_dates() {
-        assert_eq!(parse_date("1.10.2026"), NaiveDate::from_ymd_opt(2026, 10, 1));
-        assert_eq!(parse_date("01.10.2026"), NaiveDate::from_ymd_opt(2026, 10, 1));
-        assert_eq!(parse_date("2026-10-01"), NaiveDate::from_ymd_opt(2026, 10, 1));
+        assert_eq!(parse_date("1.10.2026"), Date::new(2026, 10, 1).ok());
+        assert_eq!(parse_date("01.10.2026"), Date::new(2026, 10, 1).ok());
+        assert_eq!(parse_date("2026-10-01"), Date::new(2026, 10, 1).ok());
         assert_eq!(parse_date("31.2.2026"), None);
     }
 
@@ -1238,9 +1233,9 @@ mod tests {
 
     #[test]
     fn local_midnights_are_a_day_apart_or_dst_adjusted() {
-        let d = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let d = jiff::civil::date(2026, 10, 1);
         let a = local_midnight(d).unwrap();
-        let b = local_midnight(d.succ_opt().unwrap()).unwrap();
+        let b = local_midnight(d.tomorrow().unwrap()).unwrap();
         assert!((b - a - 86_400).abs() <= 3_600);
     }
 }

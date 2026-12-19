@@ -13,7 +13,7 @@ pub fn install(path: PathBuf) {
     std::panic::set_hook(Box::new(move |info| {
         let version = env!("CARGO_PKG_VERSION");
         let backtrace = std::backtrace::Backtrace::force_capture();
-        append(&path, &format!("{} v{version} {info}\n{backtrace}\n", chrono::Utc::now().to_rfc3339()));
+        append(&path, &format!("{} v{version} {info}\n{backtrace}\n", jiff::Timestamp::now()));
         previous(info);
     }));
 }

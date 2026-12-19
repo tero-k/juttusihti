@@ -4,7 +4,6 @@
 //! saved directly (new categories are filed under one of the user's groups,
 //! or Ungrouped when none fits; it never creates groups).
 
-use chrono::Local;
 use iced::widget::{column, row, text};
 use iced::{Center, Element, Fill};
 use juttusihti_ai::categorize_articles::{self, MAX_ARTICLES};
@@ -124,7 +123,7 @@ pub async fn plan(db: Db, catalog: Catalog, filter: ListFilter) -> Result<Box<Pl
             Ok((articles, eligible, s.category_vocabulary()?))
         })
         .await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), Local::now().date_naive());
+    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(Plan::build(&d, articles, eligible, vocabulary, price, ready)))
 }
 

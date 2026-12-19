@@ -236,12 +236,12 @@ impl State {
 }
 
 fn next_midnight() -> i64 {
-    let today = chrono::Local::now().date_naive() + chrono::Duration::days(1);
-    today
-        .and_hms_opt(0, 0, 0)
-        .and_then(|n| n.and_local_timezone(chrono::Local).earliest())
-        .map(|d| d.timestamp())
-        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+    let now = jiff::ZonedDateTime::now();
+    now.date()
+        .tomorrow()
+        .and_then(|d| d.to_zoned_datetime(now.time_zone().clone()))
+        .map(|d| d.timestamp().as_second())
+        .unwrap_or_else(|_| now.timestamp().as_second())
 }
 
 struct TimelineCanvas<'a> {
@@ -384,7 +384,7 @@ impl canvas::Program<Msg> for TimelineCanvas<'_> {
                     Stroke::default().with_color(muted),
                 );
                 frame.fill_text(Text {
-                    content: format::local(t).map(|d| d.format(fmt).to_string()).unwrap_or_default(),
+                    content: format::local(t).map(|d| d.strftime(fmt).to_string()).unwrap_or_default(),
                     position: Point::new(x + 2.0, axis_y + 6.0),
                     color: muted,
                     size: SIZE_SMALL.into(),

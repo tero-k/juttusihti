@@ -10,5 +10,5 @@ publish = false
 [dependencies]
 juttusihti-core = { path = "../core" }
 juttusihti-analytics = { path = "../analytics" }
-chrono.workspace = true
+jiff.workspace = true
 serde_json.workspace = true

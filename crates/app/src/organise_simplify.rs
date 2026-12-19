@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use chrono::Local;
 use iced::widget::{Space, button, checkbox, column, container, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill};
 use juttusihti_ai::simplify;
@@ -126,7 +125,7 @@ pub async fn plan(db: Db, catalog: Catalog, groups: Vec<Option<GroupId>>) -> Res
     d.clickbait.enabled = false;
     let ready = ai_setup::readiness(&d).await;
     let input = db.call(move |s| s.simplify_input(&groups)).await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), Local::now().date_naive());
+    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(SimplifyPlan::build(&d, input, price, ready)))
 }
 

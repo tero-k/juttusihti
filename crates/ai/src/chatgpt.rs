@@ -363,8 +363,13 @@ impl PendingSignIn {
             return Err(AuthError::NotEligible);
         }
         let id_token = t.id_token.as_deref().ok_or_else(|| AuthError::Protocol("no ID token".into()))?;
-        let identity =
-            check_id_token(id_token, &self.servers.auth_base, &client_id, &self.nonce, chrono::Utc::now().timestamp())?;
+        let identity = check_id_token(
+            id_token,
+            &self.servers.auth_base,
+            &client_id,
+            &self.nonce,
+            jiff::Timestamp::now().as_second(),
+        )?;
         if self.registration.subject.as_ref().is_some_and(|s| *s != identity.subject) {
             return Err(AuthError::DifferentAccount);
         }

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{AnalysisConfig, Depth, Scope, Task};
@@ -314,7 +314,7 @@ pub fn estimate(
     scope: &Scope,
     label_vocabulary: usize,
     catalog: &Catalog,
-    today: NaiveDate,
+    today: Date,
 ) -> Estimate {
     let requests = plan(config, scope, label_vocabulary);
     let price = catalog.price_for(config.provider, &config.model, config.billing, today);

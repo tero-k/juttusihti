@@ -50,7 +50,7 @@ iced = { version = "0.14", features = ["tokio", "canvas", "image-without-codecs"
 # PNG for map tiles, JPEG for full article pictures.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "io-util"] }
-chrono.workspace = true
+jiff.workspace = true
 directories = "6"
 url = "2"
 open = "5"
