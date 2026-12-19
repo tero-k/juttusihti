@@ -41,7 +41,7 @@ impl Provider {
 
     /// Whether the provider's API offers web search to this app.
     pub fn supports_web_search(self) -> bool {
-        !matches!(self, Provider::Mistral | Provider::OpenaiCompatible)
+        self != Provider::OpenaiCompatible
     }
 }
 
@@ -443,6 +443,17 @@ mod tests {
     }
 
     #[test]
+    fn mistral_searches_are_offered_at_no_per_call_price() {
+        assert!(Provider::Mistral.supports_web_search());
+        assert!(!Provider::OpenaiCompatible.supports_web_search());
+        let c = Catalog::builtin();
+        for model in ["mistral-small-2603", "mistral-large-4-0"] {
+            let p = c.lookup(Provider::Mistral, model, day("2026-12-19")).unwrap();
+            assert_eq!(p.search_cost(3), Some(0), "{model}");
+        }
+    }
+
+    #[test]
     fn cached_input_without_its_own_price_costs_the_input_price() {
         // Mistral Small 4 lists no cached-input price, yet Mistral reports cached tokens.
         let c = Catalog::builtin();
@@ -527,7 +538,10 @@ mod tests {
     fn catalog_web_search_prices_are_positive_or_absent() {
         let c = Catalog::builtin();
         for p in &c.entries {
-            if let Some(v) = p.web_search_per_1k {
+            // Mistral bills its search results as tokens, with no per-call price.
+            if let Some(v) = p.web_search_per_1k
+                && p.provider != Provider::Mistral
+            {
                 assert!(v > 0, "{}", p.model);
             }
         }

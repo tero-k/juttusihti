@@ -63,7 +63,7 @@ pub fn parse(v: &Value) -> Result<Reply, AiError> {
 /// The answer text: a plain string, or the `text` chunks of a chunked reply. Reasoning models
 /// (Mistral Large 4, Magistral) send their thinking as a separate chunk first; it is not the
 /// answer and is left out.
-fn content_text(content: &Value) -> String {
+pub(crate) fn content_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(chunks) => {

@@ -1546,6 +1546,68 @@ async fn gemini_used_up_quota_is_reported_not_retried() {
     assert_eq!(busy.count(), 2);
 }
 
+fn conversation_ok() -> MockReply {
+    ok(json!({"object": "conversation.response", "outputs": [
+        {"object": "entry", "type": "tool.execution", "name": "web_search",
+         "info": {"result": "{\"r1\": {\"url\": \"https://news.err.ee/1\", \"title\": \"ERR\"}}"}},
+        {"object": "entry", "type": "message.output", "content": "{\"a\":1}"}
+    ], "usage": {"prompt_tokens": 5, "completion_tokens": 2, "connector_tokens": 100, "connectors": {"web_search": 1}}}))
+}
+
+#[tokio::test]
+async fn mistral_fact_check_search_uses_conversations() {
+    let mistral = |base: &str| {
+        Client::new(
+            Endpoint { provider: Provider::Mistral, base_url: base.into(), auth: Auth::ApiKey(API_KEY.into()) },
+            fast(),
+        )
+        .unwrap()
+    };
+    let searching = juttusihti_ai::Request {
+        web_search: Some(juttusihti_ai::WebSearch { max_uses: 3, low_context: true }),
+        ..chat_request()
+    };
+    // Large 4 turns down "no thinking": the retry asks for "low", inside completion_args.
+    let m = mock(Arc::new(|r: &Recorded, _| {
+        if r.body["completion_args"]["reasoning_effort"] == "none" {
+            MockReply {
+                status: 400,
+                body: json!({"message": "reasoning_effort none is not supported for this model"}),
+                delay: Duration::ZERO,
+            }
+        } else {
+            conversation_ok()
+        }
+    }))
+    .await;
+    let client = mistral(&m.base);
+    let reply = client.complete(&searching).await.unwrap();
+    assert_eq!(reply.web.searches, 1);
+    assert_eq!(reply.web.sources[0].url, "https://news.err.ee/1");
+    assert_eq!(reply.usage.input, 105);
+    let seen = m.requests();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|r| r.path == "/v1/conversations" && r.body["store"] == false));
+    assert_eq!(seen[1].body["completion_args"]["reasoning_effort"], "low");
+    assert!(seen[1].body.get("reasoning_effort").is_none());
+    assert!(seen[0].headers.to_lowercase().contains(&API_KEY.to_lowercase()));
+
+    // A json_schema rejection is reported, never retried without the search on Chat Completions.
+    let strict = mock(Arc::new(|_: &Recorded, _| MockReply {
+        status: 400,
+        body: json!({"message": "response_format json_schema is not supported"}),
+        delay: Duration::ZERO,
+    }))
+    .await;
+    assert!(mistral(&strict.base).complete(&searching).await.is_err());
+    assert!(strict.requests().iter().all(|r| r.path == "/v1/conversations"));
+
+    // Without a search, Mistral stays on Chat Completions.
+    let chat = mock(Arc::new(|_: &Recorded, _| chat_ok())).await;
+    mistral(&chat.base).complete(&chat_request()).await.unwrap();
+    assert_eq!(chat.requests()[0].path, "/v1/chat/completions");
+}
+
 #[tokio::test]
 async fn mistral_402_is_allowance_message() {
     let m = mock(Arc::new(|_: &Recorded, _| MockReply {

@@ -11,6 +11,7 @@ pub mod categorize;
 pub mod categorize_articles;
 mod chat_completions;
 pub mod chatgpt;
+mod conversations;
 pub mod decisions;
 pub mod factcheck;
 pub mod models;
@@ -43,11 +44,13 @@ pub(crate) const GEMINI_NO_QUOTA: &str = "Google says your Gemini API key's quot
 /// Mistral reasoning levels tried in order, least thinking first; past the end the field is left out.
 const MISTRAL_EFFORTS: [&str; 2] = ["none", "low"];
 
+/// Sets the effort on a Chat Completions body, or in `completion_args` on a Conversations body.
 fn set_mistral_effort(body: &mut Value, level: usize) {
+    let target = if body.get("inputs").is_some() { &mut body["completion_args"] } else { body };
     match MISTRAL_EFFORTS.get(level) {
-        Some(effort) => body["reasoning_effort"] = Value::from(*effort),
+        Some(effort) => target["reasoning_effort"] = Value::from(*effort),
         None => {
-            if let Some(o) = body.as_object_mut() {
+            if let Some(o) = target.as_object_mut() {
                 o.remove("reasoning_effort");
             }
         }
@@ -418,7 +421,9 @@ impl Client {
         if self.no_reasoning_effort.load(Ordering::Relaxed) {
             providers::strip_effort(&mut body);
         }
-        let chat = matches!(self.endpoint.provider, Provider::Mistral | Provider::OpenaiCompatible);
+        // Chat Completions only: a Mistral search goes to the Conversations API, which has no
+        // JSON-object fallback without losing the search.
+        let chat = url.ends_with("/v1/chat/completions");
         if chat && self.no_json_schema.load(Ordering::Relaxed) {
             body = chat_completions::body(req, false);
         }

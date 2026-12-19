@@ -13,7 +13,7 @@
 use juttusihti_core::pricing::{Provider, Usage};
 use serde_json::{Value, json};
 
-use crate::chat_completions;
+use crate::{chat_completions, conversations};
 
 use crate::{AiError, Auth, Endpoint, Outcome, Reply, Request, WebEvidence, WebSearch, WebSource};
 
@@ -122,7 +122,7 @@ pub fn has_effort(body: &Value) -> bool {
 fn add_search(e: &Endpoint, body: &mut Value, search: WebSearch) {
     let max_uses = search.max_uses;
     match e.provider {
-        // No web search on these yet (`Provider::supports_web_search`).
+        // Mistral's search tool is part of the Conversations body; servers have none.
         Provider::Mistral | Provider::OpenaiCompatible => {}
         Provider::Anthropic => {
             body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search", "max_uses": max_uses}]);
@@ -182,6 +182,10 @@ fn completion_body(e: &Endpoint, req: &Request) -> (String, Value) {
             }),
         ),
         Provider::Gemini => (format!("{}/v1beta/models/{}:generateContent", base(e), req.model), gemini_request(req)),
+        // Mistral's web search is only on the Conversations API.
+        Provider::Mistral if req.web_search.is_some() => {
+            (format!("{}/v1/conversations", base(e)), conversations::body(req))
+        }
         Provider::Mistral | Provider::OpenaiCompatible => {
             (format!("{}/v1/chat/completions", base(e)), chat_completions::body(req, true))
         }
@@ -455,6 +459,7 @@ fn gemini_web(cand: &Value) -> WebEvidence {
 
 pub fn parse_completion(provider: Provider, v: &Value) -> Result<Reply, AiError> {
     match provider {
+        Provider::Mistral if v["object"] == "conversation.response" => conversations::parse(v),
         Provider::Mistral | Provider::OpenaiCompatible => chat_completions::parse(v),
         Provider::Anthropic => {
             let usage = &v["usage"];
