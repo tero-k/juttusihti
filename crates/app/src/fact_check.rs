@@ -71,6 +71,17 @@ fn unavailable(d: &AiDefaults, catalog: &Catalog, day: Date) -> String {
     }
 }
 
+/// Why the cost is only an estimate, for a provider with no published search price.
+fn search_price_note(p: Provider) -> Option<&'static str> {
+    match p {
+        Provider::Mistral => Some(
+            "Mistral doesn't publish a price for web search. Its search results are counted as input tokens \
+             (about 6,000 per search), so the cost is an estimate.",
+        ),
+        _ => None,
+    }
+}
+
 /// What a check would send and cost, worked out when the panel opens.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -309,10 +320,13 @@ impl State {
             small(estimate_line(p.billing, &p.estimate)),
         ]
         .spacing(SPACE[1]);
+        if let Some(note) = search_price_note(p.provider) {
+            col = col.push(small(note.into()));
+        }
         if !p.web_search {
             col = col
                 .push(small("This model has no known web search price, so the check runs without web search.".into()));
-        } else if matches!(p.provider, Provider::Openai | Provider::Gemini) {
+        } else if matches!(p.provider, Provider::Openai | Provider::Gemini | Provider::Mistral) {
             col = col.push(small("Web searches can run slightly over the limit.".into()));
         }
         col = col.push(style::note(limit_line(p.billing, p.limit)));
@@ -648,14 +662,30 @@ mod tests {
     }
 
     #[test]
-    fn fact_check_unavailable_for_mistral_and_servers() {
+    fn mistral_checks_with_an_estimated_search_cost() {
+        let c = Catalog::builtin();
+        let d = AiDefaults { provider: Provider::Mistral, ..Default::default() };
+        assert_eq!(fact_check_model(&d, &c, day()).as_deref(), Some("mistral-small-2603"));
+        assert_eq!(
+            search_price_note(Provider::Mistral),
+            Some(
+                "Mistral doesn't publish a price for web search. Its search results are counted as input tokens \
+                 (about 6,000 per search), so the cost is an estimate."
+            )
+        );
+        for p in [Provider::Openai, Provider::Anthropic, Provider::Gemini] {
+            assert_eq!(search_price_note(p), None);
+        }
+    }
+
+    #[test]
+    fn fact_check_unavailable_on_servers() {
         let c = Catalog::builtin();
         let note = |provider| {
             let d = AiDefaults { provider, model: Some("m".into()), ..Default::default() };
             assert_eq!(fact_check_model(&d, &c, day()), None);
             unavailable(&d, &c, day())
         };
-        assert_eq!(note(Provider::Mistral), "Fact check needs web search, which isn't available with Mistral AI.");
         assert_eq!(
             note(Provider::OpenaiCompatible),
             "Fact check needs web search. Web search isn't available on a self-hosted server."

@@ -19,12 +19,14 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   fixed lists. Models with an unknown price can be used under a token limit and show their cost
   as unknown.
 - The usage report has a server column.
+- Fact check on Mistral, with Mistral's web search. Mistral publishes no search price, so the
+  cost is an estimate and the panel says so.
 
 ### Changed
 
 - Refreshed the recommended models and prices; OpenAI's Quality model is now `gpt-6.2-sol`.
-- Fact check stays limited to models with a known price; it is not available on Mistral or
-  self-hosted servers, which have no web search.
+- Fact check stays limited to models with a known price, and is not available on self-hosted
+  servers, which have no web search.
 
 ### Security
 

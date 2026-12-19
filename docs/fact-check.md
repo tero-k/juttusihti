@@ -109,7 +109,7 @@ marks articles whose latest check found contradicted or misleading claims.
 
 | Recipient | What it receives | When |
 | --- | --- | --- |
-| AI provider (OpenAI, Anthropic or Google Gemini; not Mistral or a self-hosted server) | The article's title and text, its URL, each claim, and the Wikipedia and Google results for that claim | Every check |
+| AI provider (OpenAI, Anthropic, Google Gemini or Mistral; not a self-hosted server) | The article's title and text, its URL, each claim, and the Wikipedia and Google results for that claim | Every check |
 | The provider's web search | Search queries the model writes | When the model supports search and its price is known |
 | Wikipedia (`<lang>.wikipedia.org` REST search) | A short search phrase per claim | Every check |
 | Google Fact Check Tools (`claims:search`) | A short search phrase per claim, and the user's key | Only when a key is stored |
@@ -469,13 +469,21 @@ newer schema.
   Tools API). Stored in the secret store, with a remove button.
 
 The provider and billing (API key or ChatGPT sign-in) come from the AI defaults. The model is the
-provider's **Quality** tier model: `gpt-6.2-sol` (OpenAI), `claude-sonnet-5-5` (Anthropic) or
-`gemini-3.8-flash` (Gemini), or the explicitly chosen model when the defaults are already on the
+provider's **Quality** tier model: `gpt-6.2-sol` (OpenAI), `claude-sonnet-5-5` (Anthropic),
+`gemini-3.8-flash` (Gemini) or `mistral-small-2603` (Mistral), or the explicitly chosen model when the defaults are already on the
 Quality tier ([`fact_check_model`](../crates/app/src/fact_check.rs)). A chosen model whose price is
 unknown is replaced by the provider's recommended Quality model, since a check needs a price to
-reserve its worst case. Mistral and self-hosted servers have no web search, so there the check is
-unavailable ("Fact check needs web search, which isn't available with Mistral AI." or, on a
-server, "Fact check needs web search. Web search isn't available on a self-hosted server.") and stays priced-only.
+reserve its worst case. Self-hosted servers have no web search, so there the check is unavailable
+("Fact check needs web search. Web search isn't available on a self-hosted server.").
+
+On Mistral, claim checks that search go to the Conversations API (`/v1/conversations`, in
+[`conversations.rs`](../crates/ai/src/conversations.rs)) with `store: false`, because Mistral's
+`web_search` tool is not available on Chat Completions; extraction stays on Chat Completions. The
+searched pages come from the reply's `tool.execution` entries, and the result ids the model cites
+under the strict schema are replaced with their URLs before the usual source rules apply.
+Mistral publishes no search price: the catalog prices a search at $0 per call and the reply's
+`connector_tokens` are counted as input tokens, so the cost is an estimate (the panel says so).
+Mistral cannot cap searches per request, so a call may exceed its reservation, as with Gemini.
 
 ## Code map
 

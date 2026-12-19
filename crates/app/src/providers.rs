@@ -839,7 +839,6 @@ fn model_picker<'a>(choices: Vec<ModelChoice>, selected: Option<&str>, on: fn(Mo
 fn no_web_search(p: Provider) -> Option<&'static str> {
     match p {
         Provider::OpenaiCompatible => Some("Web search isn't available on a self-hosted server, so fact check is off."),
-        Provider::Mistral => Some("Web search isn't available with Mistral AI, so fact check is off."),
         _ => None,
     }
 }
@@ -969,6 +968,12 @@ mod tests {
         assert_eq!(d.billing, Billing::ApiKey);
         assert_eq!(d.billing(), Billing::ApiKey);
         assert_eq!(d.parallel_requests, AiDefaults::default().parallel_requests);
+    }
+
+    #[test]
+    fn only_servers_have_fact_check_off() {
+        assert_eq!(no_web_search(Provider::Mistral), None);
+        assert!(no_web_search(Provider::OpenaiCompatible).is_some());
     }
 
     #[test]

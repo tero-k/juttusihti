@@ -283,14 +283,19 @@ Fact Check Tools API key (free from Google Cloud), kept in the system's secret s
 sets aside the most it could cost before it starts; if a check reaches the limit, the remaining
 claims are marked Not checked, so raise the limit to check more. On a ChatGPT plan the limit does
 not apply (a plan check costs no money) and the plan's own usage limits apply instead. Web
-searches can run slightly over the limit with OpenAI and Gemini. Any article language works;
+searches can run slightly over the limit with OpenAI, Gemini and Mistral. Any article language works;
 explanations are in English. Only the latest check per article is kept, and if credit or sign-in
 runs out the check stops without replacing an earlier result.
 
 Fact check needs the provider's web search and a model with a known price, so it is not available
-with Mistral or a self-hosted server; the panel says so. With OpenAI, Anthropic or Gemini, if the
-model you picked has no known price, the check uses the provider's recommended Quality model
-instead.
+on a self-hosted server; the panel says so. If the model you picked has no known price, the check
+uses the provider's recommended Quality model instead.
+
+On Mistral, fact check uses Mistral's web search through its Conversations API. Mistral publishes
+no price for web search, so its search results (about 6,000 tokens per search) are counted at the
+model's input price and the cost shown is an estimate; the panel says so. These requests ask
+Mistral not to store the conversation (`store: false`); Mistral's zero data retention option does
+not cover the Conversations API.
 
 How the check works in detail (prompts, evidence rules, cost limits, storage and code) is in
 [fact-check.md](fact-check.md).
