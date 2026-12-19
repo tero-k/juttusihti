@@ -59,11 +59,18 @@ const HEADLINE_LINE: f32 = SIZE_BODY * 1.3;
 /// Drops the small ✨ before a rewritten headline onto the headline's text line
 /// (the icon is `SIZE_SMALL`, the headline `SIZE_BODY`).
 const SPARKLE_DROP: f32 = 3.0;
-/// Height of the article picture across the top of the reading pane.
-const HERO_HEIGHT: f32 = 260.0;
-/// How far down the picture the meta line, headline and actions start: they
-/// overlap its lower, faded half.
-const HERO_TEXT_TOP: f32 = HERO_HEIGHT - 130.0;
+/// Least height of the picture strip, so the text over it has room.
+const HERO_MIN_HEIGHT: f32 = 200.0;
+/// Least share of the reading pane's height the picture strip takes.
+const HERO_MIN_SHARE: f32 = 0.3;
+/// Most share of the reading pane's height the picture strip takes.
+const HERO_MAX_SHARE: f32 = 0.45;
+/// How much of the cut from a picture taller than its strip comes off the
+/// top; the rest comes off the bottom, so faces in the upper part stay.
+const HERO_FOCUS_Y: f32 = 0.3;
+/// How far above the picture's bottom edge the meta line, headline and
+/// actions start: they overlap its lower, faded part.
+const HERO_TEXT_OVERLAP: f32 = 130.0;
 /// Shown at the end of a fetched article the site keeps for subscribers.
 pub const PAYWALL_NOTE: &str = "The rest of this article is for subscribers.";
 
@@ -312,6 +319,45 @@ async fn load_preview(db: Db, data_dir: PathBuf, id: ArticleId, mark_read: bool)
         preview.picture = tokio::task::spawn_blocking(move || decode_picture(&path)).await.ok().flatten();
     }
     Ok(Box::new(preview))
+}
+
+/// The article picture strip across the top of the reading pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeroLayout {
+    /// Height of the strip, which the picture fills edge to edge.
+    strip: f32,
+    /// The part of the picture (in its pixels) that shows; `None` for all of it.
+    crop: Option<iced::Rectangle<u32>>,
+}
+
+/// Lays out the article picture for the pane's size. The strip is the
+/// picture's own height at the pane's width, kept between [`HERO_MIN_SHARE`]
+/// and [`HERO_MAX_SHARE`] of the pane's height (and at least
+/// [`HERO_MIN_HEIGHT`]), so it grows and shrinks with the window at any
+/// resolution or display scale. The picture always fills the strip; what does
+/// not fit is cut evenly from the sides, or from the top and bottom around
+/// [`HERO_FOCUS_Y`] of the way down.
+fn hero_layout(pane: Size, pic_width: u32, pic_height: u32) -> HeroLayout {
+    let least = (pane.height * HERO_MIN_SHARE).max(HERO_MIN_HEIGHT);
+    let most = (pane.height * HERO_MAX_SHARE).max(least);
+    if pane.width <= 0.0 || pic_width == 0 || pic_height == 0 {
+        return HeroLayout { strip: least, crop: None };
+    }
+    let (pw, ph) = (pic_width as f32, pic_height as f32);
+    let strip = (pane.width * ph / pw).clamp(least, most);
+    let shown_aspect = pane.width / strip;
+    let crop = if pw / ph > shown_aspect {
+        // Wider than the strip: cut the sides evenly.
+        let w = (ph * shown_aspect).round().max(1.0) as u32;
+        iced::Rectangle { x: (pic_width - w.min(pic_width)) / 2, y: 0, width: w, height: pic_height }
+    } else {
+        // Taller than the strip: keep the part around the focus line.
+        let h = (pw / shown_aspect).round().max(1.0) as u32;
+        let spare = pic_height - h.min(pic_height);
+        iced::Rectangle { x: 0, y: (spare as f32 * HERO_FOCUS_Y).round() as u32, width: pic_width, height: h }
+    };
+    let whole = crop.width >= pic_width && crop.height >= pic_height;
+    HeroLayout { strip, crop: (!whole).then_some(crop) }
 }
 
 /// Decodes a cached JPEG to RGBA. A missing or broken file shows no picture.
@@ -1719,7 +1765,7 @@ impl App {
                 reader
                     .push(container(self.view_list()).width(list_width))
                     .push(rule::vertical(1))
-                    .push(container(self.view_preview()).width(Fill))
+                    .push(container(responsive(move |pane| self.view_preview(pane))).width(Fill))
                     .into()
             }
             Screen::Reports => self.reports.view().map(Message::Reports),
@@ -2186,7 +2232,8 @@ impl App {
             .into()
     }
 
-    fn view_preview(&self) -> Element<'_, Message> {
+    /// The reading pane; `pane` is its size, which sets the picture's height.
+    fn view_preview(&self, pane: Size) -> Element<'_, Message> {
         let Some(p) = &self.preview else {
             return container(
                 column![
@@ -2302,30 +2349,39 @@ impl App {
         let content: Element<'_, Message> = match picture {
             None => column![head, rest].spacing(SPACE[4]).padding(SPACE[4]).max_width(width).into(),
             Some(handle) => {
+                // The picture fills the pane's width; the strip's height scales
+                // with the pane, and the part of the picture that does not fit
+                // is cropped around its upper third, where faces usually are.
+                let (pic_w, pic_h) = match handle {
+                    iced::widget::image::Handle::Rgba { width, height, .. } => (*width, *height),
+                    _ => (0, 0),
+                };
+                let HeroLayout { strip, crop } = hero_layout(pane, pic_w, pic_h);
                 // The text sets the hero's height (at least the picture's), and the
                 // picture and its fade sit under it.
                 let text_over = row![
-                    Space::new().width(0).height(HERO_HEIGHT),
+                    Space::new().width(0).height(strip),
                     container(head)
-                        .padding(Padding { top: HERO_TEXT_TOP, right: SPACE[4], bottom: 0.0, left: SPACE[4] })
+                        .padding(Padding {
+                            top: strip - HERO_TEXT_OVERLAP.min(strip / 2.0),
+                            right: SPACE[4],
+                            bottom: 0.0,
+                            left: SPACE[4],
+                        })
                         .max_width(width),
                 ];
+                let mut picture =
+                    iced::widget::image(handle.clone()).content_fit(ContentFit::Cover).width(Fill).height(strip);
+                if let Some(crop) = crop {
+                    picture = picture.crop(crop);
+                }
                 let hero = stack![]
                     .push(text_over)
-                    .push_under(container(Space::new()).width(Fill).height(HERO_HEIGHT).style(style::hero_fade))
+                    .push_under(container(Space::new()).width(Fill).height(strip).style(style::hero_fade))
                     // The CPU renderer (tiny-skia) ignores an image's own clip
-                    // bounds, so the covered picture would spill below the hero.
+                    // bounds, so the cropped picture would spill below the hero.
                     // A clipping stack draws it in a layer cut to the hero instead.
-                    .push_under(
-                        stack![
-                            Space::new().width(Fill).height(HERO_HEIGHT),
-                            iced::widget::image(handle.clone())
-                                .content_fit(ContentFit::Cover)
-                                .width(Fill)
-                                .height(HERO_HEIGHT),
-                        ]
-                        .clip(true),
-                    )
+                    .push_under(stack![Space::new().width(Fill).height(strip), picture].height(strip).clip(true))
                     .width(Fill);
                 column![hero, container(rest).padding(SPACE[4]).max_width(width)].spacing(0).into()
             }
@@ -3512,6 +3568,35 @@ mod tests {
         assert_eq!(p.full, FullState::Failed("Couldn't find the article text on the page.".into()));
         assert!(app.can_fetch(p));
         let _ = app.view();
+    }
+
+    #[test]
+    fn hero_scales_with_the_pane_and_crops_around_the_upper_part() {
+        use iced::Rectangle;
+        let lay = |w: f32, h: f32, pw: u32, ph: u32| hero_layout(Size::new(w, h), pw, ph);
+        // A 1000 px tall pane: the strip is 300–450 px.
+        // Narrow pane: the strip keeps its least height and the sides are cut evenly.
+        let l = lay(400.0, 1000.0, 1600, 900);
+        assert_eq!(l.strip, 300.0);
+        assert_eq!(l.crop, Some(Rectangle { x: 200, y: 0, width: 1200, height: 900 }));
+        // In between, the strip is the picture's own height and all of it shows.
+        assert_eq!(lay(640.0, 1000.0, 1600, 900), HeroLayout { strip: 360.0, crop: None });
+        // Wide pane: the strip stops at 45 % and the cut is mostly from the bottom.
+        let l = lay(1100.0, 1000.0, 1600, 900);
+        assert_eq!(l.strip, 450.0);
+        let c = l.crop.unwrap();
+        assert_eq!((c.x, c.width, c.height), (0, 1600, 655));
+        assert_eq!(c.y, 74, "30 % of the 245 px cut comes off the top");
+        // The strip follows the pane's height, never under the least height.
+        assert_eq!(lay(1100.0, 600.0, 1600, 900).strip, 270.0);
+        assert_eq!(lay(1100.0, 400.0, 1600, 900).strip, HERO_MIN_HEIGHT);
+        // A tall portrait picture shows its upper part.
+        let c = lay(600.0, 1000.0, 900, 1600).crop.unwrap();
+        assert_eq!((c.x, c.y, c.width, c.height), (0, 278, 900, 675));
+        // Empty sizes keep the least height and crop nothing.
+        for (w, pw, ph) in [(0.0, 1600, 900), (800.0, 0, 900), (800.0, 1600, 0)] {
+            assert_eq!(lay(w, 1000.0, pw, ph), HeroLayout { strip: 300.0, crop: None });
+        }
     }
 
     #[test]
