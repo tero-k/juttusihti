@@ -54,7 +54,7 @@ pub struct Recommendation {
     pub note: &'static str,
 }
 
-/// Recommendations as of 2026-10-27 (prices in `pricing/catalog.json`).
+/// Recommendations as of 2026-12-19 (prices in `pricing/catalog.json`).
 pub const RECOMMENDED: [Recommendation; 8] = [
     Recommendation {
         provider: Provider::Openai,
@@ -65,8 +65,8 @@ pub const RECOMMENDED: [Recommendation; 8] = [
     Recommendation {
         provider: Provider::Openai,
         tier: Tier::Quality,
-        model: "gpt-6.1-sol",
-        note: "GPT-6.1 Sol: stronger summaries and story relations, about 20× the price of Luna.",
+        model: "gpt-6.2-sol",
+        note: "GPT-6.2 Sol: stronger summaries and story relations, about 20× the price of Luna.",
     },
     Recommendation {
         provider: Provider::Anthropic,
@@ -226,7 +226,12 @@ impl AiDefaults {
 
     /// A quick analysis of the newest articles matching `scope`, with
     /// headlines and descriptions (the cheapest useful depth) and cache reuse.
-    pub fn quick_config(&self, scope: SearchQuery, scope_label: &str, tasks: &BTreeSet<Task>) -> std::result::Result<AnalysisConfig, String> {
+    pub fn quick_config(
+        &self,
+        scope: SearchQuery,
+        scope_label: &str,
+        tasks: &BTreeSet<Task>,
+    ) -> std::result::Result<AnalysisConfig, String> {
         let model = self.model().ok_or(NO_MODEL)?;
         Ok(AnalysisConfig {
             scope,
@@ -298,7 +303,8 @@ mod tests {
     fn quick_config_is_cheap_and_bounded() {
         let d = AiDefaults { provider: Provider::Openai, billing: Billing::ChatGptPlan, ..Default::default() };
         let tasks: BTreeSet<Task> = [Task::Headlines].into_iter().collect();
-        let c = d.quick_config(SearchQuery { text: "sähkö".into(), ..Default::default() }, "All articles", &tasks).unwrap();
+        let c =
+            d.quick_config(SearchQuery { text: "sähkö".into(), ..Default::default() }, "All articles", &tasks).unwrap();
         assert_eq!(c.model, "gpt-6-luna");
         assert_eq!(c.billing, Billing::ChatGptPlan);
         assert_eq!(c.depth, Depth::HeadlinesAndDescriptions, "no full text in quick runs");

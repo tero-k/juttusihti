@@ -435,10 +435,10 @@ mod tests {
     #[test]
     fn dated_prices_switch_on_their_date() {
         let c = Catalog::builtin();
-        let before = c.lookup(Provider::Gemini, "gemini-4-argon", day("2026-11-30")).unwrap();
-        let after = c.lookup(Provider::Gemini, "gemini-4-argon", day("2026-12-01")).unwrap();
-        assert_eq!(before.rates.input, Some(2_000_000));
-        assert_eq!(after.rates.input, Some(4_000_000));
+        let before = c.lookup(Provider::Gemini, "gemini-3.8-flash", day("2026-12-31")).unwrap();
+        let after = c.lookup(Provider::Gemini, "gemini-3.8-flash", day("2027-01-01")).unwrap();
+        assert_eq!(before.rates.input, Some(750_000));
+        assert_eq!(after.rates.input, Some(1_500_000));
     }
 
     #[test]
