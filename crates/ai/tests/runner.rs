@@ -1417,6 +1417,66 @@ async fn json_schema_rejection_falls_back_once() {
 }
 
 #[tokio::test]
+async fn mistral_asks_for_the_least_thinking_the_model_accepts() {
+    // Mistral Large 4 always reasons and rejects "none"; Small 4 accepts it. Thinking counts
+    // against the reply length, so a model left at its default ("high") runs out of room.
+    let m = mock(Arc::new(|r: &Recorded, _| {
+        if r.body["reasoning_effort"] == "none" {
+            MockReply {
+                status: 400,
+                body: json!({"message": "Invalid reasoning_effort 'none' for this model. Supported: low, medium, high"}),
+                delay: Duration::ZERO,
+            }
+        } else {
+            chat_ok()
+        }
+    }))
+    .await;
+    let mistral = |base: &str| {
+        Client::new(
+            Endpoint { provider: Provider::Mistral, base_url: base.into(), auth: Auth::ApiKey(API_KEY.into()) },
+            fast(),
+        )
+        .unwrap()
+    };
+    let client = mistral(&m.base);
+    client.complete(&chat_request()).await.unwrap();
+    let seen = m.requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].body["reasoning_effort"], "none");
+    assert_eq!(seen[1].body["reasoning_effort"], "low");
+    client.complete(&chat_request()).await.unwrap();
+    assert_eq!(m.requests()[2].body["reasoning_effort"], "low", "remembered for the run");
+
+    // A model that rejects both levels runs without the setting.
+    let strict = mock(Arc::new(|r: &Recorded, _| {
+        if r.body.get("reasoning_effort").is_some() {
+            MockReply {
+                status: 400,
+                body: json!({"message": "reasoning_effort is not supported"}),
+                delay: Duration::ZERO,
+            }
+        } else {
+            chat_ok()
+        }
+    }))
+    .await;
+    mistral(&strict.base).complete(&chat_request()).await.unwrap();
+    let seen = strict.requests();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].body.get("reasoning_effort").is_none());
+
+    // Self-hosted servers never get the field.
+    let server = mock(Arc::new(|_: &Recorded, _| chat_ok())).await;
+    Client::new(Endpoint::server(server.base.clone(), None, true), fast())
+        .unwrap()
+        .complete(&chat_request())
+        .await
+        .unwrap();
+    assert!(server.requests()[0].body.get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
 async fn mistral_402_is_allowance_message() {
     let m = mock(Arc::new(|_: &Recorded, _| MockReply {
         status: 402,

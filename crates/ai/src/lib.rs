@@ -37,6 +37,20 @@ pub(crate) const NO_CREDIT: &str = "Your OpenAI API account has no credit left. 
 /// Shown when Mistral answers 402.
 pub(crate) const MISTRAL_NO_CREDIT: &str = "Your Mistral plan's API allowance is used up. Requests stop until next month unless pay-as-you-go is enabled at https://console.mistral.ai.";
 
+/// Mistral reasoning levels tried in order, least thinking first; past the end the field is left out.
+const MISTRAL_EFFORTS: [&str; 2] = ["none", "low"];
+
+fn set_mistral_effort(body: &mut Value, level: usize) {
+    match MISTRAL_EFFORTS.get(level) {
+        Some(effort) => body["reasoning_effort"] = Value::from(*effort),
+        None => {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("reasoning_effort");
+            }
+        }
+    }
+}
+
 /// Upper bound for a provider response body.
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -315,6 +329,8 @@ pub struct Client {
     /// Set once the model rejected a reasoning effort, so later requests
     /// do not repeat the failed attempt.
     no_reasoning_effort: Arc<std::sync::atomic::AtomicBool>,
+    /// Mistral: index into [`MISTRAL_EFFORTS`] of the least-thinking level this model accepted.
+    mistral_effort: Arc<std::sync::atomic::AtomicUsize>,
     /// Set once a Chat Completions server rejected `json_schema` output.
     no_json_schema: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -355,6 +371,7 @@ impl Client {
             policy,
             server_name: None,
             no_reasoning_effort: Default::default(),
+            mistral_effort: Default::default(),
             no_json_schema: Default::default(),
         })
     }
@@ -402,7 +419,36 @@ impl Client {
         if chat && self.no_json_schema.load(Ordering::Relaxed) {
             body = chat_completions::body(req, false);
         }
-        let json = match self.post_with_retries(&url, &body, None).await {
+        let mistral = self.endpoint.provider == Provider::Mistral;
+        if mistral {
+            set_mistral_effort(&mut body, self.mistral_effort.load(Ordering::Relaxed));
+        }
+        let mut sent = self.post_with_retries(&url, &body, None).await;
+        // Mistral reasoning models think at "high" unless told otherwise, and the thinking uses up
+        // the reply length: ask for the least each model accepts (Small 4: "none", Large 4: "low").
+        // Each rejection moves to the next level, so this ends after at most two retries.
+        while mistral && matches!(sent, Err(AiError::Status { status: 400 | 422, .. })) {
+            let level = self.mistral_effort.load(Ordering::Relaxed);
+            let rejected = match &sent {
+                Err(AiError::Status { status: 400 | 422, message })
+                    if level < MISTRAL_EFFORTS.len() && {
+                        let m = message.to_ascii_lowercase();
+                        m.contains("reasoning") || m.contains("effort")
+                    } =>
+                {
+                    tracing::info!(model = %req.model, %message, "Mistral model rejected the reasoning effort; trying the next level");
+                    true
+                }
+                _ => false,
+            };
+            if !rejected {
+                break;
+            }
+            self.mistral_effort.store(level + 1, Ordering::Relaxed);
+            set_mistral_effort(&mut body, level + 1);
+            sent = self.post_with_retries(&url, &body, None).await;
+        }
+        let json = match sent {
             // Some servers do not support `json_schema` output; ask for a JSON object instead.
             Err(AiError::Status { status: 400 | 422, message })
                 if chat && body["response_format"]["type"] == "json_schema" && {
@@ -413,6 +459,9 @@ impl Client {
                 tracing::info!(model = %req.model, %message, "server rejected json_schema output; retrying with a JSON object");
                 self.no_json_schema.store(true, Ordering::Relaxed);
                 body = chat_completions::body(req, false);
+                if mistral {
+                    set_mistral_effort(&mut body, self.mistral_effort.load(Ordering::Relaxed));
+                }
                 self.post_with_retries(&url, &body, None).await?
             }
             // Not every model accepts every effort level; a rejected request is not billed.
