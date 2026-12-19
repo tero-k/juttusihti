@@ -1448,6 +1448,27 @@ async fn mistral_asks_for_the_least_thinking_the_model_accepts() {
     client.complete(&chat_request()).await.unwrap();
     assert_eq!(m.requests()[2].body["reasoning_effort"], "low", "remembered for the run");
 
+    // Parallel requests that are all turned down together step down one level, not one each.
+    let parallel = mock(Arc::new(|r: &Recorded, _| {
+        if r.body["reasoning_effort"] == "none" {
+            MockReply {
+                status: 400,
+                body: json!({"message": "reasoning_effort none is not supported for this model"}),
+                delay: Duration::from_millis(50),
+            }
+        } else {
+            chat_ok()
+        }
+    }))
+    .await;
+    let client = mistral(&parallel.base);
+    let req = chat_request();
+    let replies = futures_util::future::join_all((0..4).map(|_| client.complete(&req))).await;
+    assert!(replies.iter().all(|r| r.is_ok()), "{replies:?}");
+    let retries: Vec<_> = parallel.requests().into_iter().filter(|r| r.body["reasoning_effort"] != "none").collect();
+    assert_eq!(retries.len(), 4);
+    assert!(retries.iter().all(|r| r.body["reasoning_effort"] == "low"), "every retry asks for low");
+
     // A model that rejects both levels runs without the setting.
     let strict = mock(Arc::new(|r: &Recorded, _| {
         if r.body.get("reasoning_effort").is_some() {

@@ -231,7 +231,8 @@ impl Price {
         // Gemini implicit caching); Anthropic entries always list it.
         let write_rate = r.cache_write.or(if self.provider == Provider::Anthropic { None } else { r.input });
         let base = charge(usage.input, r.input)?
-            + charge(usage.cached_input, r.cached_input)?
+            // No separate cached price listed (Mistral Small 4): charge cached tokens as input, an upper bound.
+            + charge(usage.cached_input, r.cached_input.or(r.input))?
             + charge(usage.cache_write, write_rate)?
             + charge(usage.output, r.output)?;
         if batch {
@@ -439,6 +440,16 @@ mod tests {
         let after = c.lookup(Provider::Gemini, "gemini-3.8-flash", day("2027-01-01")).unwrap();
         assert_eq!(before.rates.input, Some(750_000));
         assert_eq!(after.rates.input, Some(1_500_000));
+    }
+
+    #[test]
+    fn cached_input_without_its_own_price_costs_the_input_price() {
+        // Mistral Small 4 lists no cached-input price, yet Mistral reports cached tokens.
+        let c = Catalog::builtin();
+        let small = c.lookup(Provider::Mistral, "mistral-small-2603", day("2026-12-19")).unwrap();
+        assert_eq!(small.rates.cached_input, None);
+        let u = Usage { input: 1_000_000, cached_input: 1_000_000, output: 1_000_000, ..Default::default() };
+        assert_eq!(small.cost(&u, false), Some(150_000 + 150_000 + 600_000));
     }
 
     #[test]

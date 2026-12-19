@@ -420,15 +420,16 @@ impl Client {
             body = chat_completions::body(req, false);
         }
         let mistral = self.endpoint.provider == Provider::Mistral;
+        // The level this request sent; parallel requests share what they learn.
+        let mut level = self.mistral_effort.load(Ordering::Relaxed);
         if mistral {
-            set_mistral_effort(&mut body, self.mistral_effort.load(Ordering::Relaxed));
+            set_mistral_effort(&mut body, level);
         }
         let mut sent = self.post_with_retries(&url, &body, None).await;
         // Mistral reasoning models think at "high" unless told otherwise, and the thinking uses up
         // the reply length: ask for the least each model accepts (Small 4: "none", Large 4: "low").
-        // Each rejection moves to the next level, so this ends after at most two retries.
+        // Each rejection moves this request to a later level, so this ends after at most two retries.
         while mistral && matches!(sent, Err(AiError::Status { status: 400 | 422, .. })) {
-            let level = self.mistral_effort.load(Ordering::Relaxed);
             let rejected = match &sent {
                 Err(AiError::Status { status: 400 | 422, message })
                     if level < MISTRAL_EFFORTS.len() && {
@@ -444,8 +445,10 @@ impl Client {
             if !rejected {
                 break;
             }
-            self.mistral_effort.store(level + 1, Ordering::Relaxed);
-            set_mistral_effort(&mut body, level + 1);
+            // Step down from the level this request sent. Requests turned down together all land on
+            // the same next level, not one level further each.
+            level = self.mistral_effort.fetch_max(level + 1, Ordering::Relaxed).max(level + 1);
+            set_mistral_effort(&mut body, level);
             sent = self.post_with_retries(&url, &body, None).await;
         }
         let json = match sent {
@@ -460,7 +463,7 @@ impl Client {
                 self.no_json_schema.store(true, Ordering::Relaxed);
                 body = chat_completions::body(req, false);
                 if mistral {
-                    set_mistral_effort(&mut body, self.mistral_effort.load(Ordering::Relaxed));
+                    set_mistral_effort(&mut body, level);
                 }
                 self.post_with_retries(&url, &body, None).await?
             }
