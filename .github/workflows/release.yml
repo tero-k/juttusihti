@@ -91,6 +91,17 @@ jobs:
               exit 1
             fi
           done
+      # cargo-packager saves its downloaded AppRun with mode 0764, and its script copies it into
+      # the AppDir as 0744 (umask 022). appimagetool from linuxdeploy-plugin-appimage's continuous
+      # release refuses an AppRun that others cannot execute, so put it in cargo-packager's tool
+      # cache first with mode 0755: cargo-packager does not download a file that is already there.
+      - name: Pre-fetch AppRun with an executable mode
+        run: |
+          tools="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL --retry 3 -o "$tools/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$tools/AppRun-x86_64"
       - run: cargo packager --release -f deb,appimage -c Packager.toml
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
