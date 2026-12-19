@@ -2,8 +2,8 @@
 //! fast or quality model, limits), Sign in with ChatGPT, API keys in the OS
 //! secret store, and how to get a key from each provider.
 
-use iced::widget::{column, container, pick_list, row, rule, scrollable, text, text_input};
-use iced::{Center, Element, Task as Cmd};
+use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::{Center, Element, Fill, Task as Cmd};
 use juttusihti_core::ai_defaults::{AiDefaults, PayWith, Tier, recommended};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 
@@ -540,11 +540,8 @@ impl State {
             Some(Err(e)) => e.clone(),
             None => "…".to_string(),
         };
-        let mut col = column![
-            style::title("Fact check"),
-            style::note("Fact checks use your provider's quality model and its web search."),
-        ]
-        .spacing(SPACE[2]);
+        let mut col = column![style::note("Fact checks use your provider's quality model and its web search."),]
+            .spacing(SPACE[2]);
         if let Some(note) = self.defaults.as_ref().and_then(|d| no_web_search(d.provider)) {
             col = col.push(style::note(note));
         }
@@ -593,8 +590,9 @@ impl State {
     fn view_defaults(&self) -> Element<'_, Msg> {
         let Some(d) = &self.defaults else { return style::note("…").into() };
         let label = |s: &'static str| text(s).size(SIZE_BODY).width(120);
+        let signed_in = matches!(self.chatgpt, ChatGpt::SignedIn(_));
+        let connected = is_connected(d.provider, &self.status, signed_in, d.server);
         let mut col = column![
-            style::heading("AI defaults"),
             style::note("Used by the ✨ AI button above every article list. Set once; change any time."),
             row![
                 label("Provider"),
@@ -602,11 +600,22 @@ impl State {
                     .style(style::pick_list)
                     .menu_style(style::menu)
                     .text_size(SIZE_BODY),
+                style::note(if connected { "✓ connected" } else { "not connected" }),
             ]
             .spacing(SPACE[1])
             .align_y(Center),
         ]
         .spacing(SPACE[1]);
+        if !connected && d.provider != Provider::OpenaiCompatible {
+            col = col.push(
+                row![
+                    style::note(format!("{} isn't connected yet.", d.provider)),
+                    style::quiet_button(None, "Connect it", style::quiet, Some(Msg::ConnectIt(d.provider))),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            );
+        }
         if d.provider == Provider::Openai {
             let pay_with = Some(d.pay_with());
             col = col.push(
@@ -638,9 +647,13 @@ impl State {
         } else {
             let mut tiers = column![].spacing(SPACE[0]);
             for t in Tier::ALL {
-                let note = recommended(d.provider, t).map_or("", |r| r.note);
-                tiers = tiers.push(style::choice(note, t, Some(d.tier), Msg::SetTier));
+                let name = match t {
+                    Tier::Fast => "Fast",
+                    Tier::Quality => "Quality",
+                };
+                tiers = tiers.push(style::choice(name, t, Some(d.tier), Msg::SetTier));
             }
+            tiers = tiers.push(style::note(recommended(d.provider, d.tier).map_or("", |r| r.note)));
             col = col.push(
                 row![
                     row![
@@ -714,7 +727,13 @@ impl State {
         let label = |s: &'static str| text(s).size(SIZE_BODY).width(120);
         let servers = servers_setup::server_choices(self.servers.servers());
         if servers.is_empty() {
-            return style::note("Add a server below first.").into();
+            return row![
+                style::note("No server yet."),
+                style::quiet_button(None, "Add one", style::quiet, Some(Msg::ShowTab(Tab::Servers))),
+            ]
+            .spacing(SPACE[1])
+            .align_y(Center)
+            .into();
         }
         let selected = servers.iter().find(|c| Some(c.id) == d.server).cloned();
         let mut col = column![
@@ -797,98 +816,149 @@ impl State {
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
-        let mut col = column![
-            column![
-                style::title("AI setup"),
-                style::intro(
-                    "Keys stay in your system's secret store; nothing is sent until you start a run.",
-                    "Credentials are kept in your operating system's secret store, not in Juttusihti's database. \
-                     Nothing is sent to a provider until you start an analysis and agree to send its articles.",
-                ),
-            ]
-            .spacing(SPACE[1]),
-        ]
-        .spacing(SPACE[4])
-        .padding(SPACE[4])
-        .max_width(760);
+        let mut col = column![style::title("AI setup")].spacing(SPACE[3]).padding(SPACE[4]).max_width(760);
         if let Some(m) = &self.message {
             col = col.push(style::message(m));
         }
+        col = col.push(style::segmented(
+            [
+                (Tab::Use, "Use"),
+                (Tab::Connect, "Connect"),
+                (Tab::Servers, "Own servers"),
+                (Tab::FactCheck, "Fact check"),
+            ],
+            self.tab,
+            Msg::ShowTab,
+        ));
+        col = col.push(match self.tab {
+            Tab::Use => self.view_defaults(),
+            Tab::Connect => self.view_connect(),
+            Tab::Servers => self.servers.view(self.defaults.as_ref()).map(Msg::Servers),
+            Tab::FactCheck => self.view_fact_check(),
+        });
+        scrollable(col).into()
+    }
 
-        col = col.push(self.view_defaults());
-        col = col.push(rule::horizontal(1)).push(
-            column![
-                style::title("OpenAI"),
+    /// Each service as one folded row with its status; the open one shows its key box.
+    fn view_connect(&self) -> Element<'_, Msg> {
+        let signed_in = matches!(self.chatgpt, ChatGpt::SignedIn(_));
+        let mut col = column![style::intro(
+            "Keys stay in your system's secret store; nothing is sent until you start a run.",
+            "Credentials are kept in your operating system's secret store, not in Juttusihti's database. \
+             Nothing is sent to a provider until you start an analysis and agree to send its articles.",
+        )]
+        .spacing(SPACE[2]);
+        for p in [Provider::Openai, Provider::Anthropic, Provider::Gemini, Provider::Mistral] {
+            let is_open = self.open == Some(p);
+            let head = button(
+                row![
+                    text(format!("{} {p}", if is_open { "▾" } else { "▸" })).size(SIZE_BODY).width(Fill),
+                    style::note(service_status(p, &self.status, signed_in)),
+                ]
+                .align_y(Center),
+            )
+            .width(Fill)
+            .padding(SPACE[1])
+            .style(style::quiet)
+            .on_press(Msg::ToggleService(p));
+            let mut card = column![head].spacing(SPACE[2]);
+            if is_open {
+                card = card.push(self.view_service(p));
+            }
+            col = col.push(container(card).padding(SPACE[1]).width(Fill).style(style::card));
+        }
+        col.into()
+    }
+
+    /// The open service's sign-in or key box, its links, and the steps to get a key.
+    fn view_service(&self, p: Provider) -> Element<'_, Msg> {
+        let toggle = style::quiet_button(
+            None,
+            if self.steps_open { "▾ How do I get a key?" } else { "▸ How do I get a key?" },
+            style::quiet,
+            Some(Msg::ToggleSteps),
+        );
+        let col = match p {
+            Provider::Openai => column![
                 style::heading("Sign in with ChatGPT"),
                 self.view_chatgpt(),
                 style::heading("Or an OpenAI API key (billed per token)"),
                 self.key_row(Provider::Openai, "Paste API key (sk-…)"),
                 link("Create an OpenAI API key", OPENAI_KEYS),
-            ]
-            .spacing(SPACE[2]),
-        );
-
-        col = col.push(rule::horizontal(1)).push(
-            column![
-                style::title("Anthropic Claude"),
-                steps(&[
-                    "Open the Claude Console and sign in, or create an account. A Claude Pro or Max subscription \
-                     does not include API use; the API is billed separately, so add credits under Billing first.",
-                    "Open the API keys page and press “Create key”. Name it “Juttusihti”, choose a workspace \
-                     (keys scoped to a workspace work without extra settings) and an expiry date.",
-                    "Copy the key. It starts with “sk-ant-” and is shown only once.",
-                    "Paste it below and press Save.",
-                ]),
-                row![link("Open Claude Console", CLAUDE_CONSOLE), link("Open API keys page", CLAUDE_KEYS)]
-                    .spacing(SPACE[1]),
-                style::note("Tip: you can also set a monthly spend limit for your organization in the Console."),
-                self.key_row(Provider::Anthropic, "Paste API key (sk-ant-…)"),
-            ]
-            .spacing(SPACE[2]),
-        );
-
-        col = col.push(rule::horizontal(1)).push(
-            column![
-                style::title("Google Gemini"),
-                steps(&[
-                    "Open Google AI Studio and sign in with your Google account.",
-                    "Press “Create API key”. Pick an existing Google Cloud project or let AI Studio create one.",
-                    "Copy the key, paste it below and press Save.",
-                ]),
-                container(
-                    text(
-                        "Privacy: on Gemini's free tier, Google may use what you send to improve its products, and \
-                         human reviewers may read it. With billing set up for the key's project (paid tier), it \
-                         does not. Set up billing in AI Studio before analyzing material you do not want reviewed.",
+            ],
+            Provider::Anthropic => {
+                let mut c = column![
+                    self.key_row(Provider::Anthropic, "Paste API key (sk-ant-…)"),
+                    row![link("Open Claude Console", CLAUDE_CONSOLE), link("Open API keys page", CLAUDE_KEYS)]
+                        .spacing(SPACE[1]),
+                    toggle,
+                ];
+                if self.steps_open {
+                    c = c.push(steps(&[
+                        "Open the Claude Console and sign in, or create an account. A Claude Pro or Max subscription \
+                         does not include API use; the API is billed separately, so add credits under Billing first.",
+                        "Open the API keys page and press “Create key”. Name it “Juttusihti”, choose a workspace \
+                         (keys scoped to a workspace work without extra settings) and an expiry date.",
+                        "Copy the key. It starts with “sk-ant-” and is shown only once.",
+                        "Paste it above and press Save.",
+                    ]));
+                    c = c.push(style::note(
+                        "Tip: you can also set a monthly spend limit for your organization in the Console.",
+                    ));
+                }
+                c
+            }
+            Provider::Gemini => {
+                let mut c = column![
+                    container(
+                        text(
+                            "Privacy: on Gemini's free tier, Google may use what you send to improve its products, \
+                             and human reviewers may read it. With billing set up for the key's project (paid tier), \
+                             it does not. Set up billing in AI Studio before analyzing material you do not want \
+                             reviewed.",
+                        )
+                        .size(SIZE_SMALL)
+                        .style(style::body),
                     )
-                    .size(SIZE_SMALL)
-                    .style(style::body),
-                )
-                .padding(SPACE[2])
-                .style(style::card),
-                row![link("Open Google AI Studio", GEMINI_KEYS), link("Gemini API terms", GEMINI_TERMS)]
-                    .spacing(SPACE[1]),
-                self.key_row(Provider::Gemini, "Paste API key"),
-            ]
-            .spacing(SPACE[2]),
-        );
-        col = col.push(rule::horizontal(1)).push(
-            column![
-                style::title("Mistral AI"),
-                steps(&[
-                    "Open Mistral's console and sign in, or create an account.",
-                    "Open the API keys page and press “Create new key”. Copy the key; it is shown only once.",
-                    "Paste it below and press Save.",
-                ]),
-                link("Open Mistral API keys", MISTRAL_KEYS),
-                container(text(MISTRAL_NOTE).size(SIZE_SMALL).style(style::body)).padding(SPACE[2]).style(style::card),
-                self.key_row(Provider::Mistral, "Paste API key"),
-            ]
-            .spacing(SPACE[2]),
-        );
-        col = col.push(rule::horizontal(1)).push(self.servers.view(self.defaults.as_ref()).map(Msg::Servers));
-        col = col.push(rule::horizontal(1)).push(self.view_fact_check());
-        scrollable(col).into()
+                    .padding(SPACE[2])
+                    .style(style::card),
+                    self.key_row(Provider::Gemini, "Paste API key"),
+                    row![link("Open Google AI Studio", GEMINI_KEYS), link("Gemini API terms", GEMINI_TERMS)]
+                        .spacing(SPACE[1]),
+                    toggle,
+                ];
+                if self.steps_open {
+                    c = c.push(steps(&[
+                        "Open Google AI Studio and sign in with your Google account.",
+                        "Press “Create API key”. Pick an existing Google Cloud project or let AI Studio create one.",
+                        "Copy the key, paste it above and press Save.",
+                    ]));
+                }
+                c
+            }
+            Provider::Mistral => {
+                let mut c = column![
+                    self.key_row(Provider::Mistral, "Paste API key"),
+                    link("Open Mistral API keys", MISTRAL_KEYS),
+                    toggle,
+                ];
+                if self.steps_open {
+                    c = c.push(steps(&[
+                        "Open Mistral's console and sign in, or create an account.",
+                        "Open the API keys page and press “Create new key”. Copy the key; it is shown only once.",
+                        "Paste it above and press Save.",
+                    ]));
+                    c = c.push(
+                        container(text(MISTRAL_NOTE).size(SIZE_SMALL).style(style::body))
+                            .padding(SPACE[2])
+                            .style(style::card),
+                    );
+                }
+                c
+            }
+            Provider::OpenaiCompatible => column![],
+        };
+        col.spacing(SPACE[2]).into()
     }
 }
 
@@ -1130,6 +1200,21 @@ mod tests {
         let _ = s.update(Msg::ToggleSteps);
         let _ = s.load();
         assert_eq!((s.tab, s.open, s.steps_open), (Tab::Use, None, false));
+    }
+
+    #[tokio::test]
+    async fn every_tab_draws() {
+        let mut s = State::new(Db::new(Store::open_in_memory().unwrap()));
+        s.defaults = Some(AiDefaults::default());
+        for t in [Tab::Use, Tab::Connect, Tab::Servers, Tab::FactCheck] {
+            let _ = s.update(Msg::ShowTab(t));
+            let _ = s.view();
+        }
+        for p in [Provider::Openai, Provider::Anthropic, Provider::Gemini, Provider::Mistral] {
+            let _ = s.update(Msg::ConnectIt(p));
+            let _ = s.update(Msg::ToggleSteps);
+            let _ = s.view_service(p);
+        }
     }
 
     #[tokio::test]
