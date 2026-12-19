@@ -519,6 +519,16 @@ pub enum Message {
     /// Copy the selected body text to the clipboard.
     CopySelection,
     DismissStatus,
+    /// Checks for a newer release if the check is on and due (see `update_check`).
+    CheckForUpdate,
+    UpdateChecked(Option<crate::update_check::Notice>),
+    /// Opens the release page of the version in the update notice.
+    OpenUpdate,
+    /// Hides the update notice until a newer release comes out.
+    DismissUpdate,
+    UpdateDismissed(Result<(), String>),
+    /// Opens one of the app's own fixed web links (Help → About).
+    OpenLink(&'static str),
 }
 
 pub struct App {
@@ -581,6 +591,8 @@ pub struct App {
     quick: crate::quick::State,
     fact_check: crate::fact_check::State,
     settings: crate::settings::State,
+    /// A newer release to mention in the top bar.
+    update_notice: Option<crate::update_check::Notice>,
 }
 
 impl App {
@@ -648,12 +660,16 @@ impl App {
             body_menu: None,
             confirm_unsubscribe: None,
             reports: crate::reports::State::new(analytics.clone()),
+            update_notice: None,
         };
         let task = Task::batch([
             app.categories.load_open().map(Message::Categories),
             app.load_sidebar(),
             app.load_list(),
             app.settings.load().map(Message::Settings),
+            Task::perform(async { tokio::time::sleep(crate::update_check::FIRST_CHECK_DELAY).await }, |()| {
+                Message::CheckForUpdate
+            }),
         ]);
         (app, task)
     }
@@ -696,7 +712,12 @@ impl App {
         } else {
             Subscription::none()
         };
-        Subscription::batch([keys, refresh, organise, pointer])
+        let updates = if self.settings.values.check_updates {
+            iced::time::every(crate::update_check::POLL_INTERVAL).map(|_| Message::CheckForUpdate)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([keys, refresh, organise, pointer, updates])
     }
 
     /// Reloads the feeds, unread counts and labels, and the categories with their counts.
@@ -1566,7 +1587,16 @@ impl App {
                         }
                         None => Task::none(),
                     },
-                    crate::settings::Msg::Saved(Ok(_)) => Task::batch([self.load_sidebar(), self.load_list()]),
+                    crate::settings::Msg::Saved(Ok((v, _))) => {
+                        // Turning the check off hides the notice; turning it on checks (daily at most).
+                        let update = if v.check_updates {
+                            Task::done(Message::CheckForUpdate)
+                        } else {
+                            self.update_notice = None;
+                            Task::none()
+                        };
+                        Task::batch([self.load_sidebar(), self.load_list(), update])
+                    }
                     _ => Task::none(),
                 };
                 Task::batch([self.settings.update(msg).map(Message::Settings), follow_up])
@@ -1717,7 +1747,37 @@ impl App {
                 self.status_review = None;
                 Task::none()
             }
+            Message::CheckForUpdate => Task::perform(
+                crate::update_check::run(self.db.clone(), juttusihti_fetch::update::LATEST_RELEASE_API),
+                Message::UpdateChecked,
+            ),
+            Message::UpdateChecked(notice) => {
+                self.update_notice = notice;
+                Task::none()
+            }
+            Message::OpenUpdate => {
+                if let Some(n) = &self.update_notice
+                    && let Err(e) = open::that_detached(&n.url)
+                {
+                    self.show_error(format!("Could not open browser: {e}"));
+                }
+                Task::none()
+            }
+            Message::OpenLink(url) => {
+                if let Err(e) = open::that_detached(url) {
+                    self.show_error(format!("Could not open browser: {e}"));
+                }
+                Task::none()
+            }
+            Message::DismissUpdate => match self.update_notice.take() {
+                Some(n) => {
+                    Task::perform(crate::update_check::dismiss(self.db.clone(), n.version), Message::UpdateDismissed)
+                }
+                None => Task::none(),
+            },
+            Message::UpdateDismissed(Ok(())) => Task::none(),
             Message::SidebarLoaded(Err(e))
+            | Message::UpdateDismissed(Err(e))
             | Message::ListLoaded(_, Err(e))
             | Message::PreviewLoaded(Err(e))
             | Message::StateChanged(Err(e))
@@ -1959,6 +2019,28 @@ impl App {
             style::tip(refresh_tip),
             tooltip::Position::Bottom,
         );
+        // A newer release: a quiet pill that opens its release page, with its own ✕.
+        let update = self.update_notice.as_ref().map(|n| {
+            let pill = row![
+                button(text(format!("Update {} available", n.version)).size(SIZE_SMALL))
+                    .padding([0.0, 2.0])
+                    .style(style::icon_active)
+                    .on_press(Message::OpenUpdate),
+                style::icon_button(
+                    Icon::Close,
+                    "Hide until the next version",
+                    SIZE_SMALL,
+                    Some(Message::DismissUpdate)
+                ),
+            ]
+            .spacing(SPACE[0])
+            .align_y(Center);
+            tooltip(
+                container(pill).padding([2.0, SPACE[1]]).style(style::chip),
+                style::tip("Open the release notes and downloads"),
+                tooltip::Position::Bottom,
+            )
+        });
         let settings = tooltip(
             button(icon(Icon::Settings))
                 .padding(SPACE[1])
@@ -1974,6 +2056,7 @@ impl App {
                 .push(help)
                 .push(label_filter)
                 .push(clear)
+                .push(update)
                 .push(refresh)
                 .push(settings)
                 .spacing(SPACE[2])
@@ -3448,6 +3531,24 @@ mod tests {
         assert!(!app.settings.values.dark);
         let _ = app.update(Message::Settings(crate::settings::Msg::SetDark(true)));
         assert!(app.settings.values.dark);
+    }
+
+    #[test]
+    fn update_notice_hides_when_dismissed_or_turned_off() {
+        let notice = || crate::update_check::Notice {
+            version: juttusihti_fetch::update::Version::new(99, 0, 0),
+            url: "https://github.com/tero-k/juttusihti/releases/tag/v99.0.0".into(),
+        };
+        let (mut app, _) = app_with_feed();
+        let _ = app.update(Message::UpdateChecked(Some(notice())));
+        assert_eq!(app.update_notice, Some(notice()));
+        let _ = app.update(Message::DismissUpdate);
+        assert_eq!(app.update_notice, None);
+
+        let _ = app.update(Message::UpdateChecked(Some(notice())));
+        let off = crate::settings::Values { check_updates: false, ..Default::default() };
+        let _ = app.update(Message::Settings(crate::settings::Msg::Saved(Ok((off, 0)))));
+        assert_eq!(app.update_notice, None);
     }
 
     #[test]

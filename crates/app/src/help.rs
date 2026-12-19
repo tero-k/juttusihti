@@ -1,7 +1,7 @@
 //! The Help screen: how to use each part of the app, search syntax and keyboard shortcuts.
 
 use iced::widget::{column, container, row, scrollable, text};
-use iced::{Element, Fill};
+use iced::{Center, Element, Fill};
 
 use crate::app::Message;
 use crate::style::{self, SIZE_BODY, SPACE};
@@ -127,7 +127,7 @@ const SECTIONS: [(&str, &[&str]); 12] = [
     (
         "Settings",
         &[
-            "How long to keep articles (saved and researched articles are always kept), the refresh interval, dark or light theme, the CPU renderer for lower memory use, full-article pictures and cache size, and the map tile server and its cache.",
+            "How long to keep articles (saved and researched articles are always kept), the refresh interval, dark or light theme, the CPU renderer for lower memory use, full-article pictures and cache size, whether to check for new versions (once a day; a notice in the top bar opens the release notes, and its ✕ hides it until the next version), and the map tile server and its cache.",
         ],
     ),
     (
@@ -149,10 +149,29 @@ fn table<'a>(rows: &[(&'a str, &'a str)]) -> Element<'a, Message> {
     .into()
 }
 
+/// The version of this build and where to read about releases.
+fn about<'a>() -> Element<'a, Message> {
+    use juttusihti_fetch::update::{RELEASES_URL, REPOSITORY_URL};
+    column![
+        style::heading("About"),
+        row![
+            text(format!("Juttusihti {}", crate::update_check::current_version())).size(SIZE_BODY).style(style::body),
+            style::quiet_button(None, "Release notes", style::quiet, Some(Message::OpenLink(RELEASES_URL))),
+            style::quiet_button(None, "Project page", style::quiet, Some(Message::OpenLink(REPOSITORY_URL))),
+        ]
+        .spacing(SPACE[2])
+        .align_y(Center),
+        style::note("A small notice in the top bar tells you when a newer version is out (Settings → Updates)."),
+    ]
+    .spacing(SPACE[1])
+    .into()
+}
+
 pub fn view<'a>() -> Element<'a, Message> {
     let mut col = column![
         style::title("Help"),
         style::note("Juttusihti is a news reader that keeps everything on this computer, with optional AI research."),
+        about(),
     ]
     .spacing(SPACE[4])
     .width(760);

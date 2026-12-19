@@ -9,6 +9,13 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+### Added
+
+- The version is shown under About in Help and at the bottom of Settings.
+- A small "Update X.Y.Z available" notice in the top bar when a newer release is published. It
+  opens the release notes, its × hides it until the next version, and nothing is downloaded.
+  Juttusihti asks GitHub at most once a day; turn it off under Settings → Updates.
+
 ### Security
 
 - Updated dependencies within their current versions. This fixes `serde_json` advisories
