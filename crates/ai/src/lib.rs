@@ -37,6 +37,9 @@ pub(crate) const NO_CREDIT: &str = "Your OpenAI API account has no credit left. 
 /// Shown when Mistral answers 402.
 pub(crate) const MISTRAL_NO_CREDIT: &str = "Your Mistral plan's API allowance is used up. Requests stop until next month unless pay-as-you-go is enabled at https://console.mistral.ai.";
 
+/// Shown when Google says a Gemini key's quota is used up.
+pub(crate) const GEMINI_NO_QUOTA: &str = "Google says your Gemini API key's quota is used up. A free-tier key's daily limit resets at midnight Pacific time; set up billing for the key's project at https://aistudio.google.com/ to raise it.";
+
 /// Mistral reasoning levels tried in order, least thinking first; past the end the field is left out.
 const MISTRAL_EFFORTS: [&str; 2] = ["none", "low"];
 
@@ -620,6 +623,13 @@ impl Client {
             }
             if self.endpoint.provider == Provider::Mistral && status == StatusCode::PAYMENT_REQUIRED {
                 return Err((AiError::NoCredit(MISTRAL_NO_CREDIT.into()), None));
+            }
+            if self.endpoint.provider == Provider::Gemini
+                && status == StatusCode::TOO_MANY_REQUESTS
+                && providers::is_gemini_quota_used_up(&bytes)
+            {
+                tracing::info!(message = %providers::error_message(&bytes), "Gemini API key quota used up");
+                return Err((AiError::NoCredit(GEMINI_NO_QUOTA.into()), None));
             }
             if self.endpoint.provider == Provider::Openai
                 && status == StatusCode::TOO_MANY_REQUESTS

@@ -245,6 +245,24 @@ pub fn is_no_credit(body: &[u8]) -> bool {
         || e["message"].as_str().is_some_and(|m| m.contains("no credits remaining"))
 }
 
+/// Whether a Gemini 429 body says the key's quota is used up (a daily or billing limit) rather
+/// than a per-minute limit. Google words both "exceeded your current quota"; only a per-minute
+/// limit says when to retry (`RetryInfo`) or names a per-minute quota.
+pub fn is_gemini_quota_used_up(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else { return false };
+    let e = &v["error"];
+    let exhausted = e["status"] == "RESOURCE_EXHAUSTED"
+        || e["message"].as_str().is_some_and(|m| m.contains("exceeded your current quota"));
+    let details = e["details"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let per_minute = details.iter().any(|d| {
+        d["@type"].as_str().is_some_and(|t| t.ends_with("RetryInfo"))
+            || d["violations"]
+                .as_array()
+                .is_some_and(|vs| vs.iter().any(|q| q["quotaId"].as_str().is_some_and(|id| id.contains("PerMinute"))))
+    });
+    exhausted && !per_minute
+}
+
 /// Reads a Responses API event stream (server-sent events) and returns the
 /// final `response` object. Only `response.completed` or
 /// `response.incomplete` count as an answer; a stream that ends without
@@ -684,6 +702,12 @@ mod tests {
             br#"{"error":{"message":"You have no credits remaining. Add credits to continue using the API."}}"#
         ));
         assert!(!is_no_credit(br#"{"error":{"code":"rate_limit_exceeded","type":"requests","message":"slow down"}}"#));
+        assert!(is_gemini_quota_used_up(
+            br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"m","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}"#
+        ));
+        assert!(!is_gemini_quota_used_up(
+            br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"m","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel"}]}]}}"#
+        ));
     }
 
     #[test]

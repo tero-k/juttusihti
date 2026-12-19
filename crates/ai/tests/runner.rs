@@ -1498,6 +1498,55 @@ async fn mistral_asks_for_the_least_thinking_the_model_accepts() {
 }
 
 #[tokio::test]
+async fn gemini_used_up_quota_is_reported_not_retried() {
+    // What Google sends when a key's daily or billing quota is gone: no RetryInfo.
+    let m = mock(Arc::new(|_: &Recorded, _| MockReply {
+        status: 429,
+        body: json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota, please check your plan and billing details.",
+            "details": [{"@type": "type.googleapis.com/google.rpc.Help", "links": []}]}}),
+        delay: Duration::ZERO,
+    }))
+    .await;
+    let client = Client::new(
+        Endpoint { provider: Provider::Gemini, base_url: m.base.clone(), auth: Auth::ApiKey(API_KEY.into()) },
+        fast(),
+    )
+    .unwrap();
+    let req = juttusihti_ai::Request { model: "gemini-3.8-flash".into(), ..chat_request() };
+    match client.complete(&req).await {
+        Err(AiError::NoCredit(msg)) => {
+            assert!(msg.starts_with("Google says your Gemini API key's quota is used up."), "{msg}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(m.count(), 1, "not retried");
+
+    // A per-minute limit comes with RetryInfo and is still retried.
+    let busy = mock(Arc::new(|_: &Recorded, n| {
+        if n == 0 {
+            MockReply {
+                status: 429,
+                body: json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                    "message": "You exceeded your current quota, please check your plan and billing details.",
+                    "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "1s"}]}}),
+                delay: Duration::ZERO,
+            }
+        } else {
+            MockReply { status: 200, body: envelope(Provider::Gemini, &json!({"a": 1}), 5, 2), delay: Duration::ZERO }
+        }
+    }))
+    .await;
+    let client = Client::new(
+        Endpoint { provider: Provider::Gemini, base_url: busy.base.clone(), auth: Auth::ApiKey(API_KEY.into()) },
+        fast(),
+    )
+    .unwrap();
+    client.complete(&req).await.unwrap();
+    assert_eq!(busy.count(), 2);
+}
+
+#[tokio::test]
 async fn mistral_402_is_allowance_message() {
     let m = mock(Arc::new(|_: &Recorded, _| MockReply {
         status: 402,
