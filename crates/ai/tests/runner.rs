@@ -1341,3 +1341,74 @@ async fn a_rate_limit_is_still_retried() {
     assert_eq!(r.final_status, Some(SessionStatus::Completed));
     assert_eq!(m.count(), 2);
 }
+
+// ---- Chat Completions (Mistral, own server) --------------------------------------------
+
+fn chat_request() -> juttusihti_ai::Request {
+    juttusihti_ai::Request {
+        model: "local-model".into(),
+        system: "s".into(),
+        user: "u".into(),
+        schema_name: "x".into(),
+        schema: json!({"type": "object"}),
+        max_output_tokens: 10,
+        reasoning_effort: None,
+        web_search: None,
+        schema_in_prompt: false,
+    }
+}
+
+fn chat_ok() -> MockReply {
+    ok(json!({"choices": [{"message": {"content": "{\"a\":1}"}, "finish_reason": "stop"}],
+              "usage": {"prompt_tokens": 5, "completion_tokens": 2}}))
+}
+
+#[tokio::test]
+async fn json_schema_rejection_falls_back_once() {
+    let m = mock(Arc::new(|r: &Recorded, n| {
+        if n == 0 {
+            assert_eq!(r.body["response_format"]["type"], "json_schema");
+            MockReply {
+                status: 400,
+                body: json!({"error": {"message": "response_format json_schema not supported"}}),
+                delay: Duration::ZERO,
+            }
+        } else {
+            chat_ok()
+        }
+    }))
+    .await;
+    let client = Client::new(Endpoint::server(m.base.clone(), None, true), fast()).unwrap();
+    client.complete(&chat_request()).await.unwrap();
+    let seen = m.requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].path, "/v1/chat/completions");
+    assert_eq!(seen[1].body["response_format"]["type"], "json_object");
+    assert!(!seen[1].headers.to_lowercase().contains("authorization"));
+    client.complete(&chat_request()).await.unwrap();
+    let seen = m.requests();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[2].body["response_format"]["type"], "json_object");
+}
+
+#[tokio::test]
+async fn mistral_402_is_allowance_message() {
+    let m = mock(Arc::new(|_: &Recorded, _| MockReply {
+        status: 402,
+        body: json!({"message": "payment required"}),
+        delay: Duration::ZERO,
+    }))
+    .await;
+    let client = Client::new(
+        Endpoint { provider: Provider::Mistral, base_url: m.base.clone(), auth: Auth::ApiKey(API_KEY.into()) },
+        fast(),
+    )
+    .unwrap();
+    match client.complete(&chat_request()).await {
+        Err(AiError::NoCredit(msg)) => {
+            assert!(msg.starts_with("Your Mistral plan's API allowance is used up."), "{msg}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(m.count(), 1, "not retried");
+}

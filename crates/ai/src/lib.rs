@@ -9,6 +9,7 @@
 
 pub mod categorize;
 pub mod categorize_articles;
+mod chat_completions;
 pub mod chatgpt;
 pub mod decisions;
 pub mod factcheck;
@@ -32,6 +33,9 @@ pub use runner::{Approval, Control, Progress, RunError, RunSummary, Runner};
 /// what to do next.
 pub(crate) const NO_CREDIT: &str = "Your OpenAI API account has no credit left. Add credit at https://platform.openai.com/settings/organization/billing/";
 
+/// Shown when Mistral answers 402.
+pub(crate) const MISTRAL_NO_CREDIT: &str = "Your Mistral plan's API allowance is used up. Requests stop until next month unless pay-as-you-go is enabled at https://console.mistral.ai.";
+
 /// Upper bound for a provider response body.
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -41,6 +45,12 @@ pub enum Auth {
     ApiKey(String),
     /// Sign in with ChatGPT: OpenAI requests charged to the user's plan.
     ChatGpt(Arc<chatgpt::Session>),
+    /// An OpenAI-compatible server. `key` is sent only when set; `home` marks a server on the
+    /// user's own network, which costs nothing per request.
+    Server {
+        key: Option<String>,
+        home: bool,
+    },
 }
 
 /// Where and how to reach a provider. Credentials are never logged.
@@ -67,7 +77,7 @@ fn official_base(provider: Provider) -> &'static str {
         Provider::Openai => "https://api.openai.com",
         Provider::Gemini => "https://generativelanguage.googleapis.com",
         Provider::Mistral => "https://api.mistral.ai",
-        // The user's own server: its address comes from settings, not a constant.
+        // Server endpoints are built only with `Endpoint::server`; the address comes from settings.
         Provider::OpenaiCompatible => "",
     }
 }
@@ -76,6 +86,11 @@ impl Endpoint {
     /// The provider's public API with an API key.
     pub fn official(provider: Provider, api_key: String) -> Self {
         Self { provider, base_url: official_base(provider).into(), auth: Auth::ApiKey(api_key) }
+    }
+
+    /// An OpenAI-compatible server at `base_url` (already normalized, no `/v1`).
+    pub fn server(base_url: String, key: Option<String>, home: bool) -> Self {
+        Self { provider: Provider::OpenaiCompatible, base_url, auth: Auth::Server { key, home } }
     }
 
     /// OpenAI's public API, charged to the signed-in ChatGPT plan.
@@ -88,6 +103,8 @@ impl Endpoint {
         match self.auth {
             Auth::ApiKey(_) => Billing::ApiKey,
             Auth::ChatGpt(_) => Billing::ChatGptPlan,
+            Auth::Server { home: true, .. } => Billing::OwnServer,
+            Auth::Server { home: false, .. } => Billing::ApiKey,
         }
     }
 }
@@ -263,6 +280,17 @@ impl Default for RetryPolicy {
     }
 }
 
+impl RetryPolicy {
+    /// The default policy; self-hosted models are slow, so they get 15 minutes per request.
+    pub fn for_provider(p: Provider) -> Self {
+        let mut policy = Self::default();
+        if p == Provider::OpenaiCompatible {
+            policy.timeout = Duration::from_secs(900);
+        }
+        policy
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -271,6 +299,8 @@ pub struct Client {
     /// Set once the model rejected a reasoning effort, so later requests
     /// do not repeat the failed attempt.
     no_reasoning_effort: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once a Chat Completions server rejected `json_schema` output.
+    no_json_schema: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Model ids go into URL paths (Gemini); allow only safe characters.
@@ -289,7 +319,7 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AiError::NotSent(e.to_string()))?;
-        Ok(Self { http, endpoint, policy, no_reasoning_effort: Default::default() })
+        Ok(Self { http, endpoint, policy, no_reasoning_effort: Default::default(), no_json_schema: Default::default() })
     }
 
     pub fn provider(&self) -> Provider {
@@ -310,7 +340,23 @@ impl Client {
         if self.no_reasoning_effort.load(Ordering::Relaxed) {
             providers::strip_effort(&mut body);
         }
+        let chat = matches!(self.endpoint.provider, Provider::Mistral | Provider::OpenaiCompatible);
+        if chat && self.no_json_schema.load(Ordering::Relaxed) {
+            body = chat_completions::body(req, false);
+        }
         let json = match self.post_with_retries(&url, &body, None).await {
+            // Some servers do not support `json_schema` output; ask for a JSON object instead.
+            Err(AiError::Status { status: 400 | 422, message })
+                if chat && body["response_format"]["type"] == "json_schema" && {
+                    let m = message.to_ascii_lowercase();
+                    m.contains("response_format") || m.contains("json_schema") || m.contains("schema")
+                } =>
+            {
+                tracing::info!(model = %req.model, %message, "server rejected json_schema output; retrying with a JSON object");
+                self.no_json_schema.store(true, Ordering::Relaxed);
+                body = chat_completions::body(req, false);
+                self.post_with_retries(&url, &body, None).await?
+            }
             // Not every model accepts every effort level; a rejected request is not billed.
             Err(AiError::Status { status: 400, message })
                 if providers::has_effort(&body) && {
@@ -392,11 +438,12 @@ impl Client {
         timeout: Option<Duration>,
     ) -> Result<Value, (AiError, Option<Duration>)> {
         let token = match &self.endpoint.auth {
-            Auth::ApiKey(k) => k.clone(),
-            Auth::ChatGpt(s) => s.access_token().await.map_err(|e| (AiError::Auth(e), None))?,
+            Auth::ApiKey(k) => Some(k.clone()),
+            Auth::ChatGpt(s) => Some(s.access_token().await.map_err(|e| (AiError::Auth(e), None))?),
+            Auth::Server { key, .. } => key.clone().filter(|k| !k.is_empty()),
         };
         let mut req = self.http.post(url).header(reqwest::header::CONTENT_TYPE, "application/json");
-        for (k, v) in providers::auth_headers(self.endpoint.provider, &token) {
+        for (k, v) in providers::auth_headers(self.endpoint.provider, token.as_deref()) {
             req = req.header(k, v);
         }
         if let Some(t) = timeout {
@@ -428,6 +475,9 @@ impl Client {
             if providers::is_plan_limit(&bytes) {
                 return Err((AiError::PlanLimit(providers::error_message(&bytes)), None));
             }
+            if self.endpoint.provider == Provider::Mistral && status == StatusCode::PAYMENT_REQUIRED {
+                return Err((AiError::NoCredit(MISTRAL_NO_CREDIT.into()), None));
+            }
             if self.endpoint.provider == Provider::Openai
                 && status == StatusCode::TOO_MANY_REQUESTS
                 && providers::is_no_credit(&bytes)
@@ -457,6 +507,19 @@ mod tests {
         assert!(!valid_model("../../v1/files"));
         assert!(!valid_model("model:generateContent?x"));
         assert!(!valid_model(""));
+    }
+
+    #[test]
+    fn own_server_endpoint_bills_own_server() {
+        assert_eq!(Endpoint::server("http://h".into(), None, true).billing(), Billing::OwnServer);
+        assert_eq!(Endpoint::server("http://h".into(), Some("k".into()), false).billing(), Billing::ApiKey);
+        assert!(!format!("{:?}", Endpoint::server("http://h".into(), Some("sekret".into()), true)).contains("sekret"));
+    }
+
+    #[test]
+    fn server_retry_policy_waits_fifteen_minutes() {
+        assert_eq!(RetryPolicy::for_provider(Provider::OpenaiCompatible).timeout, Duration::from_secs(900));
+        assert_eq!(RetryPolicy::for_provider(Provider::Mistral).timeout, RetryPolicy::default().timeout);
     }
 
     #[test]

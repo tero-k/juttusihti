@@ -13,11 +13,15 @@
 use juttusihti_core::pricing::{Provider, Usage};
 use serde_json::{Value, json};
 
+use crate::chat_completions;
+
 use crate::{AiError, Auth, Endpoint, Outcome, Reply, Request, WebEvidence, WebSearch, WebSource};
 
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 
-pub fn auth_headers(provider: Provider, token: &str) -> Vec<(&'static str, String)> {
+/// Request headers for a credential. A server without a key gets none.
+pub fn auth_headers(provider: Provider, token: Option<&str>) -> Vec<(&'static str, String)> {
+    let Some(token) = token else { return Vec::new() };
     match provider {
         Provider::Anthropic => vec![("x-api-key", token.into()), ("anthropic-version", ANTHROPIC_VERSION.into())],
         Provider::Openai | Provider::Mistral | Provider::OpenaiCompatible => {
@@ -178,11 +182,9 @@ fn completion_body(e: &Endpoint, req: &Request) -> (String, Value) {
             }),
         ),
         Provider::Gemini => (format!("{}/v1beta/models/{}:generateContent", base(e), req.model), gemini_request(req)),
-        // Placeholder until the Chat Completions wire format lands; replies are rejected as unsupported.
-        Provider::Mistral | Provider::OpenaiCompatible => (
-            format!("{}/v1/chat/completions", base(e)),
-            json!({"model": req.model, "messages": [{"role": "user", "content": req.user}]}),
-        ),
+        Provider::Mistral | Provider::OpenaiCompatible => {
+            (format!("{}/v1/chat/completions", base(e)), chat_completions::body(req, true))
+        }
     }
 }
 
@@ -207,7 +209,9 @@ pub fn parse_count(provider: Provider, v: &Value) -> Result<u64, AiError> {
     let field = match provider {
         Provider::Anthropic | Provider::Openai => &v["input_tokens"],
         Provider::Gemini => &v["totalTokens"],
-        Provider::Mistral | Provider::OpenaiCompatible => return Err(AiError::Unsupported("not yet")),
+        Provider::Mistral | Provider::OpenaiCompatible => {
+            return Err(AiError::Unsupported("token counting is not available for this provider"));
+        }
     };
     field.as_u64().ok_or_else(|| AiError::Malformed("token count missing".into()))
 }
@@ -313,13 +317,13 @@ pub fn final_response_from_stream(bytes: &[u8]) -> Result<Value, AiError> {
     Err(AiError::Unknown("the response stream ended before the answer was complete".into()))
 }
 
-fn u(v: &Value) -> u64 {
+pub(crate) fn u(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
 
 /// Parses model text as JSON. Tolerates a Markdown code fence or prose
 /// around one JSON object; the result is still validated by the caller.
-fn json_or_text(text: String) -> Outcome {
+pub(crate) fn json_or_text(text: String) -> Outcome {
     let t = text.trim();
     let unfenced = t
         .strip_prefix("```json")
@@ -427,7 +431,7 @@ fn gemini_web(cand: &Value) -> WebEvidence {
 
 pub fn parse_completion(provider: Provider, v: &Value) -> Result<Reply, AiError> {
     match provider {
-        Provider::Mistral | Provider::OpenaiCompatible => Err(AiError::Unsupported("not yet")),
+        Provider::Mistral | Provider::OpenaiCompatible => chat_completions::parse(v),
         Provider::Anthropic => {
             let usage = &v["usage"];
             let usage = Usage {
@@ -599,6 +603,28 @@ mod tests {
         assert_eq!(b["input"][0]["content"], "sys");
         let (_, b) = completion(&ep(Provider::Gemini), &r);
         assert_eq!(b["generationConfig"]["responseJsonSchema"], r.schema);
+    }
+
+    #[test]
+    fn server_url_has_single_v1() {
+        let e = Endpoint::server("http://h:1".into(), None, true);
+        assert_eq!(completion(&e, &req()).0, "http://h:1/v1/chat/completions");
+        let (url, _) = completion(&Endpoint::official(Provider::Mistral, "k".into()), &req());
+        assert_eq!(url, "https://api.mistral.ai/v1/chat/completions");
+    }
+
+    #[test]
+    fn server_without_key_sends_no_auth_header() {
+        assert!(auth_headers(Provider::OpenaiCompatible, None).is_empty());
+        let h = auth_headers(Provider::OpenaiCompatible, Some("abc"));
+        assert_eq!(h, vec![("authorization", "Bearer abc".to_string())]);
+    }
+
+    #[test]
+    fn count_tokens_unsupported_for_chat_providers() {
+        for p in [Provider::Mistral, Provider::OpenaiCompatible] {
+            assert!(matches!(parse_count(p, &json!({})), Err(AiError::Unsupported(_))));
+        }
     }
 
     fn ep(p: Provider) -> Endpoint {
