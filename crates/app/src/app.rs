@@ -1426,7 +1426,7 @@ impl App {
                     Screen::Graph => self.graph.load().map(Message::Graph),
                     Screen::Timeline => self.timeline.load().map(Message::Timeline),
                     Screen::Map => self.map.load().map(Message::Map),
-                    Screen::Providers => self.providers.load().map(Message::Providers),
+                    Screen::Providers => self.providers.open().map(Message::Providers),
                     Screen::Settings => self.settings.load().map(Message::Settings),
                     Screen::Reader | Screen::Help => Task::none(),
                 }

@@ -23,6 +23,8 @@ const MISTRAL_KEYS: &str = "https://console.mistral.ai/api-keys";
 const MISTRAL_NOTE: &str = "A Mistral Pro or Team plan includes a monthly API allowance. When it runs out, requests \
      stop until next month unless pay-as-you-go is enabled. Costs here are shown at list price, since the app can't \
      see your remaining allowance.";
+const SPLIT_NOTE: &str = "Needs both the ChatGPT sign-in and an OpenAI API key with credit, set up on the Connect \
+     tab. If the credit runs out, headlines are rewritten on the plan without the check.";
 const GOOGLE_FACTCHECK_API: &str = "https://console.cloud.google.com/apis/library/factchecktools.googleapis.com";
 const CHATGPT_HELP: &str =
     "https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites";
@@ -198,11 +200,16 @@ impl State {
         }
     }
 
-    /// Loads the screen's data; reopening starts on Use with nothing open.
-    pub fn load(&mut self) -> Cmd<Msg> {
+    /// Opening the screen: starts on Use with nothing open, and loads its data.
+    pub fn open(&mut self) -> Cmd<Msg> {
         self.tab = Tab::Use;
         self.open = None;
         self.steps_open = false;
+        self.load()
+    }
+
+    /// Loads (or after a change, refreshes) the screen's data; the tab stays as it is.
+    fn load(&self) -> Cmd<Msg> {
         let db = self.db.clone();
         let limit_db = self.db.clone();
         Cmd::batch([
@@ -636,10 +643,7 @@ impl State {
                 .spacing(SPACE[1]),
             );
             if d.pay_with() == PayWith::Split {
-                col = col.push(style::note(
-                    "Needs both the ChatGPT sign-in and an OpenAI API key with credit, set up below. If the credit \
-                     runs out, headlines are rewritten on the plan without the check.",
-                ));
+                col = col.push(style::note(SPLIT_NOTE));
             }
         }
         if d.provider == Provider::OpenaiCompatible {
@@ -1194,11 +1198,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saving_a_key_stays_on_connect() {
+        let mut s = State::new(Db::new(Store::open_in_memory().unwrap()));
+        let _ = s.update(Msg::ConnectIt(Provider::Mistral));
+        let _ = s.update(Msg::Done(Ok("Key saved".into())));
+        assert_eq!((s.tab, s.open), (Tab::Connect, Some(Provider::Mistral)));
+    }
+
+    #[test]
+    fn split_note_points_to_connect() {
+        assert!(SPLIT_NOTE.contains("on the Connect tab"));
+        assert!(!SPLIT_NOTE.contains("below"));
+    }
+
+    #[tokio::test]
     async fn reopening_starts_on_use() {
         let mut s = State::new(Db::new(Store::open_in_memory().unwrap()));
         let _ = s.update(Msg::ConnectIt(Provider::Anthropic));
         let _ = s.update(Msg::ToggleSteps);
-        let _ = s.load();
+        let _ = s.open();
         assert_eq!((s.tab, s.open, s.steps_open), (Tab::Use, None, false));
     }
 
