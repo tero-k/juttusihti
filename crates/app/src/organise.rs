@@ -2645,7 +2645,7 @@ mod tests {
     fn compare_plan(st: &State, ready: Result<(), String>) -> Box<ComparePlan> {
         let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
         let input = with(st, |s| s.compare_input(MAX_TERMS, MAX_HEADLINES)).unwrap();
-        Box::new(ComparePlan::build(&d, input, Some(Price::chatgpt_plan(&d.model())), ready))
+        Box::new(ComparePlan::build(&d, input, Some(Price::chatgpt_plan(&d.model().unwrap_or_default())), ready))
     }
 
     fn pending(st: &State) -> Option<(i64, CompareDraft)> {
@@ -3327,7 +3327,7 @@ mod tests {
     fn simplify_plan(st: &State, groups: &[Option<GroupId>]) -> Box<SimplifyPlan> {
         let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
         let input = with(st, |s| s.simplify_input(groups)).unwrap();
-        Box::new(SimplifyPlan::build(&d, input, Some(Price::chatgpt_plan(&d.model())), Ok(())))
+        Box::new(SimplifyPlan::build(&d, input, Some(Price::chatgpt_plan(&d.model().unwrap_or_default())), Ok(())))
     }
 
     fn pending_simplify(st: &State) -> Option<(i64, SimplifyDraft)> {

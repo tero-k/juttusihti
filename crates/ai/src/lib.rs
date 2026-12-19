@@ -65,6 +65,9 @@ fn official_base(provider: Provider) -> &'static str {
         Provider::Anthropic => "https://api.anthropic.com",
         Provider::Openai => "https://api.openai.com",
         Provider::Gemini => "https://generativelanguage.googleapis.com",
+        Provider::Mistral => "https://api.mistral.ai",
+        // The user's own server: its address comes from settings, not a constant.
+        Provider::OpenaiCompatible => "",
     }
 }
 

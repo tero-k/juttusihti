@@ -42,10 +42,13 @@ pub fn can_check(has_fulltext: bool, feed_content: Option<&str>, body: &str) -> 
 
 /// The defaults' provider with its Quality model; an explicit model only
 /// when the defaults are on the Quality tier.
-fn fact_check_model(d: &AiDefaults) -> String {
+fn fact_check_model(d: &AiDefaults) -> Result<String, String> {
     match (&d.model, d.tier) {
-        (Some(m), Tier::Quality) => m.clone(),
-        _ => recommended(d.provider, Tier::Quality).model.to_string(),
+        (Some(m), Tier::Quality) => Ok(m.clone()),
+        _ => recommended(d.provider, Tier::Quality)
+            .map(|r| r.model.to_string())
+            .or_else(|| d.model.clone())
+            .ok_or_else(|| juttusihti_core::ai_defaults::NO_MODEL.to_string()),
     }
 }
 
@@ -318,7 +321,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// Google Fact Check key is stored; sends nothing.
 async fn plan(db: Db, catalog: Catalog, id: ArticleId) -> Result<Box<Plan>, String> {
     let d = ai_setup::defaults(&db).await?;
-    let (provider, billing, model) = (d.provider, d.billing(), fact_check_model(&d));
+    let (provider, billing, model) = (d.provider, d.billing(), fact_check_model(&d)?);
     // The clickbait check plays no part in a fact check, so its key is not needed.
     let mut credentials = d;
     credentials.clickbait.enabled = false;
@@ -405,6 +408,7 @@ fn limit_line(billing: Billing, limit: Micros) -> String {
     match billing {
         Billing::ChatGptPlan => "Your ChatGPT plan's usage limits apply.".into(),
         Billing::ApiKey => format!("Limit {} per check", format_usd(limit)),
+        Billing::OwnServer => "No charge on your own server.".into(),
     }
 }
 
@@ -412,6 +416,7 @@ fn limit_line(billing: Billing, limit: Micros) -> String {
 fn estimate_line(billing: Billing, e: &FactCheckEstimate) -> String {
     match (billing, e.expected, e.conservative) {
         (Billing::ChatGptPlan, _, _) => "On your ChatGPT plan".into(),
+        (Billing::OwnServer, _, _) => "On your own server, no charge".into(),
         (_, Some(_), Some(_)) => format!(
             "About {}, at most about {}",
             cost_text(Some(billing), e.expected),
@@ -589,11 +594,11 @@ mod tests {
     fn fact_check_uses_quality_model() {
         let p = Provider::Anthropic;
         let fast = AiDefaults { provider: p, tier: Tier::Fast, model: Some("my-fast".into()), ..Default::default() };
-        assert_eq!(fact_check_model(&fast), recommended(p, Tier::Quality).model);
+        assert_eq!(fact_check_model(&fast).unwrap(), recommended(p, Tier::Quality).unwrap().model);
         let quality = AiDefaults { tier: Tier::Quality, ..fast.clone() };
-        assert_eq!(fact_check_model(&quality), "my-fast");
+        assert_eq!(fact_check_model(&quality).unwrap(), "my-fast");
         let plain = AiDefaults { model: None, ..quality };
-        assert_eq!(fact_check_model(&plain), recommended(p, Tier::Quality).model);
+        assert_eq!(fact_check_model(&plain).unwrap(), recommended(p, Tier::Quality).unwrap().model);
     }
 
     fn plan(article: i64) -> Plan {

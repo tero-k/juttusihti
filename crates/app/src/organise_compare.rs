@@ -56,7 +56,7 @@ impl ComparePlan {
         Self {
             provider: d.provider,
             billing: d.billing(),
-            model: d.model(),
+            model: d.model().unwrap_or_default(),
             input,
             tokens: worst.total(),
             cost,
@@ -147,6 +147,7 @@ pub(crate) fn limit_line(billing: Billing, limits: &Limits) -> String {
     match billing {
         Billing::ChatGptPlan => format!("{limit} Your ChatGPT plan's usage limits apply."),
         Billing::ApiKey => limit,
+        Billing::OwnServer => format!("{limit} No charge on your own server."),
     }
 }
 
@@ -167,7 +168,7 @@ pub async fn plan(db: Db, catalog: Catalog) -> Result<Box<ComparePlan>, String> 
     d.clickbait.enabled = false;
     let ready = ai_setup::readiness(&d).await;
     let input = db.call(|s| s.compare_input(MAX_TERMS, MAX_HEADLINES)).await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
+    let price = catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(ComparePlan::build(&d, input, price, ready)))
 }
 
@@ -1366,7 +1367,7 @@ mod tests {
 
     fn plan(input: CompareInput) -> ComparePlan {
         let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
-        let price = Some(juttusihti_core::pricing::Price::chatgpt_plan(&d.model()));
+        let price = Some(juttusihti_core::pricing::Price::chatgpt_plan(&d.model().unwrap_or_default()));
         ComparePlan::build(&d, input, price, Ok(()))
     }
 

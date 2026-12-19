@@ -154,7 +154,14 @@ impl State {
         let Some(d) = &self.defaults else { return Cmd::none() };
         self.generation += 1;
         let generation = self.generation;
-        let config = d.quick_config(self.scope.clone(), &self.scope_label, &self.tasks);
+        let config = match d.quick_config(self.scope.clone(), &self.scope_label, &self.tasks) {
+            Ok(c) => c,
+            Err(e) => {
+                self.estimate = None;
+                self.result = Some((Err(e), None));
+                return Cmd::none();
+            }
+        };
         let (db, catalog) = (self.db.clone(), self.catalog.clone());
         Cmd::perform(
             async move {

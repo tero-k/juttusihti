@@ -34,7 +34,7 @@ const CLAIMS_IN_FLIGHT: usize = 3;
 fn claims_in_flight(billing: Billing) -> usize {
     match billing {
         Billing::ChatGptPlan => MAX_CLAIMS,
-        Billing::ApiKey => CLAIMS_IN_FLIGHT,
+        Billing::ApiKey | Billing::OwnServer => CLAIMS_IN_FLIGHT,
     }
 }
 /// Published fact checks passed to the model per claim.

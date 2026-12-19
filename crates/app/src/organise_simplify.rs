@@ -57,7 +57,7 @@ impl SimplifyPlan {
         Self {
             provider: d.provider,
             billing: d.billing(),
-            model: d.model(),
+            model: d.model().unwrap_or_default(),
             input,
             tokens: worst.total(),
             cost,
@@ -125,7 +125,7 @@ pub async fn plan(db: Db, catalog: Catalog, groups: Vec<Option<GroupId>>) -> Res
     d.clickbait.enabled = false;
     let ready = ai_setup::readiness(&d).await;
     let input = db.call(move |s| s.simplify_input(&groups)).await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
+    let price = catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(SimplifyPlan::build(&d, input, price, ready)))
 }
 
@@ -546,7 +546,7 @@ mod tests {
 
     fn plan(input: SimplifyInput) -> SimplifyPlan {
         let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
-        let price = Some(Price::chatgpt_plan(&d.model()));
+        let price = Some(Price::chatgpt_plan(&d.model().unwrap_or_default()));
         SimplifyPlan::build(&d, input, price, Ok(()))
     }
 

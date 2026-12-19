@@ -346,7 +346,7 @@ impl State {
                     self.defaults_applied = true;
                     self.provider = d.provider;
                     self.pay_with = d.pay_with();
-                    self.model = d.model();
+                    self.model = d.model().unwrap_or_default();
                     self.tasks = d.tasks.clone();
                     if let Some(c) = d.max_cost {
                         self.max_cost = format_usd(c).trim_start_matches('$').to_string();
@@ -398,8 +398,8 @@ impl State {
                     self.pay_with = PayWith::ApiKey;
                 }
                 self.model = juttusihti_core::ai_defaults::recommended(p, juttusihti_core::ai_defaults::Tier::Fast)
-                    .model
-                    .to_string();
+                    .map(|r| r.model.to_string())
+                    .unwrap_or_default();
                 self.invalidate();
             }
             Msg::PayWith(p) => {
@@ -672,7 +672,7 @@ impl State {
         let mut provider = column![
             style::heading("AI provider and model"),
             row![
-                pick_list(&Provider::ALL[..], Some(self.provider), Msg::Provider)
+                pick_list(&crate::providers::OFFERED[..], Some(self.provider), Msg::Provider)
                     .style(style::pick_list)
                     .menu_style(style::menu)
                     .text_size(SIZE_BODY),
@@ -694,10 +694,12 @@ impl State {
         .spacing(SPACE[1]);
         {
             use juttusihti_core::ai_defaults::{Tier, recommended};
-            let fast = recommended(self.provider, Tier::Fast);
-            let quality = recommended(self.provider, Tier::Quality);
-            provider =
-                provider.push(style::note(format!("Recommended — fast: {} · quality: {}", fast.model, quality.model)));
+            if let (Some(fast), Some(quality)) =
+                (recommended(self.provider, Tier::Fast), recommended(self.provider, Tier::Quality))
+            {
+                provider = provider
+                    .push(style::note(format!("Recommended — fast: {} · quality: {}", fast.model, quality.model)));
+            }
         }
         if self.provider == Provider::Openai {
             let pay_with = Some(self.pay_with);
@@ -1119,6 +1121,7 @@ pub(crate) async fn endpoint(provider: Provider, billing: Billing) -> Result<jut
     match billing {
         Billing::ChatGptPlan => crate::plan::session().await.map(juttusihti_ai::Endpoint::chatgpt),
         Billing::ApiKey => api_key_endpoint(provider).await,
+        Billing::OwnServer => Err("Your own server is not set up yet.".into()),
     }
 }
 

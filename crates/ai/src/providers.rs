@@ -20,7 +20,9 @@ pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 pub fn auth_headers(provider: Provider, token: &str) -> Vec<(&'static str, String)> {
     match provider {
         Provider::Anthropic => vec![("x-api-key", token.into()), ("anthropic-version", ANTHROPIC_VERSION.into())],
-        Provider::Openai => vec![("authorization", format!("Bearer {token}"))],
+        Provider::Openai | Provider::Mistral | Provider::OpenaiCompatible => {
+            vec![("authorization", format!("Bearer {token}"))]
+        }
         Provider::Gemini => vec![("x-goog-api-key", token.into())],
     }
 }
@@ -80,7 +82,7 @@ pub fn completion(e: &Endpoint, req: &Request) -> (String, Value) {
             // Claude thinks by default and the thinking counts toward
             // max_tokens, so without this small caps truncate the answer.
             Provider::Anthropic => body["output_config"]["effort"] = json!(effort),
-            Provider::Gemini => {}
+            Provider::Gemini | Provider::Mistral | Provider::OpenaiCompatible => {}
         }
     }
     (url, body)
@@ -116,6 +118,8 @@ pub fn has_effort(body: &Value) -> bool {
 fn add_search(e: &Endpoint, body: &mut Value, search: WebSearch) {
     let max_uses = search.max_uses;
     match e.provider {
+        // No web search on these yet (`Provider::supports_web_search`).
+        Provider::Mistral | Provider::OpenaiCompatible => {}
         Provider::Anthropic => {
             body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search", "max_uses": max_uses}]);
             // Search citations cannot be combined with structured outputs.
@@ -174,6 +178,11 @@ fn completion_body(e: &Endpoint, req: &Request) -> (String, Value) {
             }),
         ),
         Provider::Gemini => (format!("{}/v1beta/models/{}:generateContent", base(e), req.model), gemini_request(req)),
+        // Placeholder until the Chat Completions wire format lands; replies are rejected as unsupported.
+        Provider::Mistral | Provider::OpenaiCompatible => (
+            format!("{}/v1/chat/completions", base(e)),
+            json!({"model": req.model, "messages": [{"role": "user", "content": req.user}]}),
+        ),
     }
 }
 
@@ -189,6 +198,8 @@ pub fn count_tokens(e: &Endpoint, req: &Request) -> (String, Value) {
             inner["model"] = json!(format!("models/{}", req.model));
             (format!("{}/v1beta/models/{}:countTokens", base(e), req.model), json!({"generateContentRequest": inner}))
         }
+        // No token counting endpoint on these.
+        Provider::Mistral | Provider::OpenaiCompatible => (String::new(), Value::Null),
     }
 }
 
@@ -196,6 +207,7 @@ pub fn parse_count(provider: Provider, v: &Value) -> Result<u64, AiError> {
     let field = match provider {
         Provider::Anthropic | Provider::Openai => &v["input_tokens"],
         Provider::Gemini => &v["totalTokens"],
+        Provider::Mistral | Provider::OpenaiCompatible => return Err(AiError::Unsupported("not yet")),
     };
     field.as_u64().ok_or_else(|| AiError::Malformed("token count missing".into()))
 }
@@ -415,6 +427,7 @@ fn gemini_web(cand: &Value) -> WebEvidence {
 
 pub fn parse_completion(provider: Provider, v: &Value) -> Result<Reply, AiError> {
     match provider {
+        Provider::Mistral | Provider::OpenaiCompatible => Err(AiError::Unsupported("not yet")),
         Provider::Anthropic => {
             let usage = &v["usage"];
             let usage = Usage {

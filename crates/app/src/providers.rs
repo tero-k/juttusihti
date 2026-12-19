@@ -99,6 +99,9 @@ async fn save_limit(db: &Db, m: Micros) -> Result<(), String> {
     db.call(move |s| s.set_fact_check_limit(m)).await
 }
 
+/// Providers the AI setup screens offer so far (Mistral and servers follow in a later task).
+pub(crate) const OFFERED: [Provider; 3] = [Provider::Anthropic, Provider::Openai, Provider::Gemini];
+
 fn idx(p: Provider) -> usize {
     Provider::ALL.iter().position(|x| *x == p).unwrap_or(0)
 }
@@ -407,7 +410,7 @@ impl State {
             style::note("Used by the ✨ AI button above every article list. Set once; change any time."),
             row![
                 label("Provider"),
-                pick_list(&Provider::ALL[..], Some(d.provider), Msg::SetProvider)
+                pick_list(&OFFERED[..], Some(d.provider), Msg::SetProvider)
                     .style(style::pick_list)
                     .menu_style(style::menu)
                     .text_size(SIZE_BODY),
@@ -444,7 +447,8 @@ impl State {
         }
         let mut tiers = column![].spacing(SPACE[0]);
         for t in Tier::ALL {
-            tiers = tiers.push(style::choice(recommended(d.provider, t).note, t, Some(d.tier), Msg::SetTier));
+            let note = recommended(d.provider, t).map_or("", |r| r.note);
+            tiers = tiers.push(style::choice(note, t, Some(d.tier), Msg::SetTier));
         }
         col = col.push(
             row![
@@ -462,7 +466,7 @@ impl State {
             .spacing(SPACE[1]),
         );
         if d.model.is_some() {
-            col = col.push(style::note(format!("Using model {}", d.model())));
+            col = col.push(style::note(format!("Using model {}", ai_setup::model_text(d))));
         }
         col = col.push(
             row![

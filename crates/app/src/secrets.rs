@@ -23,6 +23,9 @@ fn account(p: Provider) -> &'static str {
         Provider::Anthropic => "anthropic-api-key",
         Provider::Openai => "openai-api-key",
         Provider::Gemini => "gemini-api-key",
+        Provider::Mistral => "mistral-api-key",
+        // Keys of self-hosted servers are stored per server in a later task.
+        Provider::OpenaiCompatible => "openai-compatible-api-key",
     }
 }
 
@@ -105,7 +108,11 @@ pub fn delete(p: Provider) -> Result<(), String> {
 
 /// Which providers have a stored key.
 pub fn status() -> Vec<(Provider, Result<bool, String>)> {
-    Provider::ALL.iter().map(|p| (*p, get(*p).map(|k| k.is_some()))).collect()
+    Provider::ALL
+        .iter()
+        .filter(|p| **p != Provider::OpenaiCompatible)
+        .map(|p| (*p, get(*p).map(|k| k.is_some())))
+        .collect()
 }
 
 pub fn chatgpt_registration() -> Result<Option<Registration>, String> {

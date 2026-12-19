@@ -55,7 +55,7 @@ impl Plan {
         Self {
             provider: d.provider,
             billing: d.billing(),
-            model: d.model(),
+            model: d.model().unwrap_or_default(),
             tokens: worst.total(),
             cost: price.as_ref().and_then(|p| p.cost(&worst, false)),
             price,
@@ -123,7 +123,7 @@ pub async fn plan(db: Db, catalog: Catalog, filter: ListFilter) -> Result<Box<Pl
             Ok((articles, eligible, s.category_vocabulary()?))
         })
         .await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
+    let price = catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(Plan::build(&d, articles, eligible, vocabulary, price, ready)))
 }
 
@@ -242,7 +242,7 @@ mod tests {
     fn the_plan_is_bounded_and_mirrors_the_limits() {
         let d = AiDefaults { billing: Billing::ChatGptPlan, max_tokens: Some(10), ..Default::default() };
         let one = vec![ArticleForCategorizing { id: 1, title: "T".into(), text: "D".into() }];
-        let p = Plan::build(&d, one, 7, Vocabulary::default(), Some(Price::chatgpt_plan(&d.model())), Ok(()));
+        let p = Plan::build(&d, one, 7, Vocabulary::default(), Some(Price::chatgpt_plan(&d.model().unwrap_or_default())), Ok(()));
         assert_eq!(p.heading(), "Find categories for the next article");
         assert!(p.blocker().unwrap().contains("more than the per-run limit"));
         let p = Plan { limits: Limits { max_tokens: None, ..p.limits }, ..p };

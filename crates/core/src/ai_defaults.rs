@@ -12,6 +12,9 @@ use crate::search::SearchQuery;
 use crate::store::Store;
 use crate::{Result, pricing::Micros};
 
+/// Shown when a run needs a model and none is chosen (self-hosted servers have no default).
+pub const NO_MODEL: &str = "Pick a model under AI setup.";
+
 const SETTING: &str = "ai_defaults";
 
 /// Speed/quality preference.
@@ -52,7 +55,7 @@ pub struct Recommendation {
 }
 
 /// Recommendations as of 2026-10-27 (prices in `pricing/catalog.json`).
-pub const RECOMMENDED: [Recommendation; 6] = [
+pub const RECOMMENDED: [Recommendation; 8] = [
     Recommendation {
         provider: Provider::Openai,
         tier: Tier::Fast,
@@ -89,10 +92,24 @@ pub const RECOMMENDED: [Recommendation; 6] = [
         model: "gemini-3.8-flash",
         note: "Gemini 3.8 Flash: stronger results; $0.75 / $3.75 per million tokens, doubling on 1 January 2027.",
     },
+    Recommendation {
+        provider: Provider::Mistral,
+        tier: Tier::Fast,
+        model: "mistral-small-4-0-26-03",
+        note: "Mistral Small 4: fast and cheap ($0.15 / $0.60 per million tokens in/out).",
+    },
+    Recommendation {
+        provider: Provider::Mistral,
+        tier: Tier::Quality,
+        model: "mistral-large-4-0",
+        note: "Mistral Large 4: stronger summaries and story relations ($0.70 / $2.10 per million tokens in/out).",
+    },
 ];
 
-pub fn recommended(provider: Provider, tier: Tier) -> &'static Recommendation {
-    RECOMMENDED.iter().find(|r| r.provider == provider && r.tier == tier).expect("every provider has every tier")
+/// The built-in recommendation; none for a self-hosted server, whose models
+/// the user picks from the server's own list.
+pub fn recommended(provider: Provider, tier: Tier) -> Option<&'static Recommendation> {
+    RECOMMENDED.iter().find(|r| r.provider == provider && r.tier == tier)
 }
 
 /// Which tier suits each task, shown next to the task.
@@ -117,7 +134,7 @@ pub enum PayWith {
 impl PayWith {
     pub fn of(billing: Billing, check: &ClickbaitCheck) -> Self {
         match billing {
-            Billing::ApiKey => PayWith::ApiKey,
+            Billing::ApiKey | Billing::OwnServer => PayWith::ApiKey,
             Billing::ChatGptPlan if check.on_api_credit => PayWith::Split,
             Billing::ChatGptPlan => PayWith::ChatGptPlan,
         }
@@ -183,13 +200,19 @@ impl Default for AiDefaults {
 
 impl AiDefaults {
     /// The model to use: an explicit choice, else the tier's recommendation.
-    pub fn model(&self) -> String {
-        self.model.clone().unwrap_or_else(|| recommended(self.provider, self.tier).model.to_string())
+    /// `None` when neither is available (a server model must be picked).
+    pub fn model(&self) -> Option<String> {
+        self.model.clone().or_else(|| recommended(self.provider, self.tier).map(|r| r.model.to_string()))
     }
 
-    /// Only OpenAI can be billed to a ChatGPT plan.
+    /// Only OpenAI can be billed to a ChatGPT plan; only a self-hosted server
+    /// can be billed as your own server.
     pub fn billing(&self) -> Billing {
-        if self.provider == Provider::Openai { self.billing } else { Billing::ApiKey }
+        match self.provider {
+            Provider::Openai => self.billing,
+            Provider::OpenaiCompatible if matches!(self.billing, Billing::ApiKey | Billing::OwnServer) => self.billing,
+            _ => Billing::ApiKey,
+        }
     }
 
     pub fn pay_with(&self) -> PayWith {
@@ -203,13 +226,14 @@ impl AiDefaults {
 
     /// A quick analysis of the newest articles matching `scope`, with
     /// headlines and descriptions (the cheapest useful depth) and cache reuse.
-    pub fn quick_config(&self, scope: SearchQuery, scope_label: &str, tasks: &BTreeSet<Task>) -> AnalysisConfig {
-        AnalysisConfig {
+    pub fn quick_config(&self, scope: SearchQuery, scope_label: &str, tasks: &BTreeSet<Task>) -> std::result::Result<AnalysisConfig, String> {
+        let model = self.model().ok_or(NO_MODEL)?;
+        Ok(AnalysisConfig {
             scope,
             range_label: scope_label.to_string(),
             provider: self.provider,
             billing: self.billing(),
-            model: self.model(),
+            model,
             depth: Depth::HeadlinesAndDescriptions,
             tasks: tasks.clone(),
             limits: Limits {
@@ -225,7 +249,7 @@ impl AiDefaults {
             relevance_criteria: None,
             clickbait: self.clickbait.clone(),
             parallel_requests: self.parallel_requests,
-        }
+        })
     }
 }
 
@@ -248,22 +272,33 @@ mod tests {
     #[test]
     fn every_recommendation_has_a_known_price() {
         let catalog = Catalog::builtin();
-        let day = "2026-10-27".parse().unwrap();
+        let day = "2026-12-19".parse().unwrap();
         for r in RECOMMENDED {
             assert!(catalog.lookup(r.provider, r.model, day).is_some(), "{} has no price", r.model);
         }
-        for p in Provider::ALL {
+        for p in Provider::ALL.into_iter().filter(|p| *p != Provider::OpenaiCompatible) {
             for t in Tier::ALL {
-                assert_eq!(recommended(p, t).provider, p);
+                assert_eq!(recommended(p, t).unwrap().provider, p);
             }
         }
+    }
+
+    #[test]
+    fn server_has_no_recommendation_and_no_default_model() {
+        assert!(recommended(Provider::OpenaiCompatible, Tier::Fast).is_none());
+        let d = AiDefaults { provider: Provider::OpenaiCompatible, billing: Billing::OwnServer, ..Default::default() };
+        assert_eq!(d.model(), None);
+        assert_eq!(d.billing(), Billing::OwnServer);
+        let m = AiDefaults { provider: Provider::Mistral, billing: Billing::OwnServer, ..Default::default() };
+        assert_eq!(m.billing(), Billing::ApiKey);
+        assert!(m.model().is_some());
     }
 
     #[test]
     fn quick_config_is_cheap_and_bounded() {
         let d = AiDefaults { provider: Provider::Openai, billing: Billing::ChatGptPlan, ..Default::default() };
         let tasks: BTreeSet<Task> = [Task::Headlines].into_iter().collect();
-        let c = d.quick_config(SearchQuery { text: "sähkö".into(), ..Default::default() }, "All articles", &tasks);
+        let c = d.quick_config(SearchQuery { text: "sähkö".into(), ..Default::default() }, "All articles", &tasks).unwrap();
         assert_eq!(c.model, "gpt-6-luna");
         assert_eq!(c.billing, Billing::ChatGptPlan);
         assert_eq!(c.depth, Depth::HeadlinesAndDescriptions, "no full text in quick runs");
@@ -304,9 +339,9 @@ mod tests {
         s.set_ai_defaults(&d).unwrap();
         assert_eq!(s.ai_defaults().unwrap(), d);
         assert_eq!(d.billing(), Billing::ApiKey, "only OpenAI bills a ChatGPT plan");
-        assert_eq!(d.model(), "gemini-3.5-flash-lite");
+        assert_eq!(d.model().as_deref(), Some("gemini-3.5-flash-lite"));
         d.model = Some("custom".into());
-        assert_eq!(d.model(), "custom");
+        assert_eq!(d.model().as_deref(), Some("custom"));
         s.set_setting("ai_defaults", "{not json").unwrap();
         assert_eq!(s.ai_defaults().unwrap(), AiDefaults::default(), "corrupt settings fall back");
     }

@@ -40,6 +40,9 @@ pub async fn save(db: &Db, d: AiDefaults) -> Result<(), String> {
 /// Whether the credentials for `d` are in place; the error says what to do.
 pub async fn readiness(d: &AiDefaults) -> Result<(), String> {
     let provider = d.provider;
+    if d.model().is_none() {
+        return Err(juttusihti_core::ai_defaults::NO_MODEL.into());
+    }
     match d.billing() {
         Billing::ChatGptPlan => match plan::status().await? {
             Some(_) if d.check_on_api_credit() => match blocking(move || secrets::get(provider)).await? {
@@ -53,18 +56,26 @@ pub async fn readiness(d: &AiDefaults) -> Result<(), String> {
             Some(_) => Ok(()),
             None => Err(format!("Add a {provider} API key under AI setup first.")),
         },
+        Billing::OwnServer => Err("Your own server is not set up yet.".into()),
     }
 }
 
 /// "gpt-6-luna on your ChatGPT plan" / "claude-haiku-5-5 (API key)".
 pub fn describe(d: &AiDefaults) -> String {
+    let model = model_text(d);
     match d.billing() {
         Billing::ChatGptPlan if d.check_on_api_credit() => {
-            format!("{} on your ChatGPT plan, clickbait check on API credit", d.model())
+            format!("{model} on your ChatGPT plan, clickbait check on API credit")
         }
-        Billing::ChatGptPlan => format!("{} on your ChatGPT plan", d.model()),
-        Billing::ApiKey => format!("{} · {}", d.provider, d.model()),
+        Billing::ChatGptPlan => format!("{model} on your ChatGPT plan"),
+        Billing::ApiKey => format!("{} · {model}", d.provider),
+        Billing::OwnServer => format!("{model} on your own server"),
     }
+}
+
+/// The model for display: "—" when none is chosen yet.
+pub fn model_text(d: &AiDefaults) -> String {
+    d.model().unwrap_or_else(|| "—".into())
 }
 
 #[cfg(test)]

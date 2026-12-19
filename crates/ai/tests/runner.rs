@@ -24,6 +24,9 @@ use common::{Mock, MockReply, Recorded, mock};
 
 const API_KEY: &str = "test-key-123";
 
+/// Providers with a wire format so far (Mistral and OpenAI-compatible come with Task 4).
+const WIRE_FORMATS: [Provider; 3] = [Provider::Anthropic, Provider::Openai, Provider::Gemini];
+
 // ---- provider envelopes --------------------------------------------------------------
 
 fn user_text(provider: Provider, body: &Value) -> String {
@@ -33,6 +36,7 @@ fn user_text(provider: Provider, body: &Value) -> String {
         // the only item on a ChatGPT plan (system text is in `instructions`).
         Provider::Openai => body["input"].as_array().and_then(|a| a.last()).and_then(|m| m["content"].as_str()),
         Provider::Gemini => body["contents"][0]["parts"][0]["text"].as_str(),
+        Provider::Mistral | Provider::OpenaiCompatible => unreachable!("no wire format yet"),
     }
     .unwrap_or_default()
     .to_string()
@@ -60,6 +64,7 @@ fn envelope(provider: Provider, payload: &Value, input: u64, output: u64) -> Val
             "candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}],
             "usageMetadata": {"promptTokenCount": input, "candidatesTokenCount": output, "thoughtsTokenCount": 0}
         }),
+        Provider::Mistral | Provider::OpenaiCompatible => unreachable!("no wire format yet"),
     }
 }
 
@@ -74,6 +79,7 @@ fn good_model(provider: Provider) -> impl Fn(&Recorded, usize) -> MockReply + Se
             Provider::Anthropic => r.body["output_config"]["format"]["schema"]["properties"].clone(),
             Provider::Openai => r.body["text"]["format"]["schema"]["properties"].clone(),
             Provider::Gemini => r.body["generationConfig"]["responseJsonSchema"]["properties"].clone(),
+            Provider::Mistral | Provider::OpenaiCompatible => unreachable!("no wire format yet"),
         };
         let user = user_text(provider, &r.body);
         let items = articles_in(&user);
@@ -113,6 +119,8 @@ fn model_for(p: Provider) -> &'static str {
         Provider::Anthropic => "claude-haiku-5-5",
         Provider::Openai => "gpt-6-luna",
         Provider::Gemini => "gemini-3.8-flash",
+        Provider::Mistral => "mistral-small-4-0-26-03",
+        Provider::OpenaiCompatible => "local-model",
     }
 }
 
@@ -210,7 +218,7 @@ fn ledger_rows(db: &Arc<Mutex<Store>>) -> Vec<(String, Option<i64>)> {
 
 #[tokio::test]
 async fn full_run_on_every_provider() {
-    for provider in Provider::ALL {
+    for provider in WIRE_FORMATS {
         let db = seed(3);
         let cfg = config(provider, &[Task::Labels, Task::Entities, Task::Relevance, Task::Related, Task::Summary]);
         let sid = session(&db, &cfg);
@@ -228,6 +236,7 @@ async fn full_run_on_every_provider() {
                 Provider::Openai => assert_eq!(r.body["store"], false),
                 Provider::Anthropic => assert!(r.headers.contains("anthropic-version: 2026-10-21")),
                 Provider::Gemini => assert!(r.path.starts_with("/v1beta/models/gemini-3.8-flash:generateContent")),
+                Provider::Mistral | Provider::OpenaiCompatible => unreachable!(),
             }
         }
 
@@ -554,7 +563,7 @@ async fn preconditions_are_enforced() {
 
 #[tokio::test]
 async fn provider_token_counting() {
-    for provider in Provider::ALL {
+    for provider in WIRE_FORMATS {
         let m = mock(Arc::new(move |r: &Recorded, _| {
             ok(match provider {
                 Provider::Gemini => {
@@ -569,6 +578,7 @@ async fn provider_token_counting() {
                     assert_eq!(r.path, "/v1/responses/input_tokens");
                     json!({"input_tokens": 321, "object": "response.input_tokens"})
                 }
+                Provider::Mistral | Provider::OpenaiCompatible => unreachable!(),
             })
         }))
         .await;

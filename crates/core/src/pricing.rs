@@ -20,17 +20,28 @@ pub enum Provider {
     Anthropic,
     Openai,
     Gemini,
+    Mistral,
+    /// A self-hosted or home-server endpoint speaking the OpenAI Chat Completions API.
+    OpenaiCompatible,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 3] = [Provider::Anthropic, Provider::Openai, Provider::Gemini];
+    pub const ALL: [Provider; 5] =
+        [Provider::Anthropic, Provider::Openai, Provider::Gemini, Provider::Mistral, Provider::OpenaiCompatible];
 
     pub fn label(self) -> &'static str {
         match self {
             Provider::Anthropic => "Anthropic Claude",
             Provider::Openai => "OpenAI",
             Provider::Gemini => "Google Gemini",
+            Provider::Mistral => "Mistral AI",
+            Provider::OpenaiCompatible => "OpenAI-compatible server",
         }
+    }
+
+    /// Whether the provider's API offers web search to this app.
+    pub fn supports_web_search(self) -> bool {
+        !matches!(self, Provider::Mistral | Provider::OpenaiCompatible)
     }
 }
 
@@ -51,6 +62,8 @@ pub enum Billing {
     /// Usage counts against the plan's allowance; there is no per-token
     /// API charge.
     ChatGptPlan,
+    /// A model on the user's own server (OpenAI-compatible only): no charge.
+    OwnServer,
 }
 
 impl Billing {
@@ -58,6 +71,7 @@ impl Billing {
         match self {
             Billing::ApiKey => "API key",
             Billing::ChatGptPlan => "ChatGPT plan",
+            Billing::OwnServer => "your server",
         }
     }
 }
@@ -123,6 +137,26 @@ impl Price {
             reasoning: true,
             web_search_per_1k: zero,
             source: "charged to your ChatGPT plan, no API cost".into(),
+            verified_on: None,
+            manual: false,
+        }
+    }
+
+    /// Requests to the user's own server cost nothing: a known zero.
+    pub fn own_server(model: &str) -> Self {
+        let zero = Some(0);
+        Price {
+            provider: Provider::OpenaiCompatible,
+            model: model.to_string(),
+            currency: "USD".into(),
+            valid_from: None,
+            valid_until: None,
+            rates: Rates { input: zero, cached_input: zero, cache_write: zero, output: zero },
+            long_context: None,
+            batch_permille: None,
+            reasoning: true,
+            web_search_per_1k: None,
+            source: "your own server, no API cost".into(),
             verified_on: None,
             manual: false,
         }
@@ -334,6 +368,8 @@ impl Catalog {
         match billing {
             Billing::ChatGptPlan if provider == Provider::Openai => Some(Price::chatgpt_plan(model)),
             Billing::ChatGptPlan => None,
+            Billing::OwnServer if provider == Provider::OpenaiCompatible => Some(Price::own_server(model)),
+            Billing::OwnServer => None,
             Billing::ApiKey => self.lookup(provider, model, day).cloned(),
         }
     }
@@ -425,6 +461,25 @@ mod tests {
             c.lookup(Provider::Anthropic, "claude-opus-5-5", day("2026-10-25")).unwrap().rates.input,
             Some(1_000_000)
         );
+    }
+
+    #[test]
+    fn new_providers_round_trip_and_old_values_load() {
+        assert_eq!(serde_json::to_string(&Provider::OpenaiCompatible).unwrap(), "\"openai_compatible\"");
+        assert_eq!(serde_json::to_string(&Provider::Mistral).unwrap(), "\"mistral\"");
+        assert_eq!(serde_json::to_string(&Billing::OwnServer).unwrap(), "\"own_server\"");
+        assert_eq!(serde_json::from_str::<Provider>("\"gemini\"").unwrap(), Provider::Gemini);
+    }
+
+    #[test]
+    fn own_server_is_known_zero_and_public_server_unknown() {
+        let c = Catalog::builtin();
+        let day = "2026-12-19".parse().unwrap();
+        let p = c.price_for(Provider::OpenaiCompatible, "llama3", Billing::OwnServer, day).unwrap();
+        assert_eq!(p.rates.input, Some(0));
+        assert!(c.price_for(Provider::OpenaiCompatible, "llama3", Billing::ApiKey, day).is_none());
+        assert!(c.price_for(Provider::Mistral, "no-such-model", Billing::ApiKey, day).is_none());
+        assert!(c.price_for(Provider::Mistral, "mistral-large-4-0", Billing::OwnServer, day).is_none());
     }
 
     #[test]
