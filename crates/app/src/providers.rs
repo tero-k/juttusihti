@@ -312,7 +312,8 @@ impl State {
             }
             Msg::SetProvider(p) => {
                 let servers = self.servers.servers().to_vec();
-                return self.change_and_list(|d| switch_provider(d, p, &servers));
+                let signed_in = matches!(self.chatgpt, ChatGpt::SignedIn(_));
+                return self.change_and_list(|d| switch_provider(d, p, &servers, signed_in));
             }
             Msg::SetPayWith(p) => return self.change_and_list(|d| p.apply(&mut d.billing, &mut d.clickbait)),
             Msg::SetTier(t) => {
@@ -901,11 +902,16 @@ const FACT_LIMIT_NOTE: &str = concat!(
 /// Switches the default provider to `p`. Leaving a self-hosted server clears the server, its
 /// parallel-request setting and its billing; choosing servers picks the one chosen before, else
 /// the first one.
-fn switch_provider(d: &mut AiDefaults, p: Provider, servers: &[juttusihti_core::servers::Server]) {
+/// Switches the default provider. Coming back to OpenAI while signed in with ChatGPT pays with the
+/// plan again; other providers take an API key, which would otherwise stick.
+fn switch_provider(d: &mut AiDefaults, p: Provider, servers: &[juttusihti_core::servers::Server], signed_in: bool) {
     if d.provider == Provider::OpenaiCompatible && p != d.provider {
         d.parallel_requests = AiDefaults::default().parallel_requests;
         d.server = None;
         d.billing = Billing::ApiKey;
+    }
+    if p == Provider::Openai && d.provider != Provider::Openai && signed_in {
+        d.billing = Billing::ChatGptPlan;
     }
     d.provider = p;
     d.model = None;
@@ -956,13 +962,34 @@ mod tests {
             home: true,
         };
         let mut d = AiDefaults::default();
-        switch_provider(&mut d, Provider::OpenaiCompatible, std::slice::from_ref(&spark));
+        switch_provider(&mut d, Provider::OpenaiCompatible, std::slice::from_ref(&spark), false);
         assert_eq!((d.server, d.billing, d.parallel_requests), (Some(3), Billing::OwnServer, 1));
-        switch_provider(&mut d, Provider::Openai, &[spark]);
+        switch_provider(&mut d, Provider::Openai, &[spark], false);
         assert_eq!(d.server, None);
         assert_eq!(d.billing, Billing::ApiKey);
         assert_eq!(d.billing(), Billing::ApiKey);
         assert_eq!(d.parallel_requests, AiDefaults::default().parallel_requests);
+    }
+
+    #[test]
+    fn back_to_openai_uses_the_chatgpt_plan_when_signed_in() {
+        // After Mistral (API key only), OpenAI goes back to the subscription the user signed in with.
+        let mut d = AiDefaults { provider: Provider::Mistral, billing: Billing::ApiKey, ..Default::default() };
+        switch_provider(&mut d, Provider::Openai, &[], true);
+        assert_eq!(d.billing(), Billing::ChatGptPlan);
+        // Not signed in: the API key it was.
+        let mut d = AiDefaults { provider: Provider::Mistral, billing: Billing::ApiKey, ..Default::default() };
+        switch_provider(&mut d, Provider::Openai, &[], false);
+        assert_eq!(d.billing(), Billing::ApiKey);
+        // Also when leaving a home server.
+        let mut d =
+            AiDefaults { provider: Provider::OpenaiCompatible, billing: Billing::OwnServer, ..Default::default() };
+        switch_provider(&mut d, Provider::Openai, &[], true);
+        assert_eq!(d.billing(), Billing::ChatGptPlan);
+        // Choosing OpenAI again keeps an API key picked on purpose.
+        let mut d = AiDefaults { provider: Provider::Openai, billing: Billing::ApiKey, ..Default::default() };
+        switch_provider(&mut d, Provider::Openai, &[], true);
+        assert_eq!(d.billing(), Billing::ApiKey);
     }
 
     #[tokio::test]
