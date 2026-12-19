@@ -96,7 +96,7 @@ pub const RECOMMENDED: [Recommendation; 8] = [
     Recommendation {
         provider: Provider::Mistral,
         tier: Tier::Fast,
-        model: "mistral-small-4-0-26-03",
+        model: "mistral-small-2603",
         note: "Mistral Small 4: fast and cheap ($0.15 / $0.60 per million tokens in/out).",
     },
     Recommendation {

@@ -53,10 +53,24 @@ pub fn parse(v: &Value) -> Result<Reply, AiError> {
         Some("content_filter") => Outcome::Refused("content filter".into()),
         _ => match choice["message"]["refusal"].as_str().filter(|r| !r.is_empty()) {
             Some(r) => Outcome::Refused(r.chars().take(300).collect()),
-            None => json_or_text(choice["message"]["content"].as_str().unwrap_or_default().to_string()),
+            None => json_or_text(content_text(&choice["message"]["content"])),
         },
     };
-    Ok(Reply { outcome, usage, reasoning_tokens: 0, web: WebEvidence::default() })
+    let reasoning_tokens = u(&v["usage"]["completion_tokens_details"]["reasoning_tokens"]);
+    Ok(Reply { outcome, usage, reasoning_tokens, web: WebEvidence::default() })
+}
+
+/// The answer text: a plain string, or the `text` chunks of a chunked reply. Reasoning models
+/// (Mistral Large 4, Magistral) send their thinking as a separate chunk first; it is not the
+/// answer and is left out.
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(chunks) => {
+            chunks.iter().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect()
+        }
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -75,6 +89,24 @@ mod tests {
             web_search: None,
             schema_in_prompt: false,
         }
+    }
+
+    #[test]
+    fn reasoning_reply_reads_the_text_chunks_and_counts_thinking() {
+        // Mistral Large 4 (a reasoning model) answers with content chunks, thinking first.
+        let v = json!({
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "The user wants {\"answer\": ...}"}]},
+                {"type": "text", "text": "{\"answer\": "},
+                {"type": "text", "text": "\"Hi!\"}"}
+            ]}}],
+            "usage": {"prompt_tokens": 60, "completion_tokens": 127, "prompt_tokens_details": {"cached_tokens": 0},
+                      "completion_tokens_details": {"reasoning_tokens": 117}}
+        });
+        let r = parse(&v).unwrap();
+        assert_eq!(r.outcome, Outcome::Json(json!({"answer": "Hi!"})));
+        assert_eq!(r.reasoning_tokens, 117);
+        assert_eq!(r.usage.output, 127);
     }
 
     fn reply(finish: &str, content: &str, usage: Value) -> Value {

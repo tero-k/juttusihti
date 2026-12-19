@@ -128,7 +128,7 @@ fn model_for(p: Provider) -> &'static str {
         Provider::Anthropic => "claude-haiku-5-5",
         Provider::Openai => "gpt-6-luna",
         Provider::Gemini => "gemini-3.8-flash",
-        Provider::Mistral => "mistral-small-4-0-26-03",
+        Provider::Mistral => "mistral-small-2603",
         Provider::OpenaiCompatible => "local-model",
     }
 }

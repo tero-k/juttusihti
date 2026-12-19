@@ -108,7 +108,7 @@ async fn mistral_live() {
         eprintln!("MISTRAL_API_KEY not set; skipping");
         return;
     };
-    let model = std::env::var("JUTTUSIHTI_LIVE_MODEL").unwrap_or_else(|_| "mistral-small-4-0-26-03".into());
+    let model = std::env::var("JUTTUSIHTI_LIVE_MODEL").unwrap_or_else(|_| "mistral-small-2603".into());
     let client = Client::new(Endpoint::official(Provider::Mistral, key), RetryPolicy::default()).unwrap();
     list_and_complete(client, Some(model)).await;
 }

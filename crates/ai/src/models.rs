@@ -169,14 +169,14 @@ mod tests {
     #[test]
     fn mistral_list_drops_non_chat() {
         let v = json!({"data": [
-            {"id": "mistral-small-4-0-26-03", "capabilities": {"completion_chat": true}},
+            {"id": "mistral-small-2603", "capabilities": {"completion_chat": true}},
             {"id": "codestral-x", "capabilities": {"completion_chat": false}},
             {"id": "mistral-embed", "capabilities": {"completion_chat": false}},
             {"id": "mistral-ocr-latest", "capabilities": {"completion_chat": true}},
             {"id": "mistral-nocaps"}
         ]});
         let (m, _) = parse(Provider::Mistral, &v);
-        assert_eq!(ids(&m), ["mistral-small-4-0-26-03", "mistral-nocaps"]);
+        assert_eq!(ids(&m), ["mistral-small-2603", "mistral-nocaps"]);
     }
 
     #[test]
