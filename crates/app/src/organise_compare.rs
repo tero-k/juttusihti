@@ -21,6 +21,7 @@ use juttusihti_core::category_compare_merge::{
     MergedView, addable, effective_merge, effective_merges, merge_name, mergeable, merged_rows,
 };
 use juttusihti_core::category_limits::{Detail, Fill as Room};
+use juttusihti_core::estimate::unknown_price_note;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 
 use crate::db::Db;
@@ -126,6 +127,8 @@ pub(crate) fn over_limit(limits: &Limits, tokens: u64, cost: Option<Micros>, mod
         return Some(format!("This could use up to {} tokens, more than the per-run limit.", thousands(tokens)));
     }
     match (limits.max_cost, cost) {
+        // No price and no token limit: nothing bounds the run.
+        (_, None) if limits.max_tokens.is_none() => Some(unknown_price_note(model, None, limits.max_cost)),
         (Some(_), None) if !limits.allow_unknown_cost => {
             Some(format!("The price of {model} is unknown, so its cost cannot be limited."))
         }
@@ -134,6 +137,12 @@ pub(crate) fn over_limit(limits: &Limits, tokens: u64, cost: Option<Micros>, mod
         }
         _ => None,
     }
+}
+
+/// The note for an unpriced API-key run that goes ahead under a token limit.
+pub(crate) fn unknown_note(billing: Billing, cost: Option<Micros>, model: &str, limits: &Limits) -> Option<String> {
+    (billing == Billing::ApiKey && cost.is_none() && limits.max_tokens.is_some())
+        .then(|| unknown_price_note(model, limits.max_tokens, limits.max_cost))
 }
 
 pub(crate) fn limit_line(billing: Billing, limits: &Limits) -> String {
@@ -235,6 +244,9 @@ pub fn view_panel(panel: &Panel) -> Element<'_, Msg> {
                 style::note(p.limit_line()),
             ]
             .spacing(SPACE[1]);
+            if let Some(note) = unknown_note(p.billing, p.cost, &p.model, &p.limits) {
+                col = col.push(small(note));
+            }
             let blocker = p.blocker();
             if let Some(why) = &blocker {
                 col = col.push(text(why.clone()).size(SIZE_SMALL).style(style::danger));
@@ -1501,6 +1513,28 @@ mod tests {
             .insert(1, RowEdit { pairing: Pairing::With(12), choice: Some(Choice::Yours), ..RowEdit::default() });
         let Outcome::Approve(frozen) = c.update(CompareMsg::Apply, &m) else { panic!("Apply runs") };
         assert_eq!(frozen.edits[&1].pairing, Pairing::With(12));
+    }
+
+    #[test]
+    fn unpriced_run_needs_a_token_limit() {
+        let p = plan(input(3, 5));
+        let unpriced = ComparePlan { billing: Billing::ApiKey, cost: None, price: None, model: "m1".into(), ..p };
+        let none = Limits { max_tokens: None, max_cost: None, max_calls: None, allow_unknown_cost: false };
+        let no_limits = ComparePlan { limits: none, ..unpriced.clone() };
+        assert_eq!(
+            no_limits.blocker().as_deref(),
+            Some("No price is known for m1. Set a token limit under AI setup to run it.")
+        );
+        let with_tokens = ComparePlan {
+            limits: Limits { max_tokens: Some(1_000_000), allow_unknown_cost: true, ..none },
+            ..unpriced.clone()
+        };
+        assert_eq!(with_tokens.blocker(), None);
+        assert_eq!(
+            unknown_note(with_tokens.billing, with_tokens.cost, "m1", &with_tokens.limits).unwrap(),
+            "No price is known for m1. This run is limited to 1000000 tokens instead of a dollar limit; cost will show as unknown."
+        );
+        assert_eq!(unknown_note(Billing::OwnServer, Some(0), "m1", &with_tokens.limits), None);
     }
 
     #[test]

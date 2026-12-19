@@ -932,19 +932,12 @@ impl State {
             .size(SIZE_SMALL)
             .style(style::faint),
         );
-        let unpriced = config.billing == Billing::ApiKey && e.expected().cost.is_none();
-        if unpriced {
-            col = col.push(
-                container(
-                    text(unknown_price_note(&config.model, limits.max_tokens, limits.max_cost))
-                        .size(SIZE_SMALL)
-                        .style(style::body),
-                )
-                .padding(SPACE[1])
-                .style(style::card),
-            );
+        let (note, warnings) = estimate_notes(config, e);
+        if let Some(note) = note {
+            col = col
+                .push(container(text(note).size(SIZE_SMALL).style(style::body)).padding(SPACE[1]).style(style::card));
         }
-        for w in e.warnings.iter().filter(|w| !(unpriced && w.starts_with("No price is known"))) {
+        for w in warnings {
             col = col.push(
                 container(text(format!("⚠ {w}")).size(SIZE_SMALL).style(style::body))
                     .padding(SPACE[1])
@@ -1159,6 +1152,16 @@ fn paid_with(c: &AnalysisConfig) -> String {
 
 /// Dollar cost, or the plan for runs charged to a ChatGPT plan. A plan's own
 /// cost is a known zero, so any other cost is a clickbait check on API credit.
+/// The unknown-price note, when an API-key run goes ahead under a token
+/// limit, and the estimate's warnings (minus the plain unknown-price warning
+/// that the note replaces). Without a token limit the warning stays: the
+/// user must accept the unknown cost with the checkbox.
+fn estimate_notes<'a>(config: &AnalysisConfig, e: &'a Estimate) -> (Option<String>, Vec<&'a String>) {
+    let note = crate::organise_compare::unknown_note(config.billing, e.expected().cost, &config.model, &config.limits);
+    let warnings = e.warnings.iter().filter(|w| !(note.is_some() && w.starts_with("No price is known"))).collect();
+    (note, warnings)
+}
+
 pub fn cost_text(billing: Option<Billing>, cost: Option<Micros>) -> String {
     match (billing, cost) {
         (Some(Billing::ChatGptPlan), Some(0)) => "on your ChatGPT plan".into(),
@@ -1211,6 +1214,37 @@ fn iana_hint() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpriced_run_notes_depend_on_the_token_limit() {
+        let store = juttusihti_core::store::Store::open_in_memory().unwrap();
+        let d = juttusihti_core::ai_defaults::AiDefaults { model: Some("gpt-unpriced".into()), ..Default::default() };
+        let tasks = [Task::Headlines].into_iter().collect();
+        let est = |config: &AnalysisConfig| {
+            let scope = store.analysis_scope(config).unwrap();
+            let mut e = juttusihti_core::estimate::estimate(
+                config,
+                &scope,
+                0,
+                &Catalog::builtin(),
+                "2026-12-19".parse().unwrap(),
+            );
+            // An empty scope costs nothing; make the cost unknown as for an unpriced model with articles.
+            e.scenarios.get_mut(&Scenario::Expected).unwrap().cost = None;
+            e
+        };
+        let mut config = d.quick_config(SearchQuery::default(), "All", &tasks).unwrap();
+        let e = est(&config);
+        let (note, warnings) = estimate_notes(&config, &e);
+        assert!(note.unwrap().contains("This run is limited to 500000 tokens"));
+        assert!(!warnings.iter().any(|w| w.starts_with("No price is known")));
+        // No token limit: the checkbox path keeps the old warning, no "set a limit" note.
+        config.limits.max_tokens = None;
+        let e = est(&config);
+        let (note, warnings) = estimate_notes(&config, &e);
+        assert_eq!(note, None);
+        assert!(warnings.iter().any(|w| w.contains("you must accept that before a paid run")));
+    }
 
     #[test]
     fn cost_text_separates_api_credit_from_the_plan() {

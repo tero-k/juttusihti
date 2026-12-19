@@ -16,7 +16,7 @@ use juttusihti_core::store::ListFilter;
 
 use crate::category_sidebar::Msg;
 use crate::db::Db;
-use crate::organise_compare::{limit_line, over_limit, run_limits};
+use crate::organise_compare::{limit_line, over_limit, run_limits, unknown_note};
 use crate::research::{cost_text, thousands};
 use crate::style::{self, SIZE_SMALL, SPACE};
 use crate::{ai_setup, research};
@@ -123,7 +123,8 @@ pub async fn plan(db: Db, catalog: Catalog, filter: ListFilter) -> Result<Box<Pl
             Ok((articles, eligible, s.category_vocabulary()?))
         })
         .await?;
-    let price = catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
+    let price =
+        catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(Plan::build(&d, articles, eligible, vocabulary, price, ready)))
 }
 
@@ -202,6 +203,9 @@ pub fn view(panel: &Panel) -> Element<'_, Msg> {
                 style::note(p.limit_line()),
             ]
             .spacing(SPACE[1]);
+            if let Some(note) = unknown_note(p.billing, p.cost, &p.model, &p.limits) {
+                col = col.push(small(note));
+            }
             let blocker = p.blocker();
             if let Some(why) = &blocker {
                 col = col.push(text(why.clone()).size(SIZE_SMALL).style(style::danger));
@@ -242,7 +246,14 @@ mod tests {
     fn the_plan_is_bounded_and_mirrors_the_limits() {
         let d = AiDefaults { billing: Billing::ChatGptPlan, max_tokens: Some(10), ..Default::default() };
         let one = vec![ArticleForCategorizing { id: 1, title: "T".into(), text: "D".into() }];
-        let p = Plan::build(&d, one, 7, Vocabulary::default(), Some(Price::chatgpt_plan(&d.model().unwrap_or_default())), Ok(()));
+        let p = Plan::build(
+            &d,
+            one,
+            7,
+            Vocabulary::default(),
+            Some(Price::chatgpt_plan(&d.model().unwrap_or_default())),
+            Ok(()),
+        );
         assert_eq!(p.heading(), "Find categories for the next article");
         assert!(p.blocker().unwrap().contains("more than the per-run limit"));
         let p = Plan { limits: Limits { max_tokens: None, ..p.limits }, ..p };
