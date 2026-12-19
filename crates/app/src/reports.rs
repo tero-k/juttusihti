@@ -88,8 +88,8 @@ impl State {
                 tokio::task::spawn_blocking(move || -> Result<Box<Data>, String> {
                     let stats = worker.refresh().map_err(|e| e.to_string())?.recv().map_err(|e| e.to_string())?;
                     let stats = stats.map_err(|e| e.to_string())?;
-                    let now = chrono::Utc::now().timestamp();
-                    let offset = i64::from(chrono::Local::now().offset().local_minus_utc());
+                    let now = jiff::Timestamp::now().as_second();
+                    let offset = i64::from(jiff::ZonedDateTime::now().offset().seconds());
                     let w = Window { from: now - i64::from(days) * 86_400, to: now + 1, utc_offset_secs: offset };
                     let (b, bucket_label) = bucket_for(days);
                     let rx = worker
@@ -264,7 +264,7 @@ impl State {
             lines(d.cost.iter().map(|c| {
                 format!(
                     "{} — {} calls, {} tokens, {}",
-                    format::local(c.day_start).map(|d| d.format("%-d.%-m.%Y").to_string()).unwrap_or_default(),
+                    format::local(c.day_start).map(|d| d.strftime("%-d.%-m.%Y").to_string()).unwrap_or_default(),
                     c.calls,
                     c.tokens,
                     c.cost_microunits.map(|v| format_usd(v.max(0) as u64)).unwrap_or_else(|| "cost unknown".into())
@@ -350,7 +350,8 @@ fn trend_view(rows: &[TrendRow], bucket: &str, show_confirmed: bool) -> Element<
             .iter()
             .filter(|r| r.key == k)
             .map(|r| {
-                let date = format::local(r.bucket_start).map(|d| d.format("%-d.%-m.").to_string()).unwrap_or_default();
+                let date =
+                    format::local(r.bucket_start).map(|d| d.strftime("%-d.%-m.").to_string()).unwrap_or_default();
                 if show_confirmed {
                     format!("{date} {} ({} confirmed)", r.articles, r.confirmed)
                 } else {
@@ -372,7 +373,7 @@ fn line<'a>(l: impl text::IntoFragment<'a>) -> text::Text<'a> {
 }
 
 fn iso_day(ts: i64) -> String {
-    format::local(ts).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
+    format::local(ts).map(|d| d.strftime("%Y-%m-%d").to_string()).unwrap_or_default()
 }
 
 /// Builds the CSV for one report: (file name part, contents).

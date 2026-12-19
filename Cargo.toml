@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/core", "crates/fetch", "crates/article", "crates/ai", "crates/analytics", "crates/app", "crates/bench"]
 # Servo pins rusqlite 0.38 (libsqlite3-sys links = "sqlite3"), which cannot share a lock file with
-# the workspace rusqlite 0.41, so the browser helper is its own workspace with its own Cargo.lock.
+# the workspace rusqlite 0.44, so the browser helper is its own workspace with its own Cargo.lock.
 exclude = ["crates/browser"]
 
 [workspace.package]
@@ -13,9 +13,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/tero-k/juttusihti"
 
 [workspace.dependencies]
-rusqlite = { version = "0.43", features = ["bundled", "chrono", "serde_json"] }
+rusqlite = { version = "0.44", features = ["bundled", "serde_json"] }
 duckdb = { version = "1.20000", features = ["bundled"] }
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

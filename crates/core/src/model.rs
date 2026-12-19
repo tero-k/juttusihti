@@ -200,8 +200,8 @@ macro_rules! sql_enum {
             }
         }
         impl rusqlite::ToSql for $ty {
-            fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-                Ok(self.as_str().into())
+            fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                a.assign_transient_text(self.as_str())
             }
         }
         impl rusqlite::types::FromSql for $ty {

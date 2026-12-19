@@ -770,7 +770,7 @@ async fn chatgpt_sign_in_registers_then_returns() {
             return MockReply { status: 400, body: json!({"error": "invalid_grant"}), delay: Duration::ZERO };
         }
         let claims = json!({"iss": *b.lock().unwrap(), "aud": f["client_id"], "nonce": s.nonce,
-                            "exp": chrono::Utc::now().timestamp() + 600, "sub": s.subject, "email": "user@example.com"});
+                            "exp": jiff::Timestamp::now().as_second() + 600, "sub": s.subject, "email": "user@example.com"});
         ok(json!({"access_token": "a1", "refresh_token": "r1", "id_token": id_token(claims),
                   "expires_in": 3600, "scope": s.scope}))
     }))

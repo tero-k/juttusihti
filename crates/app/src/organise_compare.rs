@@ -5,7 +5,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use chrono::Local;
 use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text, text_input, tooltip};
 use iced::{Center, Element, Fill, Length};
 use juttusihti_ai::categorize::{self, MAX_TERMS};
@@ -168,7 +167,7 @@ pub async fn plan(db: Db, catalog: Catalog) -> Result<Box<ComparePlan>, String> 
     d.clickbait.enabled = false;
     let ready = ai_setup::readiness(&d).await;
     let input = db.call(|s| s.compare_input(MAX_TERMS, MAX_HEADLINES)).await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), Local::now().date_naive());
+    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(ComparePlan::build(&d, input, price, ready)))
 }
 

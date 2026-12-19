@@ -9,6 +9,21 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+### Security
+
+- Updated dependencies within their current versions. This fixes `serde_json` advisories
+  RUSTSEC-2026-0649, -0650 and -0659 (including a stack overflow on untrusted JSON) and, in the
+  browser helper, `p521` advisory RUSTSEC-2026-0662, and replaces several yanked crate versions.
+
+### Changed
+
+- Dates and times now use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543). Dates
+  are shown as before. `chrono` remains only as an indirect dependency of DuckDB and Servo.
+- Updated `rusqlite` to 0.44, which bundles SQLite 3.55.0.
+- The full-article helper uses Servo 0.9 (was 0.8). Servo now uses the released `rsa` 0.10.0
+  itself, so the helper's patched copies of `rsa` and Servo's WebCrypto were removed. The helper
+  needs Rust 1.89, and its SQLite is now 3.55.0, the same as the app's.
+
 ## [0.8.1] - 2026-11-30
 
 AI suggestions now fit your group limits and lean on the categories you already have, and the

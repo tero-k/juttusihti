@@ -11,7 +11,7 @@ use juttusihti_core::*;
 const OCT1: i64 = 1_790_812_800; // 2026-10-01T00:00:00Z
 const DAY: i64 = 86_400;
 
-fn today() -> chrono::NaiveDate {
+fn today() -> jiff::civil::Date {
     "2026-10-25".parse().unwrap()
 }
 
