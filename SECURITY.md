@@ -119,7 +119,7 @@ patched copies of them instead (details and upkeep in
 
 - **RUSTSEC-2026-0459** (CVE-2026-119375, SQLite before 3.54.0: a crafted database file with a
   mismatched `-wal` file can make queries return stale process memory). Servo's `rusqlite 0.38`
-  needs `libsqlite3-sys 0.36`, so its copy bundles SQLite 3.54.1 from `libsqlite3-sys 0.39.1`.
+  needs `libsqlite3-sys 0.36`, so its copy bundles SQLite 3.55.0 from `libsqlite3-sys 0.41.0`, the same SQLite as the app.
 - **RUSTSEC-2026-0594** (private-cookie nonces can repeat in processes that fork). Servo's
   `webdriver 0.54` needs `cookie 0.16`, which has no fixed release, so its copy is 0.16.2 with
   the one-line fix from 0.18.3 (nonce from the OS RNG). Servo builds it without the private

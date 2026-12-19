@@ -22,7 +22,7 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - Updated `rusqlite` to 0.44, which bundles SQLite 3.55.0.
 - The full-article helper uses Servo 0.9 (was 0.8). Servo now uses the released `rsa` 0.10.0
   itself, so the helper's patched copies of `rsa` and Servo's WebCrypto were removed. The helper
-  needs Rust 1.89.
+  needs Rust 1.89, and its SQLite is now 3.55.0, the same as the app's.
 
 ## [0.8.1] - 2026-11-30
 
