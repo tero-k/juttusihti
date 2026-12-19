@@ -23,8 +23,8 @@ const MISTRAL_KEYS: &str = "https://console.mistral.ai/api-keys";
 const MISTRAL_NOTE: &str = "A Mistral Pro or Team plan includes a monthly API allowance. When it runs out, requests \
      stop until next month unless pay-as-you-go is enabled. Costs here are shown at list price, since the app can't \
      see your remaining allowance.";
-const SPLIT_NOTE: &str = "Needs both the ChatGPT sign-in and an OpenAI API key with credit, set up on the Connect \
-     tab. If the credit runs out, headlines are rewritten on the plan without the check.";
+const SPLIT_NOTE: &str = "Needs both the ChatGPT sign-in and an OpenAI API key with credit, set up under \
+     “Sign-in and API keys”. If the credit runs out, headlines are rewritten on the plan without the check.";
 const GOOGLE_FACTCHECK_API: &str = "https://console.cloud.google.com/apis/library/factchecktools.googleapis.com";
 const CHATGPT_HELP: &str =
     "https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites";
@@ -827,10 +827,10 @@ impl State {
         }
         col = col.push(style::segmented(
             [
-                (Tab::Use, "Use"),
-                (Tab::Connect, "Connect"),
-                (Tab::Servers, "Own servers"),
-                (Tab::FactCheck, "Fact check"),
+                (Tab::Use, "Default AI and limits"),
+                (Tab::Connect, "Sign-in and API keys"),
+                (Tab::Servers, "Your own servers"),
+                (Tab::FactCheck, "Fact check settings"),
             ],
             self.tab,
             Msg::ShowTab,
@@ -1215,7 +1215,7 @@ mod tests {
 
     #[test]
     fn split_note_points_to_connect() {
-        assert!(SPLIT_NOTE.contains("on the Connect tab"));
+        assert!(SPLIT_NOTE.contains("under “Sign-in and API keys”"));
         assert!(!SPLIT_NOTE.contains("below"));
     }
 

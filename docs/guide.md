@@ -278,7 +278,7 @@ contradicted or misleading claims.
 
 ![A fact check result, expanded (fictional example)](screenshots/fact-check.png)
 
-**AI setup → Fact check** sets the limit per check ($1.00 by default) and the optional Google
+**AI setup → Fact check settings** sets the limit per check ($1.00 by default) and the optional Google
 Fact Check Tools API key (free from Google Cloud), kept in the system's secret store. Each claim
 sets aside the most it could cost before it starts; if a check reaches the limit, the remaining
 claims are marked Not checked, so raise the limit to check more. On a ChatGPT plan the limit does
@@ -339,13 +339,13 @@ not pending AI suggestions); it works with or without search text, and **Clear**
 
 Nothing is sent to an AI provider until you ask.
 
-1. Connect a provider on **AI setup → Connect** (the robot icon): sign in with ChatGPT, or add
-   an OpenAI, Anthropic (Claude), Gemini or Mistral API key. Open a service's row to see its key
-   box; **How do I get a key?** explains the steps. Keys are stored in the system's secret store,
-   never in the database. A server of your own goes on **Own servers** (see below). Set the
-   default provider, Fast/Quality model and per-run spending limits on **AI setup → Use**, the tab
-   the screen opens on. If the provider you pick isn't connected yet, **Connect it** takes you to
-   its row.
+1. Connect a provider on **AI setup → Sign-in and API keys** (the robot icon): sign in with
+   ChatGPT, or add an OpenAI, Anthropic (Claude), Gemini or Mistral API key. Open a service's row
+   to see its key box; **How do I get a key?** explains the steps. Keys are stored in the
+   system's secret store, never in the database. A server of your own goes on **Your own
+   servers** (see below). Set the default provider, Fast/Quality model and per-run spending
+   limits on **AI setup → Default AI and limits**, the tab the screen opens on. If the provider
+   you pick isn't connected yet, **Connect it** takes you to its row.
 2. Press **✨** above the article list. It works on what the list shows: a feed, a folder, a
    view or a search.
 3. Pick tasks (clickbait headlines, labels, related stories, people and places, summary), check the
@@ -362,10 +362,10 @@ spending limits.
 a fast, cheap classifier (OpenAI's Decisions API, `gpt-6-luna`) rates how likely each headline
 is clickbait, in batches, and only those at or above the threshold (70% by default) are sent
 to the rewriting model. Ratings are cached, so a new threshold costs nothing. Turn the check off
-or change the threshold on **AI setup → Use**. With Claude or Gemini, headlines are rewritten in one
+or change the threshold on **AI setup → Default AI and limits**. With Claude or Gemini, headlines are rewritten in one
 step without the check.
 
-**Ways to pay with OpenAI.** **Pay with** on **AI setup → Use** and in **Custom analysis** has three
+**Ways to pay with OpenAI.** **Pay with** on **AI setup → Default AI and limits** and in **Custom analysis** has three
 choices:
 
 - **My ChatGPT plan**: everything counts against the plan, and headlines are rewritten in one
@@ -388,7 +388,7 @@ requests (HTTP 402) and the run stops with a message saying so, until next month
 pay-as-you-go is enabled in the Mistral console. Costs are shown at Mistral's list price, which
 is what an API key pays after any allowance.
 
-**Your own servers.** On **AI setup → Own servers** you can add
+**Your own servers.** On **AI setup → Your own servers** you can add
 any number of named servers, for example a Spark or AMD AI Max machine at home. Any server that
 offers an OpenAI-compatible API works; Ollama, llama.cpp server and vLLM are known to work. Give
 the server a name and its address (for example `http://192.168.1.50:11434`), add a key if it
@@ -408,7 +408,7 @@ made the default with **Use as default**, and removing one that is not in use fo
 - Fact check is not available on a server, because there is no web search (see
   [Fact check](#fact-check)).
 
-**Choosing models.** The model pickers on **AI setup → Use** and in **Custom analysis** list the models
+**Choosing models.** The model pickers on **AI setup → Default AI and limits** and in **Custom analysis** list the models
 the provider itself reports, fetched when you open them and kept for a day; **Refresh** fetches
 them again. Models that do not produce text (embeddings, speech, moderation and so on) are left
 out, except on your own servers, which show everything. The list starts with the recommended

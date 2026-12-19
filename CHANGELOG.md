@@ -24,8 +24,9 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ### Changed
 
-- AI setup is split into tabs: Use, Connect, Own servers and Fact check. On Connect each
-  service folds to one line with its status.
+- AI setup is split into tabs: Default AI and limits, Sign-in and API keys, Your own servers,
+  and Fact check settings. On Sign-in and API keys each service folds to one line with its
+  status.
 - Refreshed the recommended models and prices; OpenAI's Quality model is now `gpt-6.2-sol`.
 - Fact check stays limited to models with a known price, and is not available on self-hosted
   servers, which have no web search.
