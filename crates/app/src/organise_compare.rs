@@ -214,7 +214,7 @@ pub async fn run(db: Db, plan: ComparePlan) -> Result<Proposed, String> {
     let client = research::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
     let proposal = categorize::propose(&client, &model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| client.describe_error(&model, &e))?;
     let draft = CompareDraft::from_proposal(nonempty(proposal)?);
     let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
     let (id, mine) = db

@@ -152,7 +152,7 @@ pub async fn run(db: Db, plan: SimplifyPlan) -> Result<(i64, SimplifyDraft), Str
     let client = research::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
     let draft = simplify::propose(&client, &model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| client.describe_error(&model, &e))?;
     let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
     let id = db.call(move |s| keep(s, &saved, provider, &model)).await?;
     Ok((id, draft))

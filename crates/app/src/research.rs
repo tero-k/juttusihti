@@ -242,7 +242,7 @@ impl State {
             control: control.clone(),
             log: Vec::new(),
             tokens: 0,
-            cost: Some(0),
+            cost: starting_cost(detail.estimate.as_ref()),
             billing,
         });
         Cmd::run(run_session(self.db.shared(), self.catalog.clone(), id, &detail.config, control), Msg::Run)
@@ -1267,6 +1267,15 @@ pub(crate) async fn client(
     juttusihti_ai::Client::new(endpoint, policy).map(|c| c.with_server_name(name)).map_err(|e| e.to_string())
 }
 
+/// The running cost shown when a run starts: unknown for an unpriced model (so it never shows
+/// $0.00 while a server loads the model), else zero.
+pub(crate) fn starting_cost(estimate: Option<&Estimate>) -> Option<Micros> {
+    match estimate {
+        Some(e) if e.expected().cost.is_none() => None,
+        _ => Some(0),
+    }
+}
+
 /// The model of a run, which is never empty.
 pub(crate) fn model_to_send(model: &str) -> Result<String, String> {
     match model.trim() {
@@ -1326,7 +1335,9 @@ async fn server_endpoint(
             server.name
         ));
     }
-    Ok(juttusihti_ai::Endpoint::server(server.base_url, key, reach.home))
+    // Bill as the session was approved: a server saved as paid stays paid even if its address
+    // now checks as home (the runner refuses a mismatch).
+    Ok(juttusihti_ai::Endpoint::server(server.base_url, key, billing == Billing::OwnServer))
 }
 
 /// The endpoint for a provider's stored API key.
@@ -1350,21 +1361,25 @@ fn paid_with(c: &AnalysisConfig) -> String {
 
 /// The unknown-price note, when an API-key run goes ahead under a token
 /// limit, and the estimate's warnings (minus the plain unknown-price warning
-/// that the note replaces). Without a token limit the warning stays: the
-/// user must accept the unknown cost with the checkbox.
+/// that the note replaces). The note shows only when the run accepts an unknown
+/// cost (quick runs do under a token limit; custom analysis when the box is ticked):
+/// otherwise the guard refuses the run, so the warning stays.
 fn estimate_notes<'a>(config: &AnalysisConfig, e: &'a Estimate) -> (Option<String>, Vec<&'a String>) {
-    let note = crate::organise_compare::unknown_note(config.billing, e.expected().cost, &config.model, &config.limits);
+    let note = crate::organise_compare::unknown_note(config.billing, e.expected().cost, &config.model, &config.limits)
+        .filter(|_| config.limits.allow_unknown_cost);
     let warnings = e.warnings.iter().filter(|w| !(note.is_some() && w.starts_with("No price is known"))).collect();
     (note, warnings)
 }
 
-/// Dollar cost, or the plan for runs charged to a ChatGPT plan. A plan's own
-/// cost is a known zero, so any other cost is a clickbait check on API credit.
+/// Dollar cost, "$0 (your server)" on a home server, or the plan for runs charged to a
+/// ChatGPT plan. A plan's own cost is a known zero, so any other cost is a clickbait check on
+/// API credit.
 pub fn cost_text(billing: Option<Billing>, cost: Option<Micros>) -> String {
     match (billing, cost) {
         (Some(Billing::ChatGptPlan), Some(0)) => "on your ChatGPT plan".into(),
         (Some(Billing::ChatGptPlan), Some(c)) => format!("{} API credit, the rest on your ChatGPT plan", format_usd(c)),
         (Some(Billing::ChatGptPlan), None) => "API credit unknown, the rest on your ChatGPT plan".into(),
+        (Some(Billing::OwnServer), Some(0)) => "$0 (your server)".into(),
         (_, Some(c)) => format_usd(c),
         (_, None) => "cost unknown".into(),
     }
@@ -1445,6 +1460,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_saved_as_paid_stays_paid_on_a_home_address() {
+        // Saved while public (billed to its key); the address now checks as home.
+        let e = server_endpoint(Some(server("http://192.168.1.50:11434", false)), Billing::ApiKey, Some("k".into()))
+            .await
+            .unwrap();
+        assert_eq!(e.billing(), Billing::ApiKey, "the endpoint bills as the approved session does");
+    }
+
+    #[tokio::test]
     async fn missing_server_is_named() {
         let err = server_endpoint(None, Billing::OwnServer, None).await.unwrap_err();
         assert_eq!(err, "The server chosen in AI setup no longer exists. Pick one under AI setup.");
@@ -1505,6 +1529,34 @@ mod tests {
         let (note, warnings) = estimate_notes(&config, &e);
         assert_eq!(note, None);
         assert!(warnings.iter().any(|w| w.contains("you must accept that before a paid run")));
+        // Custom analysis with a token limit but the "accept unknown pricing" box unticked: the
+        // guard refuses the run, so the accept warning stays and no "limited to" note shows.
+        config.limits.max_tokens = Some(500_000);
+        config.limits.allow_unknown_cost = false;
+        let e = est(&config);
+        let (note, warnings) = estimate_notes(&config, &e);
+        assert_eq!(note, None);
+        assert!(warnings.iter().any(|w| w.contains("you must accept that before a paid run")));
+        // Ticked: the token-limit note replaces the warning.
+        config.limits.allow_unknown_cost = true;
+        let e = est(&config);
+        let (note, warnings) = estimate_notes(&config, &e);
+        assert!(note.unwrap().contains("This run is limited to 500000 tokens"));
+        assert!(!warnings.iter().any(|w| w.starts_with("No price is known")));
+    }
+
+    #[test]
+    fn a_run_without_a_known_cost_starts_unknown() {
+        let store = juttusihti_core::store::Store::open_in_memory().unwrap();
+        let d = juttusihti_core::ai_defaults::AiDefaults::default();
+        let config = d.quick_config(SearchQuery::default(), "All", &[Task::Headlines].into_iter().collect()).unwrap();
+        let scope = store.analysis_scope(&config).unwrap();
+        let mut e =
+            juttusihti_core::estimate::estimate(&config, &scope, 0, &Catalog::builtin(), "2026-12-19".parse().unwrap());
+        assert_eq!(starting_cost(Some(&e)), Some(0));
+        e.scenarios.get_mut(&Scenario::Expected).unwrap().cost = None;
+        assert_eq!(starting_cost(Some(&e)), None, "never $0.00 while the first call of an unpriced run runs");
+        assert_eq!(starting_cost(None), Some(0));
     }
 
     #[test]
@@ -1517,6 +1569,7 @@ mod tests {
         assert_eq!(cost_text(Some(Billing::ChatGptPlan), None), "API credit unknown, the rest on your ChatGPT plan");
         assert_eq!(cost_text(Some(Billing::ApiKey), Some(1_200)), "$0.0012");
         assert_eq!(cost_text(Some(Billing::ApiKey), None), "cost unknown");
+        assert_eq!(cost_text(Some(Billing::OwnServer), Some(0)), "$0 (your server)");
     }
 
     #[test]

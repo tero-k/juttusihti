@@ -194,6 +194,11 @@ impl State {
                 servers_setup::use_server(d, &s);
                 d.model = model;
             }),
+            Some(servers_setup::Event::Picked(id, model)) => {
+                let changed = self.defaults.as_mut().is_some_and(|d| servers_setup::pick_for_default(d, id, model));
+                // Saves the defaults just changed.
+                if changed { self.change(|_| {}) } else { Cmd::none() }
+            }
             Some(servers_setup::Event::Saved(s)) => {
                 if self
                     .defaults
@@ -307,24 +312,7 @@ impl State {
             }
             Msg::SetProvider(p) => {
                 let servers = self.servers.servers().to_vec();
-                return self.change_and_list(|d| {
-                    if d.provider == Provider::OpenaiCompatible && p != d.provider {
-                        d.parallel_requests = AiDefaults::default().parallel_requests;
-                        d.server = None;
-                    }
-                    d.provider = p;
-                    d.model = None;
-                    if p == Provider::OpenaiCompatible {
-                        // The server chosen before, else the first one.
-                        match servers.iter().find(|s| Some(s.id) == d.server).or(servers.first()) {
-                            Some(s) => servers_setup::use_server(d, s),
-                            None => {
-                                d.server = None;
-                                d.parallel_requests = 1;
-                            }
-                        }
-                    }
-                });
+                return self.change_and_list(|d| switch_provider(d, p, &servers));
             }
             Msg::SetPayWith(p) => return self.change_and_list(|d| p.apply(&mut d.billing, &mut d.clickbait)),
             Msg::SetTier(t) => {
@@ -910,6 +898,28 @@ const FACT_LIMIT_NOTE: &str = concat!(
     "On a ChatGPT plan the plan's own usage limits apply instead.",
 );
 
+/// Switches the default provider to `p`. Leaving a self-hosted server clears the server, its
+/// parallel-request setting and its billing; choosing servers picks the one chosen before, else
+/// the first one.
+fn switch_provider(d: &mut AiDefaults, p: Provider, servers: &[juttusihti_core::servers::Server]) {
+    if d.provider == Provider::OpenaiCompatible && p != d.provider {
+        d.parallel_requests = AiDefaults::default().parallel_requests;
+        d.server = None;
+        d.billing = Billing::ApiKey;
+    }
+    d.provider = p;
+    d.model = None;
+    if p == Provider::OpenaiCompatible {
+        match servers.iter().find(|s| Some(s.id) == d.server).or(servers.first()) {
+            Some(s) => servers_setup::use_server(d, s),
+            None => {
+                d.server = None;
+                d.parallel_requests = 1;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,6 +945,24 @@ mod tests {
         assert_eq!(parse_limit("abc"), None);
         assert_eq!(parse_limit(""), None);
         assert_eq!(parse_limit("-1"), None);
+    }
+
+    #[test]
+    fn leaving_a_server_clears_its_server_and_billing() {
+        let spark = juttusihti_core::servers::Server {
+            id: 3,
+            name: "Spark".into(),
+            base_url: "http://192.168.1.50:11434".into(),
+            home: true,
+        };
+        let mut d = AiDefaults::default();
+        switch_provider(&mut d, Provider::OpenaiCompatible, std::slice::from_ref(&spark));
+        assert_eq!((d.server, d.billing, d.parallel_requests), (Some(3), Billing::OwnServer, 1));
+        switch_provider(&mut d, Provider::Openai, &[spark]);
+        assert_eq!(d.server, None);
+        assert_eq!(d.billing, Billing::ApiKey);
+        assert_eq!(d.billing(), Billing::ApiKey);
+        assert_eq!(d.parallel_requests, AiDefaults::default().parallel_requests);
     }
 
     #[tokio::test]

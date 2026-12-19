@@ -20,27 +20,14 @@ pub const SERVERS_HELP: &str = "Works with Ollama, llama.cpp server, vLLM and ot
      OpenAI-compatible API. Enter the server's address, e.g. http://192.168.1.50:11434 or \
      http://spark.local:8000. Bigger models give better results.";
 
-/// "192.168.1.50:11434" for display; the address itself when it cannot be parsed.
-pub fn host_port(base_url: &str) -> String {
-    match url::Url::parse(base_url) {
-        Ok(u) => match (u.host(), u.port_or_known_default()) {
-            (Some(h), Some(p)) => format!("{h}:{p}"),
-            (Some(h), None) => h.to_string(),
-            _ => base_url.to_string(),
-        },
-        Err(_) => base_url.to_string(),
-    }
-}
-
 /// The Test connection result in plain words: the models found, or what went wrong.
 pub fn connection_message(base_url: &str, r: Result<usize, &AiError>) -> Result<String, String> {
     match r {
         Ok(0) => Err("The server is running but has no models loaded.".into()),
         Ok(n) => Ok(format!("Connected. {n} models available.")),
-        Err(AiError::NotSent(_) | AiError::Unknown(_)) => Err(format!(
-            "Nothing answered at {}. Is the server running and reachable from this computer?",
-            host_port(base_url)
-        )),
+        Err(e @ (AiError::NotSent(_) | AiError::Unknown(_))) => {
+            Err(server_address::unreachable_message(base_url, e).unwrap_or_else(|| e.to_string()))
+        }
         Err(AiError::Status { status: 401 | 403, .. }) => Err("The server wants a key (or a different one).".into()),
         Err(AiError::Status { status: 404, .. } | AiError::Malformed(_)) => {
             Err("No OpenAI-compatible API at this address. Check the port and path.".into())
@@ -58,6 +45,16 @@ pub fn use_server(d: &mut AiDefaults, s: &Server) {
     d.billing = if s.home { Billing::OwnServer } else { Billing::ApiKey };
     d.parallel_requests = 1;
     d.model = None;
+}
+
+/// Applies a model chosen in server `id`'s row: it becomes the default model only when that
+/// server is the default. Returns whether the defaults changed.
+pub fn pick_for_default(d: &mut AiDefaults, id: ServerId, model: String) -> bool {
+    if d.provider != Provider::OpenaiCompatible || d.server != Some(id) {
+        return false;
+    }
+    d.model = Some(model);
+    true
 }
 
 /// Clears a removed server from the defaults. Only when it was the default in use does
@@ -100,6 +97,9 @@ pub fn server_choices(servers: &[Server]) -> Vec<ServerChoice> {
 pub enum Event {
     /// Make the server the default, with this model if one was picked.
     Use(Server, Option<String>),
+    /// A model was chosen in a server's row: it becomes the default model only when that
+    /// server is the default ([`pick_for_default`]); otherwise the row is just for browsing.
+    Picked(ServerId, String),
     Saved(Server),
     Removed(Server),
 }
@@ -155,6 +155,8 @@ pub struct State {
     servers: Vec<Server>,
     models: BTreeMap<ServerId, Listed>,
     tests: BTreeMap<ServerId, Result<String, String>>,
+    /// The model last chosen in a non-default server's row, shown there while browsing.
+    browsed: BTreeMap<ServerId, String>,
     form: Option<Form>,
     message: Option<Result<String, String>>,
 }
@@ -183,7 +185,17 @@ async fn save(db: Db, id: ServerId, name: String, address: String, key: String) 
     }
     let base_url = server_address::normalize(&address).map_err(|e| e.to_string())?;
     let reach = server_address::check(&base_url).await.map_err(|e| e.to_string())?;
-    let server = db.call(move |s| s.save_server(Server { id, name, base_url, home: reach.home })).await?;
+    let list_key = model_lists::cache_key(Provider::OpenaiCompatible, Some(id));
+    let server = db
+        .call(move |s| -> juttusihti_core::Result<Server> {
+            // A new address may be a different machine: its cached model list is no longer right.
+            let moved = id != 0 && s.servers()?.iter().any(|old| old.id == id && old.base_url != base_url);
+            if moved {
+                s.remove_model_list(&list_key)?;
+            }
+            s.save_server(Server { id, name, base_url, home: reach.home })
+        })
+        .await?;
     if !key.trim().is_empty() {
         let id = server.id;
         blocking(move || secrets::set_server_key(id, &key)).await?;
@@ -211,7 +223,15 @@ async fn remove_record(db: &Db, id: ServerId) -> Result<(), String> {
 
 impl State {
     pub fn new(db: Db) -> Self {
-        Self { db, servers: Vec::new(), models: BTreeMap::new(), tests: BTreeMap::new(), form: None, message: None }
+        Self {
+            db,
+            servers: Vec::new(),
+            models: BTreeMap::new(),
+            tests: BTreeMap::new(),
+            browsed: BTreeMap::new(),
+            form: None,
+            message: None,
+        }
     }
 
     pub fn load(&self) -> Cmd<Msg> {
@@ -270,8 +290,11 @@ impl State {
             }
             Msg::Refresh(id) => self.fetch(id, true),
             Msg::Pick(id, choice) => {
-                let event = self.server(id).map(|s| Event::Use(s.clone(), Some(choice.id)));
-                return (Cmd::none(), event);
+                if self.server(id).is_none() {
+                    return (Cmd::none(), None);
+                }
+                self.browsed.insert(id, choice.id.clone());
+                return (Cmd::none(), Some(Event::Picked(id, choice.id)));
             }
             Msg::UseAsDefault(id) => return (Cmd::none(), self.server(id).map(|s| Event::Use(s.clone(), None))),
             Msg::Test(0) => {
@@ -407,6 +430,7 @@ impl State {
                 self.message = Some(Ok(format!("Removed {}.", s.name)));
                 self.models.remove(&s.id);
                 self.tests.remove(&s.id);
+                self.browsed.remove(&s.id);
                 if self.form.as_ref().is_some_and(|f| f.id == s.id) {
                     self.form = None;
                 }
@@ -436,8 +460,11 @@ impl State {
         }
         let default = d.filter(|d| d.provider == Provider::OpenaiCompatible);
         for s in &self.servers {
-            let model = default.filter(|d| d.server == Some(s.id)).and_then(|d| d.model.as_deref());
             let is_default = default.is_some_and(|d| d.server == Some(s.id));
+            let model = match is_default {
+                true => default.and_then(|d| d.model.as_deref()),
+                false => self.browsed.get(&s.id).map(String::as_str),
+            };
             if self.form.as_ref().is_some_and(|f| f.id == s.id) {
                 continue;
             }
@@ -559,8 +586,6 @@ mod tests {
         );
         assert_eq!(connection_message(BASE, Ok(0)), Err("The server is running but has no models loaded.".into()));
         assert_eq!(connection_message(BASE, Ok(3)), Ok("Connected. 3 models available.".into()));
-        assert_eq!(host_port("https://ai.example.com"), "ai.example.com:443");
-        assert_eq!(host_port("http://[fd00::1]:8080"), "[fd00::1]:8080");
     }
 
     fn server(id: u32, home: bool) -> Server {
@@ -604,6 +629,48 @@ mod tests {
         d.model = Some("claude-haiku-5-5".into());
         assert_eq!(forget_server(&mut d, &server(2, true)), None, "no note: the server was not in use");
         assert_eq!((d.provider, d.server, d.model.as_deref()), (Provider::Anthropic, None, Some("claude-haiku-5-5")));
+    }
+
+    #[test]
+    fn a_row_picker_sets_the_model_only_for_the_default_server() {
+        let mut st = State::new(Db::new(juttusihti_core::store::Store::open_in_memory().unwrap()));
+        st.servers = vec![server(2, true), server(3, true)];
+        let choice = |id: &str| ModelChoice { id: id.into(), tag: crate::model_lists::ModelTag::Free };
+        let mut d = AiDefaults::default();
+        use_server(&mut d, &server(2, true));
+        d.model = Some("qwen3:14b".into());
+
+        // Browsing another server's models changes nothing in the defaults.
+        let (_, event) = st.update(Msg::Pick(3, choice("llama3.2:latest")));
+        let Some(Event::Picked(id, model)) = event else { panic!("expected Picked") };
+        assert!(!pick_for_default(&mut d, id, model));
+        assert_eq!((d.server, d.model.as_deref()), (Some(2), Some("qwen3:14b")));
+        assert_eq!(st.browsed.get(&3).map(String::as_str), Some("llama3.2:latest"));
+
+        // On the default server's row it sets the default model.
+        let (_, event) = st.update(Msg::Pick(2, choice("gemma3:27b")));
+        let Some(Event::Picked(id, model)) = event else { panic!("expected Picked") };
+        assert!(pick_for_default(&mut d, id, model));
+        assert_eq!((d.server, d.model.as_deref()), (Some(2), Some("gemma3:27b")));
+    }
+
+    #[tokio::test]
+    async fn a_new_address_drops_the_cached_model_list() {
+        let db = Db::new(juttusihti_core::store::Store::open_in_memory().unwrap());
+        let s = db.call(|s| s.save_server(Server { id: 0, ..server(0, true) })).await.unwrap();
+        let key = model_lists::cache_key(Provider::OpenaiCompatible, Some(s.id));
+        let list = ModelList { fetched_at: jiff::Timestamp::from_second(5).unwrap(), models: vec!["m".into()] };
+        let cached = |db: &Db| {
+            let (db, key) = (db.clone(), key.clone());
+            async move { db.call(move |st| st.model_list(&key)).await.unwrap() }
+        };
+        let (k, l) = (key.clone(), list.clone());
+        db.call(move |st| st.set_model_list(&k, &l)).await.unwrap();
+        // Renaming keeps the list; no key is typed, so the secret store is not touched.
+        save(db.clone(), s.id, "Box".into(), BASE.into(), String::new()).await.unwrap();
+        assert_eq!(cached(&db).await, Some(list));
+        save(db.clone(), s.id, "Box".into(), "http://192.168.1.60:11434".into(), String::new()).await.unwrap();
+        assert_eq!(cached(&db).await, None);
     }
 
     #[tokio::test]

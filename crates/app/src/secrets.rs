@@ -129,9 +129,14 @@ pub fn delete(p: Provider) -> Result<(), String> {
     remove(account_of(p)?, "API key")
 }
 
+/// The providers whose key is one account in the secret store (servers keep one key each).
+fn keyed_providers() -> impl Iterator<Item = Provider> {
+    Provider::ALL.iter().copied().filter(|p| account(*p).is_some())
+}
+
 /// Which providers have a stored key.
 pub fn status() -> Vec<(Provider, Result<bool, String>)> {
-    Provider::ALL.iter().filter(|p| account(**p).is_some()).map(|p| (*p, get(*p).map(|k| k.is_some()))).collect()
+    keyed_providers().map(|p| (p, get(p).map(|k| k.is_some()))).collect()
 }
 
 pub fn chatgpt_registration() -> Result<Option<Registration>, String> {
@@ -173,6 +178,9 @@ mod tests {
 
     #[test]
     fn status_leaves_out_servers() {
-        assert!(status().iter().all(|(p, _)| *p != Provider::OpenaiCompatible));
+        // Pure: the account selection only, never the real secret store.
+        let keyed: Vec<_> = keyed_providers().collect();
+        assert!(!keyed.contains(&Provider::OpenaiCompatible));
+        assert!(keyed.contains(&Provider::Mistral));
     }
 }

@@ -396,6 +396,8 @@ made the default with **Use as default**, and removing one that is not in use fo
 - Big local models can be slow, so a request may take up to 15 minutes. Requests go one at a time
   by default, and "Waiting for the model to load…" shows while the server loads a model.
 - The server's own key is kept in the system's secret store, one per server.
+- Changing a server's address fetches its model list again. Results from earlier runs stay with
+  the server, even those made at its old address.
 - Fact check is not available on a server, because there is no web search (see
   [Fact check](#fact-check)).
 
@@ -404,6 +406,8 @@ the provider itself reports, fetched when you open them and kept for a day; **Re
 them again. Models that do not produce text (embeddings, speech, moderation and so on) are left
 out, except on your own servers, which show everything. The list starts with the recommended
 models, then models with a known price, then those whose cost is unknown.
+Fetching a list sends your API key to that provider and contacts every server you have saved,
+even when nothing else is running; no articles are sent.
 
 **Models without a known price.** A model whose price Juttusihti does not know can still be
 used, but only with a token limit for the run, since there is no way to turn tokens into money.

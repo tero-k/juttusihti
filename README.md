@@ -68,7 +68,10 @@ Juttusihti talks to the network only when it has to, and only for what you asked
 - **Your feeds**: it fetches them from the publishers, like any reader.
 - **A full article**: only when you press the button, in a fresh browser profile that is
   deleted afterwards. The site still sees your IP address, as with any visit.
-- **AI**: only when you start a run. See below.
+- **AI**: article text is sent only when you start a run (see below). Opening AI setup or
+  Custom analysis asks each provider you have set up for its list of models, at most once a day
+  per list unless you press Refresh: your API key goes to that provider and every saved server
+  is contacted, but no articles are sent.
 - **Map tiles**: off until you turn them on.
 - **New versions**: once a day it asks GitHub for the newest release, to show a small notice
   when there is one. GitHub sees your IP address; nothing else is sent. Turn it off under

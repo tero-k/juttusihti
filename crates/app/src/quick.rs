@@ -243,7 +243,7 @@ impl State {
                 );
             }
             Msg::Saved(Ok(id)) => {
-                let Some((config, _)) = &self.estimate else { return Cmd::none() };
+                let Some((config, estimate)) = &self.estimate else { return Cmd::none() };
                 let control = Control::default();
                 self.run = Some(Running {
                     session: id,
@@ -252,7 +252,7 @@ impl State {
                     done: 0,
                     total: 0,
                     tokens: 0,
-                    cost: Some(0),
+                    cost: crate::research::starting_cost(Some(estimate)),
                 });
                 let stream = run_session(self.db.shared(), self.catalog.clone(), id, config, control);
                 return Cmd::run(stream, Msg::Run);

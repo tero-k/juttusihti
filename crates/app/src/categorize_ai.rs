@@ -159,9 +159,9 @@ pub async fn run(db: Db, plan: Plan) -> Result<String, String> {
             let done = sent.len();
             let found = e.found;
             let stats = db.call(move |s| s.apply_article_categories(&found, &sent)).await?;
-            Err(format!("{} The rest failed: {}", summary(stats, done, 0), e.error))
+            Err(format!("{} The rest failed: {}", summary(stats, done, 0), client.describe_error(&model, &e.error)))
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(client.describe_error(&model, &e.error)),
     }
 }
 
