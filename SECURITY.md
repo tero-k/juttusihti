@@ -85,7 +85,7 @@ Valuables:
    address.
 5. **Dependency advisories:** see the next section.
 
-### Dependency audit (`cargo audit`, RustSec database of 2026-11-30)
+### Dependency audit (`cargo audit`, RustSec database of 2026-12-19)
 
 CI audits both lock files. Re-run `cargo audit` and `cargo audit --file crates/browser/Cargo.lock`
 before each release.
@@ -96,8 +96,10 @@ store moved to keyring-core 1 with its zbus Secret Service store, so the libdbus
 and the second copy of zvariant (4.x) are gone. `arrow` was updated to 60.1.0
 for RUSTSEC-2026-0442 (out-of-bounds read on malformed RunEndEncoded arrays), `rustix` to
 1.1.6 for RUSTSEC-2026-0486 (unsound xattr functions), and `url` to 2.5.9 for
-RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs). Warnings, all
-from transitive dependencies except `chrono`, which the app also uses directly:
+RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs). On 2026-12-19
+the dependencies were updated again, fixing `serde_json` RUSTSEC-2026-0649, -0650 and -0659
+(1.0.157) and replacing yanked versions; rusqlite was raised to 0.44 (SQLite 3.55.0) and the
+app's own dates moved from `chrono` to `jiff`. Warnings, all from transitive dependencies:
 
 | Advisory | Crate | Kind | Path | Assessment |
 |---|---|---|---|---|
@@ -105,28 +107,26 @@ from transitive dependencies except `chrono`, which the app also uses directly:
 | RUSTSEC-2026-0192 | ttf-parser 0.25.1 | unmaintained | cosmic-text → fontdb | Parses only bundled and system fonts. No replacement available. |
 | RUSTSEC-2026-0370/0371/0372 | zvariant, zbus_names, zvariant_derive | unmaintained | Linux D-Bus stack (winit/keyring/rfd) | No replacement available. Re-check when the zbus ecosystem moves. |
 | RUSTSEC-2024-0436 | paste 1.0.15 | unmaintained | build-time proc macro | No runtime exposure. |
-| RUSTSEC-2026-0543 | chrono 0.4.45 | unmaintained | the app's own dates; Arrow, rusqlite (feed-rs 3.1 uses jiff) | No known vulnerability. Re-check when a maintained fork or replacement settles. |
+| RUSTSEC-2026-0543 | chrono 0.4.46 | unmaintained | DuckDB → Arrow (the app itself uses jiff) | No known vulnerability. Goes away when Arrow drops it. |
 
-**Full-article helper** (`crates/browser/Cargo.lock`, 852 crates, mostly Servo 0.8): no
+**Full-article helper** (`crates/browser/Cargo.lock`, 851 crates, mostly Servo 0.9): no
 vulnerabilities. `url` was updated to 2.5.9 (RUSTSEC-2026-0592) and `cookie` 0.18 to 0.18.3
-(RUSTSEC-2026-0594). Servo pins versions of three crates with advisories, so the helper builds
+(RUSTSEC-2026-0594); on 2026-12-19 `serde_json` to 1.0.157 (as above) and `p521` to 0.14.1
+(RUSTSEC-2026-0662, key leak with prehash signing). Servo 0.9 uses the released, constant-time
+`rsa` 0.10.0 (RUSTSEC-2023-0071) itself. It pins versions of two crates with advisories, so the helper builds
 patched copies of them instead (details and upkeep in
 [`crates/browser/vendor/README.md`](crates/browser/vendor/README.md)):
 
 - **RUSTSEC-2026-0459** (CVE-2026-119375, SQLite before 3.54.0: a crafted database file with a
   mismatched `-wal` file can make queries return stale process memory). Servo's `rusqlite 0.38`
   needs `libsqlite3-sys 0.36`, so its copy bundles SQLite 3.54.1 from `libsqlite3-sys 0.39.1`.
-- **RUSTSEC-2023-0071** (Marvin attack, timing side channel in RSA decryption). Servo's WebCrypto
-  pins `rsa 0.10.0-rc.19`, so its copy is the released, constant-time `rsa 0.10.0`. WebCrypto
-  stays on because Iltalehti hides the free opening paragraphs of its paid articles without
-  `crypto.subtle`.
 - **RUSTSEC-2026-0594** (private-cookie nonces can repeat in processes that fork). Servo's
   `webdriver 0.54` needs `cookie 0.16`, which has no fixed release, so its copy is 0.16.2 with
   the one-line fix from 0.18.3 (nonce from the OS RNG). Servo builds it without the private
   feature, so the affected code is not compiled into the helper either way.
 
-`cargo audit` skips path crates and does not see these copies, so advisories for `rsa`, SQLite,
-`cookie` or Servo's WebCrypto are checked against them by hand. Warnings:
+`cargo audit` skips path crates and does not see these copies, so advisories for SQLite or
+`cookie` are checked against them by hand. Warnings:
 
 | Advisory | Crate | Kind | Path | Assessment |
 |---|---|---|---|---|

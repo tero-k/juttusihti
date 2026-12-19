@@ -1,5 +1,5 @@
 # Its own workspace: Servo depends on rusqlite 0.38, which cannot share a lock file with the main
-# workspace's rusqlite 0.41 (both link the native sqlite3 library). Build with
+# workspace's rusqlite 0.44 (both link the native sqlite3 library). Build with
 # `cargo build --manifest-path crates/browser/Cargo.toml`.
 [workspace]
 
@@ -8,15 +8,16 @@ name = "juttusihti-browser"
 description = "Headless Servo helper that loads one article in a throwaway profile and extracts its text"
 version = "0.8.1"
 edition = "2024"
-# Servo 0.8 needs Rust 1.88; the main workspace stays at 1.85.
-rust-version = "1.88"
+# Servo 0.9 needs Rust 1.88, and current aes, keccak, ml-kem and uuid releases need 1.89;
+# the main workspace stays at 1.85.
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tero-k/juttusihti"
 
 [dependencies]
 # `subtlecrypto` provides `crypto.subtle`: without it Iltalehti hides the free opening paragraphs
-# of its paid articles. Its RSA crate is patched below.
-servo = { version = "0.8", features = ["subtlecrypto"] }
+# of its paid articles.
+servo = { version = "0.9", features = ["subtlecrypto"] }
 url = "2"
 dpi = "0.1"
 # Same version Servo uses, for `declare_surfman!` (see main.rs).
@@ -41,16 +42,12 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 [profile.dev.package."*"]
 debug = false
 
-# Security fixes Servo 0.8's exact pins do not allow yet; see vendor/README.md. Remove each once
+# Security fixes Servo 0.9's exact pins do not allow yet; see vendor/README.md. Remove each once
 # Servo depends on a fixed version.
 [patch.crates-io]
 # cookie 0.16.2 (pinned by Servo's webdriver) with the private-cookie nonce from the OS, as in
 # cookie 0.18.3 (RUSTSEC-2026-0594). Only the 0.16 requirement uses it; cookie 0.18 comes from crates.io.
 cookie = { path = "vendor/cookie" }
-# The released rsa 0.10.0 (Marvin timing fix, RUSTSEC-2023-0071) under the rc.19 version Servo pins.
-rsa = { path = "vendor/rsa" }
-# Servo's WebCrypto, with one line adapted to rsa 0.10.0's `primes()` returning `Odd<BoxedUint>`.
-servo-script-webcrypto = { path = "vendor/servo-script-webcrypto" }
 # libsqlite3-sys 0.36.0 with the bundled SQLite 3.54.1 from 0.39.1 (CVE-2026-119375,
 # RUSTSEC-2026-0459): rusqlite 0.38 cannot use 0.39.
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }

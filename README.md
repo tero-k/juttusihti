@@ -137,7 +137,7 @@ gh attestation verify juttusihti_X.Y.Z_amd64.deb --repo tero-k/juttusihti
 
 Requirements: Rust 1.85+ (2024 edition) and a C/C++ toolchain, because SQLite and DuckDB are
 bundled and compiled from source. The full-article browser engine `juttusihti-browser` (see below)
-needs Rust 1.88+. On Windows this means MSVC (VS 2022 Build Tools); CMake and
+needs Rust 1.89+. On Windows this means MSVC (VS 2022 Build Tools); CMake and
 NASM are not needed. A first build of bundled DuckDB takes several minutes.
 
 On Linux, install the development libraries first:
@@ -154,7 +154,7 @@ cargo run --release -p juttusihti
 
 **Full articles need one more build command.** The app's browser engine, based on
 [Servo](https://servo.org), is built as `juttusihti-browser` from its own cargo workspace
-(`crates/browser`, with its own `Cargo.lock`, Rust 1.88+), so `cargo build --workspace` does not
+(`crates/browser`, with its own `Cargo.lock`, Rust 1.89+), so `cargo build --workspace` does not
 build it. Build it into the same `target` folder, so the app finds it next to itself (or point
 `JUTTUSIHTI_BROWSER` at it):
 

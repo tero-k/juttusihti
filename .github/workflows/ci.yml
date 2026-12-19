@@ -60,7 +60,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Paid live API tests and the network probe stay ignored.
       - run: cargo test --workspace --locked
-      # The browser helper (Servo) is a separate workspace with its own lock file and Rust 1.88.
+      # The browser helper (Servo) is a separate workspace with its own lock file and Rust 1.89.
       - name: Browser helper clippy
         working-directory: crates/browser
         shell: bash

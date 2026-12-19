@@ -20,6 +20,9 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - Dates and times now use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543). Dates
   are shown as before. `chrono` remains only as an indirect dependency of DuckDB and Servo.
 - Updated `rusqlite` to 0.44, which bundles SQLite 3.55.0.
+- The full-article helper uses Servo 0.9 (was 0.8). Servo now uses the released `rsa` 0.10.0
+  itself, so the helper's patched copies of `rsa` and Servo's WebCrypto were removed. The helper
+  needs Rust 1.89.
 
 ## [0.8.1] - 2026-11-30
 
