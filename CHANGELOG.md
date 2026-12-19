@@ -19,6 +19,7 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 - Dates and times now use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543). Dates
   are shown as before. `chrono` remains only as an indirect dependency of DuckDB and Servo.
+- Updated `rusqlite` to 0.44, which bundles SQLite 3.55.0.
 
 ## [0.8.1] - 2026-11-30
 
