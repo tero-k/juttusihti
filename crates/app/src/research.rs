@@ -312,6 +312,7 @@ impl State {
             },
             range_label: format!("{} – {}{tz}", show_date(from), show_date(to)),
             provider: self.provider,
+            server: None,
             billing,
             model: self.model.trim().to_string(),
             depth: self.depth,

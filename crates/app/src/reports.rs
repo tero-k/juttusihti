@@ -247,8 +247,9 @@ impl State {
             Report::Usage,
             lines(d.usage.iter().map(|u| {
                 format!(
-                    "{} {} — {} calls, {} in ({} cached), {} out, {}",
+                    "{} {}{} — {} calls, {} in ({} cached), {} out, {}",
                     u.provider,
+                    u.server.as_deref().map(|s| format!("{s} ")).unwrap_or_default(),
                     u.model,
                     u.calls,
                     u.input_tokens,
@@ -443,6 +444,7 @@ fn export(d: &Data, report: Report) -> (&'static str, String) {
             to_csv(
                 &[
                     "provider",
+                    "server",
                     "model",
                     "calls",
                     "input_tokens",
@@ -453,6 +455,7 @@ fn export(d: &Data, report: Report) -> (&'static str, String) {
                 d.usage.iter().map(|u| {
                     vec![
                         u.provider.clone().into(),
+                        u.server.clone().unwrap_or_default().into(),
                         u.model.clone().into(),
                         u.calls.into(),
                         u.input_tokens.into(),

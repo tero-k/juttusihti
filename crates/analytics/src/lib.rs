@@ -99,6 +99,8 @@ pub struct CooccurrenceRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageRow {
     pub provider: String,
+    /// The self-hosted server's name, if the calls went to one.
+    pub server: Option<String>,
     pub model: String,
     pub calls: i64,
     pub input_tokens: i64,
@@ -161,7 +163,7 @@ CREATE TABLE labels (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL);
 CREATE TABLE article_labels (article_id BIGINT, label_id BIGINT, status VARCHAR);
 CREATE TABLE entities (id BIGINT PRIMARY KEY, kind VARCHAR, name VARCHAR);
 CREATE TABLE article_entities (article_id BIGINT, entity_id BIGINT, status VARCHAR);
-CREATE TABLE usage_ledger (provider VARCHAR, model VARCHAR, operation VARCHAR, input_tokens BIGINT,
+CREATE TABLE usage_ledger (provider VARCHAR, server_name VARCHAR, model VARCHAR, operation VARCHAR, input_tokens BIGINT,
                            cached_input_tokens BIGINT, output_tokens BIGINT, reasoning_tokens BIGINT,
                            cost_microunits BIGINT, created_at BIGINT);
 CREATE TABLE article_relevance (article_id BIGINT, class VARCHAR, status VARCHAR);
@@ -223,19 +225,20 @@ impl Analytics {
             &tx,
             &conn,
             "usage_ledger",
-            "SELECT provider, model, operation, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens,
+            "SELECT provider, server_name, model, operation, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens,
                     cost_microunits, created_at FROM usage_ledger",
             |r, a| {
                 Ok(a.append_row(params![
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
-                    r.get::<_, Option<i64>>(7)?,
-                    r.get::<_, i64>(8)?
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, i64>(9)?
                 ])?)
             },
         )?;
@@ -326,23 +329,24 @@ impl Analytics {
         Ok(rows.collect::<duckdb::Result<_>>()?)
     }
 
-    /// Token and cost totals per provider and model. Cost is `None` if any
+    /// Token and cost totals per provider, server and model. Cost is `None` if any
     /// call's cost was unknown, so unknown never silently becomes zero.
     pub fn usage_by_model(&self) -> Result<Vec<UsageRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT provider, model, count(*), sum(input_tokens), sum(cached_input_tokens), sum(output_tokens + reasoning_tokens),
+            "SELECT provider, server_name, model, count(*), sum(input_tokens), sum(cached_input_tokens), sum(output_tokens + reasoning_tokens),
                     CASE WHEN count(*) = count(cost_microunits) THEN sum(cost_microunits) END
-             FROM usage_ledger GROUP BY provider, model ORDER BY provider, model",
+             FROM usage_ledger GROUP BY provider, server_name, model ORDER BY provider, server_name NULLS FIRST, model",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(UsageRow {
                 provider: r.get(0)?,
-                model: r.get(1)?,
-                calls: r.get(2)?,
-                input_tokens: r.get(3)?,
-                cached_input_tokens: r.get(4)?,
-                output_tokens: r.get(5)?,
-                cost_microunits: r.get(6)?,
+                server: r.get(1)?,
+                model: r.get(2)?,
+                calls: r.get(3)?,
+                input_tokens: r.get(4)?,
+                cached_input_tokens: r.get(5)?,
+                output_tokens: r.get(6)?,
+                cost_microunits: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<duckdb::Result<_>>()?)

@@ -126,6 +126,10 @@ pub struct AnalysisConfig {
     /// What the user entered, e.g. "1.10.2026 – 25.10.2026 (Europe/Helsinki)".
     pub range_label: String,
     pub provider: Provider,
+    /// The self-hosted server of an `OpenaiCompatible` run. Sessions saved
+    /// before servers existed have none.
+    #[serde(default)]
+    pub server: Option<crate::servers::ServerRef>,
     /// API key or ChatGPT plan; older sessions are API-key runs.
     #[serde(default)]
     pub billing: Billing,
@@ -311,8 +315,20 @@ pub struct SessionSummary {
 }
 
 /// Cache key for one article and task.
-pub fn cache_key(content_hash: &str, provider: Provider, model: &str, task: Task, depth: Depth) -> String {
-    let provider = serde_json::to_string(&provider).unwrap_or_default();
+/// A self-hosted server's results are kept apart per server; for the cloud
+/// providers the key is what it always was.
+pub fn cache_key(
+    content_hash: &str,
+    provider: Provider,
+    server: Option<crate::servers::ServerId>,
+    model: &str,
+    task: Task,
+    depth: Depth,
+) -> String {
+    let provider = match server {
+        Some(id) => format!("openai_compatible:{id}"),
+        None => serde_json::to_string(&provider).unwrap_or_default(),
+    };
     sha256_hex(&format!("{content_hash}|{provider}|{model}|{}|{PROMPT_VERSION}|{}", task.key(), depth.key()))
 }
 
@@ -555,7 +571,14 @@ impl Store {
         let mut open = BTreeSet::new();
         let mut cached = self.conn().prepare_cached("SELECT 1 FROM ai_result_cache WHERE cache_key = ?1")?;
         for t in config.tasks.iter().copied().filter(|t| t.per_article()) {
-            let key = cache_key(&r.content_hash, config.provider, &config.model, t, config.depth);
+            let key = cache_key(
+                &r.content_hash,
+                config.provider,
+                config.server.as_ref().map(|s| s.id),
+                &config.model,
+                t,
+                config.depth,
+            );
             if !(reuse && cached.exists([key])?) {
                 open.insert(t);
             }
@@ -661,6 +684,7 @@ impl Store {
         usage: &crate::pricing::Usage,
         reasoning_tokens: u64,
         cost: Option<crate::pricing::Micros>,
+        server_name: Option<&str>,
     ) -> Result<()> {
         let provider = serde_json::to_value(provider)?;
         // `usage.output` already includes reasoning tokens; the ledger keeps
@@ -668,8 +692,9 @@ impl Store {
         let visible_output = usage.output.saturating_sub(reasoning_tokens);
         self.conn().execute(
             "INSERT INTO usage_ledger(session_id, provider, model, operation, input_tokens, cached_input_tokens,
-                                      output_tokens, reasoning_tokens, cost_microunits, currency, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'USD', ?10)",
+                                      output_tokens, reasoning_tokens, cost_microunits, currency, created_at,
+                                      server_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'USD', ?10, ?11)",
             rusqlite::params![
                 session,
                 provider.as_str().unwrap_or_default(),
@@ -680,7 +705,8 @@ impl Store {
                 visible_output as i64,
                 reasoning_tokens as i64,
                 cost.map(|c| c as i64),
-                crate::now()
+                crate::now(),
+                server_name
             ],
         )?;
         Ok(())
@@ -747,11 +773,24 @@ mod tests {
 
     #[test]
     fn cache_key_depends_on_every_input() {
-        let base = cache_key("h", Provider::Anthropic, "m", Task::Labels, Depth::Headlines);
-        assert_ne!(base, cache_key("h2", Provider::Anthropic, "m", Task::Labels, Depth::Headlines));
-        assert_ne!(base, cache_key("h", Provider::Openai, "m", Task::Labels, Depth::Headlines));
-        assert_ne!(base, cache_key("h", Provider::Anthropic, "m2", Task::Labels, Depth::Headlines));
-        assert_ne!(base, cache_key("h", Provider::Anthropic, "m", Task::Entities, Depth::Headlines));
-        assert_ne!(base, cache_key("h", Provider::Anthropic, "m", Task::Labels, Depth::FullText));
+        let base = cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines);
+        assert_ne!(base, cache_key("h2", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines));
+        assert_ne!(base, cache_key("h", Provider::Openai, None, "m", Task::Labels, Depth::Headlines));
+        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m2", Task::Labels, Depth::Headlines));
+        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m", Task::Entities, Depth::Headlines));
+        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::FullText));
+    }
+
+    #[test]
+    fn cache_key_for_servers_differs_and_cloud_keys_unchanged() {
+        assert_eq!(
+            cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines),
+            "6009af300d16a7b8fae0ab36b5db380e2db73fa6bd36e0baeeb2c29e22114109",
+            "keys of existing providers must not change"
+        );
+        let one = cache_key("h", Provider::OpenaiCompatible, Some(1), "m", Task::Labels, Depth::Headlines);
+        let two = cache_key("h", Provider::OpenaiCompatible, Some(2), "m", Task::Labels, Depth::Headlines);
+        assert_ne!(one, two);
+        assert_ne!(one, cache_key("h", Provider::OpenaiCompatible, None, "m", Task::Labels, Depth::Headlines));
     }
 }

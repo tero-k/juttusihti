@@ -208,3 +208,30 @@ fn trend_cross_source_relationship_and_cost_reports() {
     let openai = usage.iter().find(|u| u.provider == "openai" && u.model == "m").unwrap();
     assert_eq!(openai.output_tokens, 5 + 5 + 5, "reasoning tokens count as output");
 }
+
+#[test]
+fn usage_report_shows_server_name() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .conn()
+        .execute_batch(
+            "INSERT INTO usage_ledger(provider, model, operation, input_tokens, output_tokens, cost_microunits, created_at, server_name)
+             VALUES ('openai_compatible', 'llama', 'labels', 10, 5, 0, 0, 'Spark'),
+                    ('openai_compatible', 'llama', 'labels', 20, 5, 0, 0, 'Spark'),
+                    ('openai_compatible', 'llama', 'labels', 7, 1, 0, 0, 'Strix'),
+                    ('openai', 'm', 'labels', 1, 1, 5, 0, NULL);",
+        )
+        .unwrap();
+    let a = Analytics::snapshot(store.conn(), &Limits::default()).unwrap();
+    let usage = a.usage_by_model().unwrap();
+    let rows: Vec<(String, Option<String>, i64)> =
+        usage.iter().map(|u| (u.provider.clone(), u.server.clone(), u.input_tokens)).collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("openai".into(), None, 1),
+            ("openai_compatible".into(), Some("Spark".into()), 30),
+            ("openai_compatible".into(), Some("Strix".into()), 7),
+        ]
+    );
+}

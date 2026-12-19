@@ -434,7 +434,10 @@ impl Runner {
             _ => None,
         };
         let (session, provider) = (ctx.session, ctx.config.provider);
-        if let Err(e) = self.db(|s| s.record_usage(Some(session), provider, model, operation, usage, reasoning, cost)) {
+        let server = ctx.config.server.as_ref().map(|s| s.name.as_str());
+        if let Err(e) =
+            self.db(|s| s.record_usage(Some(session), provider, model, operation, usage, reasoning, cost, server))
+        {
             tracing::error!(error = %e, "could not write usage ledger");
         }
     }
@@ -899,7 +902,14 @@ impl Runner {
                 s.record_relevance(rec.id, Some(ctx_session), class.as_str(), Some(reason), Origin::Ai, Some(sid))?;
             }
             for t in tasks {
-                let key = article_cache_key(&rec.content_hash, config.provider, &config.model, *t, config.depth);
+                let key = article_cache_key(
+                    &rec.content_hash,
+                    config.provider,
+                    config.server.as_ref().map(|s| s.id),
+                    &config.model,
+                    *t,
+                    config.depth,
+                );
                 s.cache_result(&key, rec.id, *t, &payload)?;
             }
             Ok(())

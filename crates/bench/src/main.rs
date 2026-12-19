@@ -322,6 +322,7 @@ fn main() {
         scope: SearchQuery { from: Some(END - 30 * 86_400), to: Some(END), ..Default::default() },
         range_label: "bench".into(),
         provider: Provider::Anthropic,
+        server: None,
         model: "claude-haiku-5-5".into(),
         depth: Depth::HeadlinesAndDescriptions,
         tasks: [Task::Labels, Task::Related, Task::Summary].into_iter().collect::<BTreeSet<_>>(),

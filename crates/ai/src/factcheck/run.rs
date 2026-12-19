@@ -286,7 +286,7 @@ impl Run<'_> {
             *total = total.zip(cost).map(|(a, b)| a + b);
         }
         let (provider, model) = (self.client.provider(), &self.job.model);
-        if let Err(e) = lock(self.db).record_usage(None, provider, model, operation, usage, reasoning, cost) {
+        if let Err(e) = lock(self.db).record_usage(None, provider, model, operation, usage, reasoning, cost, None) {
             tracing::error!(error = %e, "could not write usage ledger");
         }
     }

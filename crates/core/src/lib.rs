@@ -27,6 +27,7 @@ pub mod pricing;
 pub mod research;
 pub mod review;
 pub mod search;
+pub mod servers;
 pub mod store;
 pub mod timeline;
 

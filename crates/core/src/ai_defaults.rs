@@ -9,6 +9,7 @@ use crate::analysis::{AnalysisConfig, ClickbaitCheck, DEFAULT_PARALLEL_REQUESTS,
 use crate::budget::Limits;
 use crate::pricing::{Billing, Provider};
 use crate::search::SearchQuery;
+use crate::servers::ServerId;
 use crate::store::Store;
 use crate::{Result, pricing::Micros};
 
@@ -162,6 +163,9 @@ pub struct AiDefaults {
     /// Overrides the tier's recommended model (e.g. a ChatGPT plan model).
     #[serde(default)]
     pub model: Option<String>,
+    /// The self-hosted server, when the provider is `OpenaiCompatible`.
+    #[serde(default)]
+    pub server: Option<ServerId>,
     /// Tasks preselected in the quick analysis.
     pub tasks: BTreeSet<Task>,
     /// Newest articles of the current list to analyze.
@@ -188,6 +192,7 @@ impl Default for AiDefaults {
             billing: Billing::ApiKey,
             tier: Tier::Fast,
             model: None,
+            server: None,
             tasks: [Task::Headlines, Task::Labels].into_iter().collect(),
             max_articles: 50,
             max_cost: Some(250_000),
@@ -226,6 +231,8 @@ impl AiDefaults {
 
     /// A quick analysis of the newest articles matching `scope`, with
     /// headlines and descriptions (the cheapest useful depth) and cache reuse.
+    /// `server` is left empty: only the store knows the chosen server's name,
+    /// so the caller fills it from [`AiDefaults::server`].
     pub fn quick_config(
         &self,
         scope: SearchQuery,
@@ -237,6 +244,7 @@ impl AiDefaults {
             scope,
             range_label: scope_label.to_string(),
             provider: self.provider,
+            server: None,
             billing: self.billing(),
             model,
             depth: Depth::HeadlinesAndDescriptions,
@@ -297,6 +305,35 @@ mod tests {
         let m = AiDefaults { provider: Provider::Mistral, billing: Billing::OwnServer, ..Default::default() };
         assert_eq!(m.billing(), Billing::ApiKey);
         assert!(m.model().is_some());
+    }
+
+    #[test]
+    fn old_sessions_load_without_server() {
+        let d = AiDefaults::default();
+        let tasks: BTreeSet<Task> = [Task::Headlines].into_iter().collect();
+        let c = d.quick_config(SearchQuery::default(), "All", &tasks).unwrap();
+        let mut json = serde_json::to_value(&c).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("server");
+        obj.remove("billing");
+        let old: AnalysisConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(old.server, None);
+        assert_eq!(old.billing, Billing::ApiKey);
+    }
+
+    #[test]
+    fn defaults_without_server_load() {
+        let mut json = serde_json::to_value(AiDefaults::default()).unwrap();
+        json.as_object_mut().unwrap().remove("server");
+        let d: AiDefaults = serde_json::from_value(json).unwrap();
+        assert_eq!(d.server, None);
+    }
+
+    #[test]
+    fn server_default_with_removed_server_has_no_model() {
+        let d = AiDefaults { provider: Provider::OpenaiCompatible, server: Some(9), model: None, ..Default::default() };
+        assert_eq!(d.model(), None);
+        assert_eq!(d.quick_config(SearchQuery::default(), "All", &BTreeSet::new()), Err(NO_MODEL.to_string()));
     }
 
     #[test]

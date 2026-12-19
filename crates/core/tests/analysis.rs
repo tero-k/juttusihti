@@ -85,6 +85,7 @@ fn config(tasks: &[Task]) -> AnalysisConfig {
         scope: SearchQuery { from: Some(OCT1), to: Some(OCT1 + 31 * DAY), ..Default::default() },
         range_label: "1.10.2026 – 31.10.2026".into(),
         provider: Provider::Anthropic,
+        server: None,
         model: "claude-haiku-5-5".into(),
         depth: Depth::HeadlinesAndDescriptions,
         tasks: tasks.iter().copied().collect::<BTreeSet<_>>(),
@@ -130,7 +131,7 @@ fn cached_results_are_not_counted_again() {
     let scope = s.analysis_scope(&cfg).unwrap();
     let first = &scope.records[0];
     for t in [Task::Labels, Task::Entities] {
-        let key = cache_key(&first.content_hash, cfg.provider, &cfg.model, t, cfg.depth);
+        let key = cache_key(&first.content_hash, cfg.provider, None, &cfg.model, t, cfg.depth);
         s.cache_result(&key, first.id, t, &serde_json::json!({"ok": true})).unwrap();
     }
     let again = s.analysis_scope(&cfg).unwrap();
@@ -399,7 +400,7 @@ fn fulltext_depth_uses_fetched_text_and_new_cache_key() {
     let before = s.analysis_scope(&cfg).unwrap();
     let first = before.records[0].clone();
     assert!(!first.body.contains("Arkistoitu"));
-    let key = cache_key(&first.content_hash, cfg.provider, &cfg.model, Task::Labels, cfg.depth);
+    let key = cache_key(&first.content_hash, cfg.provider, None, &cfg.model, Task::Labels, cfg.depth);
     s.cache_result(&key, first.id, Task::Labels, &serde_json::json!({"ok": true})).unwrap();
     assert_eq!(s.analysis_scope(&cfg).unwrap().stats.cached, 1);
 

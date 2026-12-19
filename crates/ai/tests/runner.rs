@@ -169,6 +169,7 @@ fn config(provider: Provider, tasks: &[Task]) -> AnalysisConfig {
     AnalysisConfig {
         scope: SearchQuery { from: Some(OCT1 - DAY), to: Some(OCT1 + 30 * DAY), ..Default::default() },
         range_label: "test".into(),
+        server: None,
         provider,
         model: model_for(provider).into(),
         depth: Depth::HeadlinesAndDescriptions,
