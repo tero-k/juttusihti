@@ -66,6 +66,23 @@ pub enum Msg {
     SetServer(ServerChoice),
     /// The defaults after a removed default server, with the provider detected again.
     Detected(AiDefaults),
+    ShowTab(Tab),
+    /// Opens a service's row on Connect, or closes it if open.
+    ToggleService(Provider),
+    /// Shows or hides the open service's "How do I get a key?" steps.
+    ToggleSteps,
+    /// From Use: shows where to connect the picked service.
+    ConnectIt(Provider),
+}
+
+/// The AI setup screen's tabs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Use,
+    Connect,
+    Servers,
+    FactCheck,
 }
 
 enum ChatGpt {
@@ -98,6 +115,38 @@ pub struct State {
     servers: servers_setup::State,
     /// The model list of the defaults' provider (servers keep their own).
     models: Option<(Provider, Listed)>,
+    tab: Tab,
+    /// The service open on Connect.
+    open: Option<Provider>,
+    steps_open: bool,
+}
+
+/// Whether `p` can run: a key, the ChatGPT sign-in for OpenAI, or a picked server.
+fn is_connected(
+    p: Provider,
+    keys: &[(Provider, Result<bool, String>)],
+    signed_in: bool,
+    server: Option<juttusihti_core::servers::ServerId>,
+) -> bool {
+    let has_key = keys.iter().any(|(x, k)| *x == p && matches!(k, Ok(true)));
+    match p {
+        Provider::Openai => has_key || signed_in,
+        Provider::OpenaiCompatible => server.is_some(),
+        _ => has_key,
+    }
+}
+
+/// A service's status on its Connect row.
+fn service_status(p: Provider, keys: &[(Provider, Result<bool, String>)], signed_in: bool) -> String {
+    if p == Provider::Openai && signed_in {
+        return "✓ Signed in with ChatGPT".into();
+    }
+    match keys.iter().find(|(x, _)| *x == p).map(|(_, k)| k) {
+        Some(Ok(true)) => "✓ Key saved".into(),
+        Some(Ok(false)) => "Set up".into(),
+        Some(Err(e)) => e.clone(),
+        None => "…".into(),
+    }
 }
 
 /// Dollars typed by the user (`$` and decimal comma allowed) as micro-USD;
@@ -142,11 +191,18 @@ impl State {
             google_input: String::new(),
             servers: servers_setup::State::new(db.clone()),
             models: None,
+            tab: Tab::Use,
+            open: None,
+            steps_open: false,
             db,
         }
     }
 
-    pub fn load(&self) -> Cmd<Msg> {
+    /// Loads the screen's data; reopening starts on Use with nothing open.
+    pub fn load(&mut self) -> Cmd<Msg> {
+        self.tab = Tab::Use;
+        self.open = None;
+        self.steps_open = false;
         let db = self.db.clone();
         let limit_db = self.db.clone();
         Cmd::batch([
@@ -237,6 +293,18 @@ impl State {
 
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
+            Msg::ShowTab(t) => self.tab = t,
+            Msg::ToggleService(p) => {
+                self.open = if self.open == Some(p) { None } else { Some(p) };
+                self.steps_open = false;
+            }
+            Msg::ToggleSteps => self.steps_open = !self.steps_open,
+            Msg::ConnectIt(Provider::OpenaiCompatible) => self.tab = Tab::Servers,
+            Msg::ConnectIt(p) => {
+                self.tab = Tab::Connect;
+                self.open = Some(p);
+                self.steps_open = false;
+            }
             Msg::DefaultsLoaded(Ok(d)) => {
                 self.max_articles = d.max_articles.to_string();
                 self.max_cost = d.max_cost.map(format_usd).unwrap_or_default().trim_start_matches('$').to_string();
@@ -995,6 +1063,73 @@ mod tests {
         let mut d = AiDefaults { provider: Provider::Openai, billing: Billing::ApiKey, ..Default::default() };
         switch_provider(&mut d, Provider::Openai, &[], true);
         assert_eq!(d.billing(), Billing::ApiKey);
+    }
+
+    fn keys(v: &[(Provider, Result<bool, String>)]) -> Vec<(Provider, Result<bool, String>)> {
+        v.to_vec()
+    }
+
+    #[test]
+    fn openai_connected_by_plan_or_key() {
+        let none = keys(&[(Provider::Openai, Ok(false))]);
+        assert!(!is_connected(Provider::Openai, &none, false, None));
+        assert!(is_connected(Provider::Openai, &none, true, None));
+        assert!(is_connected(Provider::Openai, &keys(&[(Provider::Openai, Ok(true))]), false, None));
+        assert_eq!(service_status(Provider::Openai, &none, true), "✓ Signed in with ChatGPT");
+    }
+
+    #[test]
+    fn status_follows_saved_keys() {
+        let k = keys(&[(Provider::Mistral, Ok(false))]);
+        assert!(!is_connected(Provider::Mistral, &k, true, None));
+        assert_eq!(service_status(Provider::Mistral, &k, false), "Set up");
+        let k = keys(&[(Provider::Mistral, Ok(true))]);
+        assert!(is_connected(Provider::Mistral, &k, false, None));
+        assert_eq!(service_status(Provider::Mistral, &k, false), "✓ Key saved");
+        assert_eq!(service_status(Provider::Gemini, &[], false), "…");
+    }
+
+    #[test]
+    fn store_error_shows_on_the_row() {
+        let k = keys(&[(Provider::Anthropic, Err("Secret store locked".into()))]);
+        assert_eq!(service_status(Provider::Anthropic, &k, false), "Secret store locked");
+        assert!(!is_connected(Provider::Anthropic, &k, false, None));
+    }
+
+    #[test]
+    fn server_connected_when_picked() {
+        assert!(!is_connected(Provider::OpenaiCompatible, &[], false, None));
+        assert!(is_connected(Provider::OpenaiCompatible, &[], false, Some(3)));
+    }
+
+    #[tokio::test]
+    async fn connect_it_opens_that_service() {
+        let mut s = State::new(Db::new(Store::open_in_memory().unwrap()));
+        assert_eq!(s.tab, Tab::Use);
+        let _ = s.update(Msg::ConnectIt(Provider::Gemini));
+        assert_eq!((s.tab, s.open, s.steps_open), (Tab::Connect, Some(Provider::Gemini), false));
+        let _ = s.update(Msg::ToggleSteps);
+        assert!(s.steps_open);
+        let _ = s.update(Msg::ToggleService(Provider::Mistral));
+        assert_eq!((s.open, s.steps_open), (Some(Provider::Mistral), false));
+        let _ = s.update(Msg::ToggleService(Provider::Mistral));
+        assert_eq!(s.open, None);
+    }
+
+    #[tokio::test]
+    async fn connect_it_for_a_server_opens_own_servers() {
+        let mut s = State::new(Db::new(Store::open_in_memory().unwrap()));
+        let _ = s.update(Msg::ConnectIt(Provider::OpenaiCompatible));
+        assert_eq!((s.tab, s.open), (Tab::Servers, None));
+    }
+
+    #[tokio::test]
+    async fn reopening_starts_on_use() {
+        let mut s = State::new(Db::new(Store::open_in_memory().unwrap()));
+        let _ = s.update(Msg::ConnectIt(Provider::Anthropic));
+        let _ = s.update(Msg::ToggleSteps);
+        let _ = s.load();
+        assert_eq!((s.tab, s.open, s.steps_open), (Tab::Use, None, false));
     }
 
     #[tokio::test]
