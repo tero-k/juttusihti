@@ -64,6 +64,8 @@ fn unavailable(d: &AiDefaults, catalog: &Catalog, day: Date) -> String {
     debug_assert!(fact_check_model(d, catalog, day).is_none());
     if d.provider.supports_web_search() {
         "Fact check needs a model with a known price. Pick one under AI setup.".into()
+    } else if d.provider == Provider::OpenaiCompatible {
+        "Fact check needs web search. Web search isn't available on a self-hosted server.".into()
     } else {
         format!("Fact check needs web search, which isn't available with {}.", d.provider)
     }
@@ -648,14 +650,16 @@ mod tests {
     #[test]
     fn fact_check_unavailable_for_mistral_and_servers() {
         let c = Catalog::builtin();
-        for provider in [Provider::Mistral, Provider::OpenaiCompatible] {
+        let note = |provider| {
             let d = AiDefaults { provider, model: Some("m".into()), ..Default::default() };
             assert_eq!(fact_check_model(&d, &c, day()), None);
-            assert_eq!(
-                unavailable(&d, &c, day()),
-                format!("Fact check needs web search, which isn't available with {provider}.")
-            );
-        }
+            unavailable(&d, &c, day())
+        };
+        assert_eq!(note(Provider::Mistral), "Fact check needs web search, which isn't available with Mistral AI.");
+        assert_eq!(
+            note(Provider::OpenaiCompatible),
+            "Fact check needs web search. Web search isn't available on a self-hosted server."
+        );
         let none = AiDefaults { provider: Provider::Openai, model: None, tier: Tier::Quality, ..Default::default() };
         assert!(fact_check_model(&none, &c, day()).is_some());
         // A provider with no priced Quality model on offer.

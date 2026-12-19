@@ -5,10 +5,12 @@
 use iced::widget::{column, container, pick_list, row, rule, scrollable, text, text_input};
 use iced::{Center, Element, Task as Cmd};
 use juttusihti_core::ai_defaults::{AiDefaults, PayWith, Tier, recommended};
-use juttusihti_core::pricing::{Micros, Provider, format_usd, usd_to_micros};
+use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 
 use crate::db::Db;
 use crate::icons::Icon;
+use crate::model_lists::{self, Listed, ModelChoice, ModelTag};
+use crate::servers_setup::{self, ServerChoice};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 use crate::{ai_setup, plan, secrets};
 
@@ -17,6 +19,10 @@ const CLAUDE_KEYS: &str = "https://platform.claude.com/settings/keys";
 const GEMINI_KEYS: &str = "https://aistudio.google.com/apikey";
 const GEMINI_TERMS: &str = "https://ai.google.dev/gemini-api/terms";
 const OPENAI_KEYS: &str = "https://platform.openai.com/api-keys";
+const MISTRAL_KEYS: &str = "https://console.mistral.ai/api-keys";
+const MISTRAL_NOTE: &str = "A Mistral Pro or Team plan includes a monthly API allowance. When it runs out, requests \
+     stop until next month unless pay-as-you-go is enabled. Costs here are shown at list price, since the app can't \
+     see your remaining allowance.";
 const GOOGLE_FACTCHECK_API: &str = "https://console.cloud.google.com/apis/library/factchecktools.googleapis.com";
 const CHATGPT_HELP: &str =
     "https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites";
@@ -53,6 +59,13 @@ pub enum Msg {
     SaveGoogle,
     RemoveGoogle,
     GoogleDone(Result<String, String>),
+    Servers(servers_setup::Msg),
+    Models(Provider, Result<Listed, String>),
+    RefreshModels,
+    PickModel(ModelChoice),
+    SetServer(ServerChoice),
+    /// The defaults after a removed default server, with the provider detected again.
+    Detected(AiDefaults),
 }
 
 enum ChatGpt {
@@ -75,13 +88,16 @@ pub struct State {
     /// Clickbait threshold in percent, as typed.
     threshold: String,
     status: Vec<(Provider, Result<bool, String>)>,
-    inputs: [String; 3],
+    inputs: [String; Provider::ALL.len()],
     message: Option<Result<String, String>>,
     chatgpt: ChatGpt,
     /// Fact check limit in USD, as typed.
     fact_limit: String,
     google: Option<Result<bool, String>>,
     google_input: String,
+    servers: servers_setup::State,
+    /// The model list of the defaults' provider (servers keep their own).
+    models: Option<(Provider, Listed)>,
 }
 
 /// Dollars typed by the user (`$` and decimal comma allowed) as micro-USD;
@@ -99,8 +115,8 @@ async fn save_limit(db: &Db, m: Micros) -> Result<(), String> {
     db.call(move |s| s.set_fact_check_limit(m)).await
 }
 
-/// Providers the AI setup screens offer so far (Mistral and servers follow in a later task).
-pub(crate) const OFFERED: [Provider; 3] = [Provider::Anthropic, Provider::Openai, Provider::Gemini];
+/// Providers the AI setup and custom analysis screens offer.
+pub(crate) const OFFERED: [Provider; 5] = Provider::ALL;
 
 fn idx(p: Provider) -> usize {
     Provider::ALL.iter().position(|x| *x == p).unwrap_or(0)
@@ -113,7 +129,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 impl State {
     pub fn new(db: Db) -> Self {
         Self {
-            db,
             defaults: None,
             max_articles: String::new(),
             max_cost: String::new(),
@@ -125,6 +140,9 @@ impl State {
             fact_limit: String::new(),
             google: None,
             google_input: String::new(),
+            servers: servers_setup::State::new(db.clone()),
+            models: None,
+            db,
         }
     }
 
@@ -137,7 +155,68 @@ impl State {
             Cmd::perform(async move { ai_setup::defaults(&db).await }, Msg::DefaultsLoaded),
             Cmd::perform(blocking(secrets::status), Msg::Loaded),
             Cmd::perform(plan::status(), Msg::ChatGptStatus),
+            self.servers.load().map(Msg::Servers),
         ])
+    }
+
+    /// Lists the models of the defaults' provider: a saved list under a day old unless
+    /// `force`, the plan's models on a ChatGPT plan, or the chosen server's list.
+    fn fetch_models(&self, force: bool) -> Cmd<Msg> {
+        let Some(d) = &self.defaults else { return Cmd::none() };
+        let provider = d.provider;
+        if provider == Provider::OpenaiCompatible {
+            return match d.server {
+                Some(id) => self.servers.fetch(id, force).map(Msg::Servers),
+                None => Cmd::none(),
+            };
+        }
+        if d.billing() == Billing::ChatGptPlan {
+            return Cmd::perform(plan::models(), move |r| Msg::Models(provider, Ok(plan_listed(r))));
+        }
+        let db = self.db.clone();
+        Cmd::perform(async move { model_lists::models_for(&db, provider, None, force).await }, move |r| {
+            Msg::Models(provider, r)
+        })
+    }
+
+    /// Changes the defaults, saves them and lists the models they now need.
+    fn change_and_list(&mut self, f: impl FnOnce(&mut AiDefaults)) -> Cmd<Msg> {
+        let save = self.change(f);
+        Cmd::batch([save, self.fetch_models(false)])
+    }
+
+    fn on_servers(&mut self, msg: servers_setup::Msg) -> Cmd<Msg> {
+        let (cmd, event) = self.servers.update(msg);
+        let cmd = cmd.map(Msg::Servers);
+        let follow = match event {
+            None => Cmd::none(),
+            Some(servers_setup::Event::Use(s, model)) => self.change_and_list(|d| {
+                servers_setup::use_server(d, &s);
+                d.model = model;
+            }),
+            Some(servers_setup::Event::Saved(s)) => {
+                if self
+                    .defaults
+                    .as_ref()
+                    .is_some_and(|d| d.provider == Provider::OpenaiCompatible && d.server == Some(s.id))
+                {
+                    self.change(|d| d.billing = if s.home { Billing::OwnServer } else { Billing::ApiKey })
+                } else {
+                    Cmd::none()
+                }
+            }
+            Some(servers_setup::Event::Removed(s)) => {
+                let Some(mut d) = self.defaults.clone() else { return cmd };
+                match servers_setup::forget_server(&mut d, &s) {
+                    Some(note) => {
+                        self.servers.set_message(Ok(format!("Removed {}. {note}", s.name)));
+                        Cmd::perform(ai_setup::detect(d), Msg::Detected)
+                    }
+                    None => Cmd::none(),
+                }
+            }
+        };
+        Cmd::batch([cmd, follow])
     }
 
     /// Changes the defaults and saves them.
@@ -155,6 +234,35 @@ impl State {
                 self.max_cost = d.max_cost.map(format_usd).unwrap_or_default().trim_start_matches('$').to_string();
                 self.threshold = d.clickbait.threshold_percent.to_string();
                 self.defaults = Some(d);
+                return self.fetch_models(false);
+            }
+            Msg::Detected(d) => return self.change_and_list(|x| *x = d),
+            Msg::Servers(m) => return self.on_servers(m),
+            Msg::Models(p, Ok(l)) => {
+                if self.defaults.as_ref().is_some_and(|d| d.provider == p) {
+                    self.models = Some((p, l));
+                }
+            }
+            Msg::Models(_, Err(e)) => self.message = Some(Err(e)),
+            Msg::RefreshModels => return self.fetch_models(true),
+            Msg::PickModel(c) => {
+                return self.change(|d| match c.tag {
+                    ModelTag::RecommendedFast => {
+                        d.tier = Tier::Fast;
+                        d.model = None;
+                    }
+                    ModelTag::RecommendedQuality => {
+                        d.tier = Tier::Quality;
+                        d.model = None;
+                    }
+                    _ => d.model = Some(c.id),
+                });
+            }
+            Msg::SetServer(c) => {
+                let Some(s) = self.servers.servers().iter().find(|s| s.id == c.id).cloned() else {
+                    return Cmd::none();
+                };
+                return self.change_and_list(|d| servers_setup::use_server(d, &s));
             }
             Msg::DefaultsLoaded(Err(e)) | Msg::DefaultsSaved(Err(e)) => self.message = Some(Err(e)),
             Msg::DefaultsSaved(Ok(())) => {}
@@ -195,12 +303,26 @@ impl State {
                 );
             }
             Msg::SetProvider(p) => {
-                return self.change(|d| {
+                let servers = self.servers.servers().to_vec();
+                return self.change_and_list(|d| {
+                    if d.provider == Provider::OpenaiCompatible && p != d.provider {
+                        d.parallel_requests = AiDefaults::default().parallel_requests;
+                    }
                     d.provider = p;
                     d.model = None;
+                    if p == Provider::OpenaiCompatible {
+                        // The server chosen before, else the first one.
+                        match servers.iter().find(|s| Some(s.id) == d.server).or(servers.first()) {
+                            Some(s) => servers_setup::use_server(d, s),
+                            None => {
+                                d.server = None;
+                                d.parallel_requests = 1;
+                            }
+                        }
+                    }
                 });
             }
-            Msg::SetPayWith(p) => return self.change(|d| p.apply(&mut d.billing, &mut d.clickbait)),
+            Msg::SetPayWith(p) => return self.change_and_list(|d| p.apply(&mut d.billing, &mut d.clickbait)),
             Msg::SetTier(t) => {
                 return self.change(|d| {
                     d.tier = t;
@@ -360,14 +482,19 @@ impl State {
         let mut col = column![
             style::title("Fact check"),
             style::note("Fact checks use your provider's quality model and its web search."),
+        ]
+        .spacing(SPACE[2]);
+        if let Some(note) = self.defaults.as_ref().and_then(|d| no_web_search(d.provider)) {
+            col = col.push(style::note(note));
+        }
+        col = col.push(
             row![
                 text("Limit per fact check (USD)").size(SIZE_BODY),
                 small_input("1.00", &self.fact_limit, Msg::FactLimit),
             ]
             .spacing(SPACE[1])
             .align_y(Center),
-        ]
-        .spacing(SPACE[2]);
+        );
         if parse_limit(&self.fact_limit).is_none() && !self.fact_limit.is_empty() {
             col = col.push(style::note("Enter an amount above 0."));
         }
@@ -445,28 +572,46 @@ impl State {
                 ));
             }
         }
-        let mut tiers = column![].spacing(SPACE[0]);
-        for t in Tier::ALL {
-            let note = recommended(d.provider, t).map_or("", |r| r.note);
-            tiers = tiers.push(style::choice(note, t, Some(d.tier), Msg::SetTier));
-        }
-        col = col.push(
-            row![
+        if d.provider == Provider::OpenaiCompatible {
+            col = col.push(self.view_server_default(d));
+        } else {
+            let mut tiers = column![].spacing(SPACE[0]);
+            for t in Tier::ALL {
+                let note = recommended(d.provider, t).map_or("", |r| r.note);
+                tiers = tiers.push(style::choice(note, t, Some(d.tier), Msg::SetTier));
+            }
+            col = col.push(
                 row![
-                    text("Model").size(SIZE_BODY),
-                    style::help(
-                        "Fast models handle headlines, labels, people & places and related stories well and use \
-                         the fewest tokens. Pick Quality when you mostly want research summaries."
-                    ),
+                    row![
+                        text("Model").size(SIZE_BODY),
+                        style::help(
+                            "Fast models handle headlines, labels, people & places and related stories well and \
+                             use the fewest tokens. Pick Quality when you mostly want research summaries."
+                        ),
+                    ]
+                    .spacing(SPACE[0])
+                    .width(120),
+                    tiers
                 ]
-                .spacing(SPACE[0])
-                .width(120),
-                tiers
-            ]
-            .spacing(SPACE[1]),
-        );
-        if d.model.is_some() {
-            col = col.push(style::note(format!("Using model {}", ai_setup::model_text(d))));
+                .spacing(SPACE[1]),
+            );
+            let listed = self.models.as_ref().filter(|(p, _)| *p == d.provider).map(|(_, l)| l);
+            let choices = listed.map(|l| l.choices.clone()).unwrap_or_default();
+            col = col.push(
+                row![
+                    label("Or any model"),
+                    model_picker(choices, d.model().as_deref(), Msg::PickModel),
+                    style::quiet_button(Some(Icon::Refresh), "Refresh", style::quiet, Some(Msg::RefreshModels)),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            );
+            if let Some(n) = listed.and_then(|l| l.note.as_deref()) {
+                col = col.push(style::note(n));
+            }
+            if d.model.is_some() {
+                col = col.push(style::note(format!("Using model {}", ai_setup::model_text(d))));
+            }
         }
         col = col.push(
             row![
@@ -499,6 +644,49 @@ impl State {
                 check = check.push(text("% likely").size(SIZE_BODY));
             }
             col = col.push(check);
+        }
+        col.into()
+    }
+
+    /// Server and model pickers when the defaults use a self-hosted server.
+    fn view_server_default<'a>(&'a self, d: &'a AiDefaults) -> Element<'a, Msg> {
+        let label = |s: &'static str| text(s).size(SIZE_BODY).width(120);
+        let servers = servers_setup::server_choices(self.servers.servers());
+        if servers.is_empty() {
+            return style::note("Add a server below first.").into();
+        }
+        let selected = servers.iter().find(|c| Some(c.id) == d.server).cloned();
+        let mut col = column![
+            row![
+                label("Server"),
+                pick_list(servers, selected, Msg::SetServer)
+                    .style(style::pick_list)
+                    .menu_style(style::menu)
+                    .placeholder("Pick a server")
+                    .text_size(SIZE_BODY),
+            ]
+            .spacing(SPACE[1])
+            .align_y(Center),
+        ]
+        .spacing(SPACE[1]);
+        if let Some(id) = d.server {
+            col = col.push(
+                row![
+                    label("Model"),
+                    model_picker(self.servers.choices(id).to_vec(), d.model.as_deref(), Msg::PickModel),
+                    style::quiet_button(
+                        Some(Icon::Refresh),
+                        "Refresh",
+                        style::quiet,
+                        Some(Msg::Servers(servers_setup::Msg::Refresh(id)))
+                    ),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            );
+            if let Some(n) = self.servers.list_note(id) {
+                col = col.push(style::note(n));
+            }
         }
         col.into()
     }
@@ -623,8 +811,61 @@ impl State {
             ]
             .spacing(SPACE[2]),
         );
+        col = col.push(rule::horizontal(1)).push(
+            column![
+                style::title("Mistral AI"),
+                steps(&[
+                    "Open Mistral's console and sign in, or create an account.",
+                    "Open the API keys page and press “Create new key”. Copy the key; it is shown only once.",
+                    "Paste it below and press Save.",
+                ]),
+                link("Open Mistral API keys", MISTRAL_KEYS),
+                container(text(MISTRAL_NOTE).size(SIZE_SMALL).style(style::body)).padding(SPACE[2]).style(style::card),
+                self.key_row(Provider::Mistral, "Paste API key"),
+            ]
+            .spacing(SPACE[2]),
+        );
+        col = col.push(rule::horizontal(1)).push(self.servers.view(self.defaults.as_ref()).map(Msg::Servers));
         col = col.push(rule::horizontal(1)).push(self.view_fact_check());
         scrollable(col).into()
+    }
+}
+
+/// A pick list of models; `selected` is the model in use.
+fn model_picker<'a>(choices: Vec<ModelChoice>, selected: Option<&str>, on: fn(ModelChoice) -> Msg) -> Element<'a, Msg> {
+    let picked = choices.iter().find(|c| Some(c.id.as_str()) == selected).cloned();
+    pick_list(choices, picked, on)
+        .style(style::pick_list)
+        .menu_style(style::menu)
+        .placeholder("Pick a listed model")
+        .text_size(SIZE_BODY)
+        .into()
+}
+
+/// Why fact check is off for a provider without web search.
+fn no_web_search(p: Provider) -> Option<&'static str> {
+    match p {
+        Provider::OpenaiCompatible => Some("Web search isn't available on a self-hosted server, so fact check is off."),
+        Provider::Mistral => Some("Web search isn't available with Mistral AI, so fact check is off."),
+        _ => None,
+    }
+}
+
+/// The ChatGPT plan's models as a pick list; the known OpenAI models if they can't be listed.
+fn plan_listed(r: Result<Vec<String>, String>) -> Listed {
+    match r {
+        Ok(ids) => Listed {
+            choices: ids.into_iter().map(|id| ModelChoice { id, tag: ModelTag::Priced }).collect(),
+            note: None,
+        },
+        Err(e) => {
+            let (ids, note) = model_lists::settle(Err(e), None);
+            let today = jiff::ZonedDateTime::now().date();
+            Listed {
+                choices: model_lists::order(Provider::Openai, Billing::ChatGptPlan, ids, &Catalog::builtin(), today),
+                note,
+            }
+        }
     }
 }
 

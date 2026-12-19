@@ -21,17 +21,23 @@ pub async fn defaults(db: &Db) -> Result<AiDefaults, String> {
     if explicit {
         return Ok(saved);
     }
+    Ok(detect(saved).await)
+}
+
+/// `d` with the provider that is connected: a ChatGPT sign-in first, then any stored API
+/// key; unchanged when nothing is.
+pub async fn detect(d: AiDefaults) -> AiDefaults {
     if matches!(plan::status().await, Ok(Some(_))) {
-        return Ok(AiDefaults { provider: Provider::Openai, billing: Billing::ChatGptPlan, ..saved });
+        return AiDefaults { provider: Provider::Openai, billing: Billing::ChatGptPlan, ..d };
     }
     let keys = blocking(secrets::status).await;
     let with_key = [Provider::Openai, Provider::Anthropic, Provider::Gemini, Provider::Mistral]
         .into_iter()
         .find(|p| keys.iter().any(|(k, s)| k == p && matches!(s, Ok(true))));
-    Ok(match with_key {
-        Some(provider) => AiDefaults { provider, billing: Billing::ApiKey, ..saved },
-        None => saved,
-    })
+    match with_key {
+        Some(provider) => AiDefaults { provider, billing: Billing::ApiKey, ..d },
+        None => d,
+    }
 }
 
 pub async fn save(db: &Db, d: AiDefaults) -> Result<(), String> {

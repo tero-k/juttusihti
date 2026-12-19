@@ -103,13 +103,10 @@ pub fn get_server_key(id: ServerId) -> Result<Option<String>, String> {
     read(&server_account(id), "server key")
 }
 
-// Used by the server form in AI setup.
-#[allow(dead_code)]
 pub fn set_server_key(id: ServerId, key: &str) -> Result<(), String> {
     entry(&server_account(id))?.set_password(checked(key)?).map_err(|e| format!("could not store the server key: {e}"))
 }
 
-#[allow(dead_code)]
 pub fn delete_server_key(id: ServerId) -> Result<(), String> {
     remove(&server_account(id), "server key")
 }

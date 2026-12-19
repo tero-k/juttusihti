@@ -14,12 +14,14 @@ use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::{Estimate, Scenario};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 use juttusihti_core::search::SearchQuery;
-use juttusihti_core::servers::{Server, ServerId};
+use juttusihti_core::servers::{Server, ServerId, ServerRef};
 use juttusihti_core::store::Store;
 use juttusihti_core::{Feed, Folder, Label, SessionStatus};
 
 use crate::db::Db;
 use crate::format;
+use crate::model_lists::{self, Listed, ModelChoice, ModelTag};
+use crate::servers_setup::{ServerChoice, server_choices};
 use crate::style::{self, SEMIBOLD, SIZE_BODY, SIZE_SMALL, SPACE};
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,9 @@ pub enum Msg {
     PayWith(PayWith),
     LoadPlanModels,
     PlanModels(Result<Vec<String>, String>),
+    Server(ServerChoice),
+    ModelsLoaded(Provider, Option<ServerId>, Result<Listed, String>),
+    RefreshModels,
     ModelPicked(String),
     Model(String),
     Depth(Depth),
@@ -113,6 +118,10 @@ pub struct State {
     pay_with: PayWith,
     /// Models the signed-in ChatGPT plan offers, once loaded.
     plan_models: Option<Vec<String>>,
+    /// The self-hosted server, when the provider is `OpenaiCompatible`.
+    server: Option<ServerId>,
+    /// The listed models of a provider (and server).
+    listed: Option<(Provider, Option<ServerId>, Listed)>,
     model: String,
     depth: Depth,
     tasks: BTreeSet<Task>,
@@ -175,6 +184,8 @@ impl State {
             provider,
             pay_with: PayWith::ApiKey,
             plan_models: None,
+            server: None,
+            listed: None,
             model,
             depth: Depth::HeadlinesAndDescriptions,
             tasks: [Task::Labels, Task::Related].into_iter().collect(),
@@ -258,6 +269,54 @@ impl State {
         )
     }
 
+    /// The server whose models are listed: the chosen one for a self-hosted provider.
+    fn list_server(&self) -> Option<ServerId> {
+        if self.provider == Provider::OpenaiCompatible { self.server } else { None }
+    }
+
+    fn servers(&self) -> &[Server] {
+        self.lists.as_ref().map_or(&[], |l| &l.servers)
+    }
+
+    /// The chosen server, if it still exists.
+    fn chosen_server(&self) -> Option<&Server> {
+        self.servers().iter().find(|s| Some(s.id) == self.server)
+    }
+
+    /// Lists the models of the provider (or server) unless a ChatGPT plan's are shown; a
+    /// saved list under a day old is used unless `force`.
+    fn fetch_models(&self, force: bool) -> Cmd<Msg> {
+        let (provider, server) = (self.provider, self.list_server());
+        if self.on_plan() || (provider == Provider::OpenaiCompatible && server.is_none()) {
+            return Cmd::none();
+        }
+        let db = self.db.clone();
+        Cmd::perform(async move { model_lists::models_for(&db, provider, server, force).await }, move |r| {
+            Msg::ModelsLoaded(provider, server, r)
+        })
+    }
+
+    fn on_plan(&self) -> bool {
+        self.provider == Provider::Openai && self.pay_with != PayWith::ApiKey
+    }
+
+    /// The models to pick from: the plan's, the listed ones, or the known ones until listed.
+    fn model_choices(&self) -> Vec<ModelChoice> {
+        if let (Some(m), true) = (&self.plan_models, self.on_plan()) {
+            return m.iter().map(|id| ModelChoice { id: id.clone(), tag: ModelTag::Priced }).collect();
+        }
+        match &self.listed {
+            Some((p, s, l)) if *p == self.provider && *s == self.list_server() => l.choices.clone(),
+            _ => {
+                let billing = match self.chosen_server() {
+                    Some(s) if self.provider == Provider::OpenaiCompatible && s.home => Billing::OwnServer,
+                    _ => Billing::ApiKey,
+                };
+                model_lists::order(self.provider, billing, Vec::new(), &self.catalog, local_today())
+            }
+        }
+    }
+
     /// Validates the form into a configuration.
     fn config(&self) -> Result<AnalysisConfig, String> {
         let from = parse_date(&self.from).ok_or("Start date is not a valid date (use d.m.yyyy).")?;
@@ -300,6 +359,17 @@ impl State {
         if self.provider == Provider::Openai {
             self.pay_with.apply(&mut billing, &mut clickbait);
         }
+        let mut server = None;
+        let mut parallel_requests = defaults.parallel_requests;
+        if self.provider == Provider::OpenaiCompatible {
+            let s = self.chosen_server().ok_or("Pick a server, or add one under AI setup.")?;
+            billing = if s.home { Billing::OwnServer } else { Billing::ApiKey };
+            server = Some(ServerRef { id: s.id, name: s.name.clone() });
+            // One request at a time suits a single machine, unless the defaults say otherwise.
+            if defaults.provider != Provider::OpenaiCompatible {
+                parallel_requests = 1;
+            }
+        }
         Ok(AnalysisConfig {
             scope: SearchQuery {
                 text: self.query.trim().to_string(),
@@ -313,11 +383,7 @@ impl State {
             },
             range_label: format!("{} – {}{tz}", show_date(from), show_date(to)),
             provider: self.provider,
-            server: if self.provider == Provider::OpenaiCompatible {
-                crate::ai_setup::server_ref(defaults.server, self.lists.as_ref().map_or(&[], |l| &l.servers))
-            } else {
-                None
-            },
+            server,
             billing,
             model: self.model.trim().to_string(),
             depth: self.depth,
@@ -334,7 +400,7 @@ impl State {
             relevance_criteria: (self.tasks.contains(&Task::Relevance) && !self.criteria.trim().is_empty())
                 .then(|| self.criteria.trim().to_string()),
             clickbait,
-            parallel_requests: defaults.parallel_requests,
+            parallel_requests,
         })
     }
 
@@ -352,6 +418,7 @@ impl State {
                     self.defaults_applied = true;
                     self.provider = d.provider;
                     self.pay_with = d.pay_with();
+                    self.server = d.server;
                     self.model = d.model().unwrap_or_default();
                     self.tasks = d.tasks.clone();
                     if let Some(c) = d.max_cost {
@@ -362,8 +429,28 @@ impl State {
                     }
                 }
                 self.lists = Some(lists);
+                if self.chosen_server().is_none() {
+                    self.server = self.servers().first().map(|s| s.id);
+                }
+                return self.fetch_models(false);
             }
             Msg::Loaded(Err(e)) => self.error = Some(e),
+            Msg::Server(c) => {
+                if self.server != Some(c.id) {
+                    self.server = Some(c.id);
+                    self.model.clear();
+                    self.invalidate();
+                }
+                return self.fetch_models(false);
+            }
+            Msg::ModelsLoaded(p, server, r) => match r {
+                Ok(l) if p == self.provider && server == self.list_server() => {
+                    self.listed = Some((p, server, l));
+                }
+                Ok(_) => {}
+                Err(e) => self.error = Some(e),
+            },
+            Msg::RefreshModels => return self.fetch_models(true),
             Msg::From(s) => {
                 self.from = s;
                 self.invalidate();
@@ -407,10 +494,12 @@ impl State {
                     .map(|r| r.model.to_string())
                     .unwrap_or_default();
                 self.invalidate();
+                return self.fetch_models(false);
             }
             Msg::PayWith(p) => {
                 self.pay_with = p;
                 self.invalidate();
+                return self.fetch_models(false);
             }
             Msg::LoadPlanModels => {
                 self.busy = true;
@@ -669,23 +758,36 @@ impl State {
                 .padding(SPACE[1]),
         );
 
-        let on_plan = self.provider == Provider::Openai && self.pay_with != PayWith::ApiKey;
-        let models = match (&self.plan_models, on_plan) {
-            (Some(m), true) => m.clone(),
-            _ => self.catalog.models(self.provider),
-        };
-        let selected_model = models.iter().find(|m| **m == self.model).cloned();
+        let on_plan = self.on_plan();
+        let models = self.model_choices();
+        let selected_model = models.iter().find(|m| m.id == self.model).cloned();
+        let mut picks = row![
+            pick_list(&crate::providers::OFFERED[..], Some(self.provider), Msg::Provider)
+                .style(style::pick_list)
+                .menu_style(style::menu)
+                .text_size(SIZE_BODY)
+        ]
+        .spacing(SPACE[1])
+        .align_y(Center);
+        if self.provider == Provider::OpenaiCompatible {
+            let servers = server_choices(self.servers());
+            let selected = servers.iter().find(|c| Some(c.id) == self.server).cloned();
+            picks = picks.push(
+                pick_list(servers, selected, Msg::Server)
+                    .style(style::pick_list)
+                    .menu_style(style::menu)
+                    .placeholder("Pick a server")
+                    .text_size(SIZE_BODY),
+            );
+        }
         let mut provider = column![
             style::heading("AI provider and model"),
+            picks,
             row![
-                pick_list(&crate::providers::OFFERED[..], Some(self.provider), Msg::Provider)
+                pick_list(models, selected_model, |c: ModelChoice| Msg::ModelPicked(c.id))
                     .style(style::pick_list)
                     .menu_style(style::menu)
-                    .text_size(SIZE_BODY),
-                pick_list(models, selected_model, Msg::ModelPicked)
-                    .style(style::pick_list)
-                    .menu_style(style::menu)
-                    .placeholder(if on_plan { "Plan models" } else { "Known models" })
+                    .placeholder(if on_plan { "Plan models" } else { "Listed models" })
                     .text_size(SIZE_BODY),
                 text_input("or any model id", &self.model)
                     .style(style::text_input)
@@ -693,11 +795,30 @@ impl State {
                     .size(SIZE_BODY)
                     .padding(SPACE[1])
                     .width(220),
+                style::quiet_button(
+                    Some(crate::icons::Icon::Refresh),
+                    "Refresh",
+                    style::quiet,
+                    (!on_plan).then_some(Msg::RefreshModels)
+                ),
             ]
             .spacing(SPACE[1])
-            .align_y(Center),
+            .align_y(Center)
+            .wrap()
+            .vertical_spacing(SPACE[1]),
         ]
         .spacing(SPACE[1]);
+        if self.provider == Provider::OpenaiCompatible && self.servers().is_empty() {
+            provider = provider.push(style::note("Add a server under AI setup first."));
+        }
+        if let Some((p, s, l)) = &self.listed
+            && *p == self.provider
+            && *s == self.list_server()
+            && !on_plan
+            && let Some(n) = &l.note
+        {
+            provider = provider.push(style::note(n.as_str()));
+        }
         {
             use juttusihti_core::ai_defaults::{Tier, recommended};
             if let (Some(fast), Some(quality)) =
@@ -1089,8 +1210,13 @@ pub fn run_session(
 ) -> impl iced::futures::Stream<Item = RunEvent> + use<> {
     let (provider, billing, server) = (config.provider, config.billing, config.server.as_ref().map(|s| s.id));
     let check_on_api_credit = config.check_on_api_credit();
+    let model = model_to_send(&config.model);
     iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<RunEvent>| {
         use iced::futures::SinkExt;
+        if let Err(e) = model {
+            let _ = out.send(RunEvent::Finished(Err(e))).await;
+            return;
+        }
         let client = client(provider, billing, server, &shared).await;
         let check_client = match check_on_api_credit {
             true => api_key_endpoint(Provider::Openai)
@@ -1322,6 +1448,26 @@ mod tests {
     async fn missing_server_is_named() {
         let err = server_endpoint(None, Billing::OwnServer, None).await.unwrap_err();
         assert_eq!(err, "The server chosen in AI setup no longer exists. Pick one under AI setup.");
+    }
+
+    #[test]
+    fn config_uses_the_chosen_server() {
+        let mut st = State::new(Db::new(juttusihti_core::store::Store::open_in_memory().unwrap()));
+        st.lists = Some(Lists {
+            feeds: vec![],
+            folders: vec![],
+            labels: vec![],
+            sessions: vec![],
+            defaults: None,
+            servers: vec![server("http://192.168.1.50:11434", true)],
+        });
+        st.provider = Provider::OpenaiCompatible;
+        st.model = "qwen3:14b".into();
+        assert_eq!(st.config().unwrap_err(), "Pick a server, or add one under AI setup.");
+        st.server = Some(1);
+        let c = st.config().unwrap();
+        assert_eq!(c.server, Some(ServerRef { id: 1, name: "Spark".into() }));
+        assert_eq!((c.billing, c.parallel_requests), (Billing::OwnServer, 1));
     }
 
     #[test]
