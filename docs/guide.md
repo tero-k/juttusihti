@@ -413,8 +413,20 @@ week or month buckets, and export any report as CSV.
 
 Settings sets how long articles are kept (saved and researched articles are always kept), the
 refresh interval, dark or light theme, the CPU renderer (far less memory), full-article
-pictures and cache size (see [Full articles](#full-articles)), and the map tile server and its
-cache.
+pictures and cache size (see [Full articles](#full-articles)), whether to check for new
+versions, and the map tile server and its cache.
+
+### Version and updates
+
+The version you run is shown under **About** in Help and at the bottom of Settings. Once a day
+Juttusihti asks GitHub for the newest published release. When it is newer, a small
+"Update X.Y.Z available" notice appears in the top bar: click it to open the release notes and
+downloads, or press its ✕ to hide it until the next version. Nothing is downloaded or installed
+for you; on Linux, packages from a repository update with your package manager as usual.
+
+The check sends one request to GitHub, which sees your IP address; nothing else is sent, and a
+failed check is silently tried again later. Turn it off with **Check for new versions** under
+Settings → Updates.
 
 ![Settings](screenshots/settings.png)
 

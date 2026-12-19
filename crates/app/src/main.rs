@@ -36,6 +36,7 @@ mod settings;
 mod startup;
 mod style;
 mod timeline_view;
+mod update_check;
 
 use std::path::PathBuf;
 

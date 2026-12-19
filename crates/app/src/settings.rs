@@ -1,4 +1,4 @@
-//! Settings screen: retention, refresh interval and appearance, stored in
+//! Settings screen: retention, refresh interval, appearance and update checks, stored in
 //! the SQLite `settings` table.
 
 use iced::widget::{checkbox, column, row, scrollable, text, text_input};
@@ -31,6 +31,8 @@ pub struct Values {
     pub fulltext_pictures: bool,
     /// Size limit of the fetched-article cache, in MB.
     pub fulltext_cache_mb: u32,
+    /// Look for a newer release on GitHub once a day.
+    pub check_updates: bool,
 }
 
 impl Default for Values {
@@ -42,6 +44,7 @@ impl Default for Values {
             cpu_renderer: false,
             fulltext_pictures: true,
             fulltext_cache_mb: DEFAULT_FULLTEXT_CACHE_MB,
+            check_updates: true,
         }
     }
 }
@@ -59,6 +62,7 @@ pub fn read(store: &juttusihti_core::store::Store) -> juttusihti_core::Result<Va
             .setting(KEY_FULLTEXT_CACHE_MB)?
             .and_then(|v| v.parse().ok())
             .unwrap_or(d.fulltext_cache_mb),
+        check_updates: crate::update_check::enabled(store)?,
     })
 }
 
@@ -74,6 +78,7 @@ pub enum Msg {
     ExportOpml,
     CpuRenderer(bool),
     FulltextPictures(bool),
+    CheckUpdates(bool),
     FulltextCache(String),
     ClearFulltextCache,
     FulltextSize(u64),
@@ -100,6 +105,7 @@ pub struct State {
     dark: bool,
     cpu_renderer: bool,
     fulltext_pictures: bool,
+    check_updates: bool,
     fulltext_cache: String,
     fulltext_bytes: u64,
     tile_url: String,
@@ -119,6 +125,7 @@ impl State {
             dark: v.dark,
             cpu_renderer: v.cpu_renderer,
             fulltext_pictures: v.fulltext_pictures,
+            check_updates: v.check_updates,
             fulltext_cache: v.fulltext_cache_mb.to_string(),
             fulltext_bytes: 0,
             tile_url: juttusihti_fetch::tiles::OSM_TILE_URL.into(),
@@ -162,6 +169,7 @@ impl State {
         self.dark = self.values.dark;
         self.cpu_renderer = self.values.cpu_renderer;
         self.fulltext_pictures = self.values.fulltext_pictures;
+        self.check_updates = self.values.check_updates;
         self.fulltext_cache = self.values.fulltext_cache_mb.to_string();
     }
 
@@ -192,6 +200,7 @@ impl State {
             cpu_renderer: self.cpu_renderer,
             fulltext_pictures: self.fulltext_pictures,
             fulltext_cache_mb,
+            check_updates: self.check_updates,
         })
     }
 
@@ -218,6 +227,7 @@ impl State {
             Msg::SetDark(_) | Msg::ImportOpml | Msg::ExportOpml => {}
             Msg::CpuRenderer(on) => self.cpu_renderer = on,
             Msg::FulltextPictures(on) => self.fulltext_pictures = on,
+            Msg::CheckUpdates(on) => self.check_updates = on,
             Msg::FulltextCache(s) => self.fulltext_cache = s,
             Msg::FulltextSize(n) => self.fulltext_bytes = n,
             Msg::ClearFulltextCache => {
@@ -263,6 +273,10 @@ impl State {
                                 s.set_setting(KEY_RENDERER, if v.cpu_renderer { "cpu" } else { "gpu" })?;
                                 s.set_setting(KEY_FULLTEXT_PICTURES, if v.fulltext_pictures { "1" } else { "0" })?;
                                 s.set_setting(KEY_FULLTEXT_CACHE_MB, &v.fulltext_cache_mb.to_string())?;
+                                s.set_setting(
+                                    crate::update_check::KEY_ENABLED,
+                                    if v.check_updates { "1" } else { "0" },
+                                )?;
                                 let removed = match v.retention_days {
                                     Some(d) => s.apply_retention(d)?,
                                     None => 0,
@@ -444,14 +458,29 @@ impl State {
             .align_y(Center),
         ]
         .spacing(SPACE[1]);
+        let updates = column![
+            style::heading("Updates"),
+            checkbox(self.check_updates)
+                .label("Check for new versions")
+                .size(SIZE_BODY)
+                .text_size(SIZE_BODY)
+                .style(style::checkbox)
+                .on_toggle(Msg::CheckUpdates),
+            style::note(
+                "Once a day Juttusihti asks GitHub for the newest release and, if there is one, shows a small notice in the top bar. GitHub sees your IP address; nothing else is sent, and nothing is downloaded or installed."
+            ),
+        ]
+        .spacing(SPACE[1]);
         let mut col = column![
             style::title("Settings"),
             storage,
             feeds,
             appearance,
             full_articles,
+            updates,
             style::main_button("Save", Some(Msg::Save)),
             map,
+            text(format!("Juttusihti {}", crate::update_check::current_version())).size(SIZE_SMALL).style(style::faint),
             text(format!("Database: {}", self.db_path.display())).size(SIZE_SMALL).style(style::faint),
         ]
         .spacing(SPACE[4])
@@ -483,7 +512,8 @@ mod tests {
                 dark: false,
                 cpu_renderer: false,
                 fulltext_pictures: true,
-                fulltext_cache_mb: DEFAULT_FULLTEXT_CACHE_MB
+                fulltext_cache_mb: DEFAULT_FULLTEXT_CACHE_MB,
+                check_updates: true,
             }
         );
         assert!(Values::default().fulltext_pictures);
@@ -496,6 +526,8 @@ mod tests {
         s.set_setting(KEY_REFRESH_MINUTES, "junk").unwrap();
         let v = read(&s).unwrap();
         assert_eq!((v.retention_days, v.refresh_minutes), (None, DEFAULT_REFRESH_MINUTES));
+        s.set_setting(crate::update_check::KEY_ENABLED, "0").unwrap();
+        assert!(!read(&s).unwrap().check_updates);
     }
 
     #[test]

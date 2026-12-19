@@ -70,6 +70,9 @@ Juttusihti talks to the network only when it has to, and only for what you asked
   deleted afterwards. The site still sees your IP address, as with any visit.
 - **AI**: only when you start a run. See below.
 - **Map tiles**: off until you turn them on.
+- **New versions**: once a day it asks GitHub for the newest release, to show a small notice
+  when there is one. GitHub sees your IP address; nothing else is sent. Turn it off under
+  Settings → Updates.
 
 Everything else, including search, categories and reports, happens on your computer. Your
 data is one SQLite file you can copy, back up or delete.
