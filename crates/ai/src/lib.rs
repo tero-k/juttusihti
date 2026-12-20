@@ -15,6 +15,7 @@ mod conversations;
 pub mod decisions;
 pub mod factcheck;
 pub mod models;
+pub mod places;
 pub mod prompts;
 mod providers;
 pub mod runner;

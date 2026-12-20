@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 juttusihti-core = { path = "../core" }
-reqwest = { version = "0.13", default-features = false, features = ["default-tls", "http2", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["default-tls", "http2", "system-proxy", "gzip"] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt", "net", "io-util"] }
 sha2 = "0.11"
 base64 = "0.23"
