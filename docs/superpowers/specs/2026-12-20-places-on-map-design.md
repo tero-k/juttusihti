@@ -170,8 +170,28 @@ lookup step is skipped in AI runs.
 - The coordinate line shows the source in words: "Wikidata", "Country", or "Placed by you", and
   a Wikidata source opens the item's page.
 - Markers keep today's style: suggested places are drawn hollow, confirmed ones filled.
-- The map credits Wikidata only if its terms ask for it; it's CC0, so a credit is courtesy, not a
-  requirement.
+
+### 5a. Being open about where location data comes from
+
+*(Decided by the author: people should always be able to see what is used for location data.)*
+Wikidata is CC0, so no credit is required; it is shown anyway.
+
+- The map's credit strip names every source in use: "Places: Wikidata" (linking to
+  wikidata.org) next to the existing OpenStreetMap tile credit, which only shows when tiles are
+  on.
+- Every place in the list says where its coordinates came from, in words: "Wikidata" (with a
+  link to the exact item, so the user can check it), "Country list (from Wikidata)", "Placed by
+  you", or "Not found on Wikidata". An ambiguous match says so and names the other candidates
+  it could have been, when known.
+- The turn-on notice and the help say exactly what is sent (place names, a country code and the
+  article's language code; never article text, titles or links), to whom (Wikidata, run by the
+  Wikimedia Foundation), when (at the end of an AI run and when "Look up places" is pressed),
+  and what is kept locally (saved places, cleaned after 180 days unused).
+- The AI run's progress shows the lookup step by name ("Looking up places on Wikidata"), so it's
+  never silent.
+- The user guide and in-app help get a short "Where map data comes from" section covering all
+  three sources: the AI (finds the places and rewrites the names), Wikidata (coordinates, and
+  the built-in country list) and OpenStreetMap (map tiles, when turned on).
 
 ### 6. Docs
 
