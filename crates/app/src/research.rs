@@ -12,6 +12,7 @@ use juttusihti_core::ai_defaults::PayWith;
 use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task};
 use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::{Estimate, Scenario};
+use juttusihti_core::places::KEY_PLACE_LOOKUPS;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 use juttusihti_core::search::SearchQuery;
 use juttusihti_core::servers::{Server, ServerId, ServerRef};
@@ -86,6 +87,8 @@ pub struct SessionDetail {
     config: AnalysisConfig,
     estimate: Option<Estimate>,
     spent: juttusihti_core::budget::Totals,
+    /// Whether looking up places on Wikidata is switched on.
+    place_lookups: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +225,7 @@ impl State {
                         config,
                         estimate,
                         spent: s.session_usage(id)?,
+                        place_lookups: place_lookups_on(s),
                     }))
                 })
                 .await
@@ -1178,6 +1182,9 @@ impl State {
                 )
                 .on_toggle(Msg::Consent),
             );
+            if let Some(note) = places_note(d.place_lookups && c.tasks.contains(&Task::Entities)) {
+                col = col.push(text(note).size(SIZE_SMALL).style(style::faint));
+            }
             let label = if d.status == SessionStatus::AwaitingApproval { "Start analysis" } else { "Resume" };
             col = col.push(style::main_button(label, (self.consent && self.run.is_none()).then_some(Msg::StartRun)));
             col = col.push(
@@ -1211,6 +1218,7 @@ pub fn run_session(
     let (provider, billing, server) = (config.provider, config.billing, config.server.as_ref().map(|s| s.id));
     let check_on_api_credit = config.check_on_api_credit();
     let model = model_to_send(&config.model);
+    let entities = config.tasks.contains(&Task::Entities);
     iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<RunEvent>| {
         use iced::futures::SinkExt;
         if let Err(e) = model {
@@ -1236,7 +1244,7 @@ pub fn run_session(
             }
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut runner = juttusihti_ai::Runner::new(shared, client, catalog, control).with_progress(tx);
+        let mut runner = juttusihti_ai::Runner::new(shared.clone(), client, catalog, control).with_progress(tx);
         if let Some(c) = check_client {
             runner = runner.with_check_client(c);
         }
@@ -1249,8 +1257,75 @@ pub fn run_session(
             Ok(Err(e)) => Err(e.to_string()),
             Err(e) => Err(format!("analysis task failed: {e}")),
         };
+        let completed = matches!(&result, Ok(r) if r.final_status == Some(SessionStatus::Completed));
+        if completed && entities {
+            lookup_places_after_run(&shared, &mut out).await;
+        }
         let _ = out.send(RunEvent::Finished(result)).await;
     })
+}
+
+/// Whether the user has switched place lookups on.
+pub(crate) fn place_lookups_on(store: &Store) -> bool {
+    store.setting(KEY_PLACE_LOOKUPS).ok().flatten().as_deref() == Some("1")
+}
+
+/// What to tell the user before a run about places going to Wikidata; nothing when lookups are off.
+pub(crate) fn places_note(lookups_on: bool) -> Option<&'static str> {
+    lookups_on.then_some(
+        "Place names found are then looked up on Wikidata to put them on the map; only the names and a language code are sent.",
+    )
+}
+
+/// Looks up the places the run found, reporting progress. Does nothing when lookups are off or
+/// nothing is waiting, so no stage shows then.
+async fn lookup_places_after_run(shared: &Arc<Mutex<Store>>, out: &mut iced::futures::channel::mpsc::Sender<RunEvent>) {
+    use iced::futures::SinkExt;
+    const LIMIT: u32 = 200;
+    let total = match shared.lock() {
+        Ok(s) if place_lookups_on(&s) => s.pending_places(LIMIT).map(|p| p.len()).unwrap_or(0),
+        _ => 0,
+    };
+    if total == 0 {
+        return;
+    }
+    let Ok(wd) = juttusihti_ai::places::Wikidata::new() else { return };
+    const STAGE: &str = "Looking up places on Wikidata";
+    let _ = out.send(RunEvent::Progress(Progress::Stage { name: STAGE, requests: total })).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let lookup = juttusihti_ai::places::lookup_places(shared, &wd, LIMIT, move |done, total| {
+        let _ = tx.send((done, total));
+    });
+    tokio::pin!(lookup);
+    let note =
+        |done: usize, total: usize| RunEvent::Progress(Progress::Note(format!("{STAGE} \u{b7} {done} of {total}")));
+    let mut last = None;
+    let summary = loop {
+        tokio::select! {
+            summary = &mut lookup => break summary,
+            Some((done, total)) = rx.recv() => {
+                last = Some((done, total));
+                if done % 10 == 0 {
+                    let _ = out.send(note(done, total)).await;
+                }
+            }
+        }
+    };
+    while let Ok((done, total)) = rx.try_recv() {
+        last = Some((done, total));
+    }
+    if let Some((done, total)) = last {
+        let _ = out.send(note(done, total)).await;
+    }
+    let line = format!(
+        "Places: {} put on the map, {} not found on Wikidata, {} from saved places.",
+        summary.placed, summary.not_found, summary.from_saved
+    );
+    let _ = out.send(RunEvent::Progress(Progress::Note(line))).await;
+    if let Some(reason) = summary.stopped {
+        let line = format!("Place lookup stopped: {reason}. The rest stay unplaced and are tried next time.");
+        let _ = out.send(RunEvent::Progress(Progress::Note(line))).await;
+    }
 }
 
 /// A client for a run billed with `billing`: the shared ChatGPT plan session, the provider's
@@ -1429,6 +1504,17 @@ mod tests {
     use juttusihti_core::servers::Server;
 
     use super::*;
+
+    #[test]
+    fn places_note_only_when_lookups_are_on() {
+        assert_eq!(places_note(false), None);
+        assert_eq!(
+            places_note(true),
+            Some(
+                "Place names found are then looked up on Wikidata to put them on the map; only the names and a language code are sent."
+            )
+        );
+    }
 
     fn server(url: &str, home: bool) -> Server {
         Server { id: 1, name: "Spark".into(), base_url: url.into(), home }

@@ -17,7 +17,7 @@ use juttusihti_core::search::SearchQuery;
 use crate::ai_setup;
 use crate::db::Db;
 use crate::icons::{Icon, icon};
-use crate::research::{RunEvent, cost_text, run_session, thousands};
+use crate::research::{RunEvent, cost_text, places_note, run_session, thousands};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
 /// Tasks offered in the panel; relevance needs a topic and lives in the
@@ -26,7 +26,7 @@ const QUICK_TASKS: [Task; 5] = [Task::Headlines, Task::Labels, Task::Related, Ta
 
 /// The defaults in effect and whether their credentials are set up.
 /// The defaults, whether their credentials are set up, and the chosen server's name.
-type Setup = Box<(AiDefaults, Result<(), String>, Option<String>)>;
+type Setup = Box<(AiDefaults, Result<(), String>, Option<String>, bool)>;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -64,6 +64,8 @@ pub struct State {
     defaults: Option<AiDefaults>,
     ready: Option<Result<(), String>>,
     server_name: Option<String>,
+    /// Whether place lookups on Wikidata are switched on.
+    place_lookups: bool,
     tasks: BTreeSet<Task>,
     generation: u64,
     estimate: Option<(AnalysisConfig, Estimate)>,
@@ -85,6 +87,7 @@ impl State {
             defaults: None,
             ready: None,
             server_name: None,
+            place_lookups: false,
             tasks: BTreeSet::new(),
             generation: 0,
             estimate: None,
@@ -149,7 +152,8 @@ impl State {
                 let ready = ai_setup::readiness(&db, &d).await;
                 let servers = db.call(|s| s.servers()).await?;
                 let name = ai_setup::server_ref(d.server, &servers).map(|s| s.name);
-                Ok(Box::new((d, ready, name)))
+                let places = db.call(|s| -> Result<bool, String> { Ok(crate::research::place_lookups_on(s)) }).await?;
+                Ok(Box::new((d, ready, name, places)))
             },
             Msg::Loaded,
         )
@@ -195,8 +199,9 @@ impl State {
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
             Msg::Loaded(Ok(b)) => {
-                let (d, ready, server_name) = *b;
+                let (d, ready, server_name, places) = *b;
                 self.server_name = server_name;
+                self.place_lookups = places;
                 if self.tasks.is_empty() {
                     self.tasks = d.tasks.clone();
                 }
@@ -448,16 +453,20 @@ impl State {
         if let Some(w) = over_limit {
             col = col.push(small(format!("⚠ {w}")));
         }
-        col.push(style::main_button(
-            format!("Send {} articles to {}", s.to_process, config.provider),
-            can_send.then_some(Msg::Start),
-        ))
-        .push(
-            text("Sends the headline and description of each article. Results are suggestions you can undo.")
-                .size(SIZE_SMALL)
-                .style(style::faint),
-        )
-        .into()
+        let mut col = col
+            .push(style::main_button(
+                format!("Send {} articles to {}", s.to_process, config.provider),
+                can_send.then_some(Msg::Start),
+            ))
+            .push(
+                text("Sends the headline and description of each article. Results are suggestions you can undo.")
+                    .size(SIZE_SMALL)
+                    .style(style::faint),
+            );
+        if let Some(note) = places_note(self.place_lookups && self.tasks.contains(&Task::Entities)) {
+            col = col.push(text(note).size(SIZE_SMALL).style(style::faint));
+        }
+        col.into()
     }
 }
 

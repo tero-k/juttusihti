@@ -493,6 +493,7 @@ pub enum Message {
     OpenQuick,
     Settings(crate::settings::Msg),
     RetentionApplied(Result<usize, String>),
+    PlacesPruned(Result<usize, String>),
     LabelInput(String),
     AddLabel,
     RemoveLabel(juttusihti_core::LabelId),
@@ -1577,16 +1578,24 @@ impl App {
                 // Apply retention once settings are known at startup, and
                 // reload lists after a save (retention may remove articles).
                 let follow_up = match &msg {
-                    crate::settings::Msg::Loaded(Ok(v)) => match v.retention_days {
-                        Some(days) => {
-                            let db = self.db.clone();
-                            Task::perform(
-                                async move { db.call(move |s| s.apply_retention(days)).await },
-                                Message::RetentionApplied,
-                            )
-                        }
-                        None => Task::none(),
-                    },
+                    crate::settings::Msg::Loaded(Ok(v)) => {
+                        let db = self.db.clone();
+                        let prune = Task::perform(
+                            async move { db.call(|s| s.prune_saved_places(180)).await },
+                            Message::PlacesPruned,
+                        );
+                        let retention = match v.retention_days {
+                            Some(days) => {
+                                let db = self.db.clone();
+                                Task::perform(
+                                    async move { db.call(move |s| s.apply_retention(days)).await },
+                                    Message::RetentionApplied,
+                                )
+                            }
+                            None => Task::none(),
+                        };
+                        Task::batch([retention, prune])
+                    }
                     crate::settings::Msg::Saved(Ok((v, _))) => {
                         // Turning the check off hides the notice; turning it on checks (daily at most).
                         let update = if v.check_updates {
@@ -1606,6 +1615,10 @@ impl App {
                     tracing::info!(removed = n, "retention applied");
                     return Task::batch([self.load_sidebar(), self.load_list()]);
                 }
+                Task::none()
+            }
+            Message::PlacesPruned(Ok(n)) => {
+                tracing::info!(removed = n, "unused saved places pruned");
                 Task::none()
             }
             Message::LabelInput(s) => {
@@ -1785,6 +1798,7 @@ impl App {
             | Message::Imported(Err(e))
             | Message::Exported(Err(e))
             | Message::RetentionApplied(Err(e))
+            | Message::PlacesPruned(Err(e))
             | Message::LabelsChanged(Err(e))
             | Message::CategoryChanged(Err(e))
             | Message::FeedSaved(Err(e)) => {
