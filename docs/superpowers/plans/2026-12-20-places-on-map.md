@@ -289,9 +289,9 @@ CREATE TABLE saved_places (
 - Produces: `pub(crate) fn places_note(lookups_on: bool) -> Option<&'static str>` in `research.rs`.
 
 - [ ] **Step 1: Write the failing test:** `places_note(false) == None`; `places_note(true) == Some("Place names found are then looked up on Wikidata to put them on the map; only the names and a language code are sent.")`.
-- [ ] **Step 2: Run** `cargo test -p juttusihti-app places_note`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p juttusihti places_note`. Expected: FAIL.
 - [ ] **Step 3: Implement.** In `run_session`, after the runner finishes with `Ok` and the session's tasks include `Task::Entities`, call `lookup_places(&shared, &wd, 200, …)` inside the stream, sending `RunEvent::Progress(Progress::Stage { name: "Looking up places on Wikidata", requests: total })` first and `Progress::Note(format!("Looking up places on Wikidata · {done} of {total}"))` every 10 places and at the end; a `stopped` reason becomes one `Progress::Note("Place lookup stopped: {reason}. The rest stay unplaced and are tried next time.")`. The run's result is unchanged by the lookup. Show `places_note` under the consent checkbox in research and under the quick run's "Sends the headline…" note, reading the setting when each screen loads. At startup, next to `apply_retention`, run `prune_saved_places(180)` and log the count.
-- [ ] **Step 4: Run** `cargo test -p juttusihti-app` and `cargo build -p juttusihti-app`. Expected: PASS.
+- [ ] **Step 4: Run** `cargo test -p juttusihti` and `cargo build -p juttusihti`. Expected: PASS.
 - [ ] **Step 5: Commit** `Places: look up places after AI runs, say so before the run`.
 
 ### Task 7: Map screen: turn-on notice, look-up button, sources shown
@@ -322,7 +322,7 @@ CREATE TABLE saved_places (
 }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p juttusihti-app map_view`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p juttusihti map_view`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
   - `load` also reads `KEY_PLACE_LOOKUPS`. While off, `view` returns only the title and a card: "The map needs place lookups. To put places on the map, Juttusihti looks up the names of places found by AI on Wikidata, run by the Wikimedia Foundation. Only place names and the language to search in are sent, never article text, titles or links. Found coordinates are saved on this computer and deleted after 180 days unused." with the main button "Turn on place lookups".
   - `EnableLookups` saves `"1"`, reloads, and shows "Look up the {n} places already found" when places are unplaced.
@@ -330,7 +330,7 @@ CREATE TABLE saved_places (
   - `view_places`: replace the "AI-suggested places have no coordinates…" note with "Places looked up automatically are AI suggestions: check them, then Confirm, Place on map or Clear."; the coordinate line becomes "{lat:.4}, {lon:.4} · {source_label}", a Wikidata source is a link button (`OpenLink(wikidata_url)`), ambiguous places show "⚠ Several places have this name" plus `lookup_note`.
   - The credit strip always shows "Places: Wikidata" (opens `https://www.wikidata.org/`), next to the OSM credit when tiles are on.
   - Update the module doc comment at the top of the file.
-- [ ] **Step 4: Run** `cargo test -p juttusihti-app` and `cargo clippy -p juttusihti-app -- -D warnings`. Expected: PASS. Then run the app against a copy of a database (`JUTTUSIHTI_DATA_DIR`), turn lookups on, press "Look up places", and check markers appear.
+- [ ] **Step 4: Run** `cargo test -p juttusihti` and `cargo clippy -p juttusihti -- -D warnings`. Expected: PASS. Then run the app against a copy of a database (`JUTTUSIHTI_DATA_DIR`), turn lookups on, press "Look up places", and check markers appear.
 - [ ] **Step 5: Commit** `Map: turn-on notice, place lookups and where each place came from`.
 
 ### Task 8: Docs and help
