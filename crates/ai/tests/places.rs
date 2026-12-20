@@ -387,3 +387,18 @@ async fn a_saved_match_is_used_without_a_request() {
     assert!(seen.lock().unwrap().is_empty());
     assert_eq!(locations(&db)[0].1, Some((1.0, 2.0)));
 }
+
+#[tokio::test]
+async fn turning_lookups_off_mid_pass_sends_nothing_more() {
+    let (base, seen) = serve(vec![(200, ONE_HIT), (200, OULU)]).await;
+    let db = store_with(&[place("Oulu", Some("FI")), place("Kemi", Some("FI"))], true);
+    let w = Wikidata::with_base(&base).unwrap();
+    let off = db.clone();
+    let sum = lookup_places(&db, &w, 200, move |_, _| {
+        off.lock().unwrap().set_setting(KEY_PLACE_LOOKUPS, "0").unwrap();
+    })
+    .await;
+    assert_eq!((sum.placed, sum.requests, sum.stopped), (1, 2, None));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(locations(&db)[1].0, None);
+}

@@ -107,6 +107,8 @@ fn pending_places_skip_placed_cleared_user_and_rejected() {
     let ids: Vec<i64> = s.pending_places(200).unwrap().iter().map(|p| p.id).collect();
     assert_eq!(ids, vec![plain, not_found]);
     assert_eq!(s.pending_places(1).unwrap().len(), 1);
+    // Only the place never looked up counts; the not-found one waits for its retry.
+    assert_eq!(s.count_places_to_look_up().unwrap(), 1);
 }
 
 #[test]
@@ -189,8 +191,12 @@ fn prune_removes_only_long_unused_saved_places() {
     s.save_place(&saved("old", 1)).unwrap();
     s.save_place(&saved("recent", 1)).unwrap();
     let day = 86_400;
-    s.conn().execute("UPDATE saved_places SET last_mentioned_at = ?1 WHERE query = 'old'", [now() - 181 * day]).unwrap();
-    s.conn().execute("UPDATE saved_places SET last_mentioned_at = ?1 WHERE query = 'recent'", [now() - 179 * day]).unwrap();
+    s.conn()
+        .execute("UPDATE saved_places SET last_mentioned_at = ?1 WHERE query = 'old'", [now() - 181 * day])
+        .unwrap();
+    s.conn()
+        .execute("UPDATE saved_places SET last_mentioned_at = ?1 WHERE query = 'recent'", [now() - 179 * day])
+        .unwrap();
     assert_eq!(s.prune_saved_places(180).unwrap(), 1);
     assert!(s.saved_place("old", "FI").unwrap().is_none());
     assert!(s.saved_place("recent", "FI").unwrap().is_some());

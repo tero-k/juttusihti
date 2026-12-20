@@ -132,7 +132,7 @@ impl State {
                     let enabled = s.setting(KEY_TILES_ENABLED)?.is_some_and(|v| v == "1");
                     let template = s.setting(KEY_TILE_URL)?.unwrap_or_else(|| OSM_TILE_URL.into());
                     let lookups = s.setting(KEY_PLACE_LOOKUPS)?.is_some_and(|v| v == "1");
-                    let unplaced = s.pending_places(u32::MAX)?.len();
+                    let unplaced = s.count_places_to_look_up()? as usize;
                     Ok((s.recent_sessions(50)?, enabled, template, lookups, unplaced))
                 })
                 .await

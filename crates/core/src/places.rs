@@ -151,6 +151,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Places never looked up: no coordinates and no recorded outcome.
+    pub fn count_places_to_look_up(&self) -> Result<u32> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM article_locations
+             WHERE status <> 'rejected' AND latitude IS NULL AND coordinate_source IS NULL",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn saved_place(&self, query: &str, country: &str) -> Result<Option<SavedPlace>> {
         Ok(self
             .conn()

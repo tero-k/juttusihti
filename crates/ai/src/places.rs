@@ -236,6 +236,10 @@ fn locked<T>(db: &Arc<Mutex<Store>>, f: impl FnOnce(&Store) -> juttusihti_core::
     f(&guard).map_err(|e| e.to_string())
 }
 
+fn lookups_on(db: &Arc<Mutex<Store>>) -> Result<bool, String> {
+    Ok(locked(db, |s| s.setting(KEY_PLACE_LOOKUPS))?.as_deref() == Some("1"))
+}
+
 async fn run_pass(
     db: &Arc<Mutex<Store>>,
     wd: &Wikidata,
@@ -243,13 +247,16 @@ async fn run_pass(
     progress: &mut impl FnMut(usize, usize),
     summary: &mut LookupSummary,
 ) -> Result<(), String> {
-    let enabled = locked(db, |s| s.setting(KEY_PLACE_LOOKUPS))?;
-    if enabled.as_deref() != Some("1") {
+    if !lookups_on(db)? {
         return Ok(());
     }
     let pending = locked(db, |s| s.pending_places(limit))?;
     let total = pending.len();
     for (i, place) in pending.iter().enumerate() {
+        // The user may turn lookups off mid-pass: end quietly, keeping what is done.
+        if !lookups_on(db)? {
+            break;
+        }
         lookup_one(db, wd, place, summary).await?;
         progress(i + 1, total);
     }
