@@ -1,6 +1,8 @@
 //! Geographic map: OpenStreetMap raster tiles (only when the user enables
-//! them) with research locations. Places named by AI have no coordinates
-//! until the user places them.
+//! them) with research locations. Places named by AI get coordinates from
+//! Wikidata, but only once the user turns place lookups on; until then the
+//! screen only explains what lookups send. The list shows where each
+//! coordinate came from. The user can also place or clear a place by hand.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -10,7 +12,9 @@ use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::image::Handle;
 use iced::widget::{Space, button, canvas as canvas_widget, column, container, pick_list, row, rule, scrollable, text};
 use iced::{Center, Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Task as Cmd, Theme, Vector};
+use juttusihti_ai::places::{LookupSummary, Wikidata, lookup_places};
 use juttusihti_core::analysis::SessionSummary;
+use juttusihti_core::places::KEY_PLACE_LOOKUPS;
 use juttusihti_core::review::LocationRow;
 use juttusihti_core::{ArticleId, LocationRole, Status};
 use juttusihti_fetch::tiles::{
@@ -30,10 +34,15 @@ const MEMORY_TILES: usize = 400;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Loaded(Result<(Vec<SessionSummary>, bool, String), String>),
+    Loaded(Result<Loaded, String>),
     LocationsLoaded(Result<Vec<LocationRow>, String>),
     Session(SessionChoice),
     EnableTiles(bool),
+    EnableLookups,
+    DisableLookups,
+    LookUp,
+    LookedUp(Result<LookupSummary, String>),
+    OpenLink(String),
     Viewport(Size),
     Pan(Vector),
     PanEnd,
@@ -51,11 +60,24 @@ pub enum Msg {
     OpenArticle(ArticleId),
 }
 
+/// Sessions, tiles on, tile URL template, lookups on, places still without coordinates.
+type Loaded = (Vec<SessionSummary>, bool, String, bool, usize);
+
+/// Places offered for lookup in one pass.
+const LOOKUP_LIMIT: u32 = 200;
+
 pub struct State {
     db: Db,
     tile_dir: PathBuf,
     client: Option<TileClient>,
     tiles_enabled: bool,
+    lookups_enabled: bool,
+    /// Places that still have no coordinates and could be looked up.
+    unplaced: usize,
+    looking_up: bool,
+    /// Offer the places found before lookups were turned on.
+    offer_existing: bool,
+    lookup_result: Option<String>,
     template: String,
     center: (f64, f64),
     zoom: u8,
@@ -79,6 +101,11 @@ impl State {
             tile_dir,
             client: None,
             tiles_enabled: false,
+            lookups_enabled: false,
+            unplaced: 0,
+            looking_up: false,
+            offer_existing: false,
+            lookup_result: None,
             template: OSM_TILE_URL.into(),
             // Northern Europe.
             center: lonlat_to_world(18.0, 58.0),
@@ -104,7 +131,9 @@ impl State {
                 db.call(|s| -> juttusihti_core::Result<_> {
                     let enabled = s.setting(KEY_TILES_ENABLED)?.is_some_and(|v| v == "1");
                     let template = s.setting(KEY_TILE_URL)?.unwrap_or_else(|| OSM_TILE_URL.into());
-                    Ok((s.recent_sessions(50)?, enabled, template))
+                    let lookups = s.setting(KEY_PLACE_LOOKUPS)?.is_some_and(|v| v == "1");
+                    let unplaced = s.pending_places(u32::MAX)?.len();
+                    Ok((s.recent_sessions(50)?, enabled, template, lookups, unplaced))
                 })
                 .await
             },
@@ -173,9 +202,11 @@ impl State {
 
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
-            Msg::Loaded(Ok((sessions, enabled, template))) => {
+            Msg::Loaded(Ok((sessions, enabled, template, lookups, unplaced))) => {
                 self.sessions = sessions;
                 self.tiles_enabled = enabled;
+                self.lookups_enabled = lookups;
+                self.unplaced = unplaced;
                 if template != self.template {
                     self.template = template;
                     self.client = None;
@@ -202,6 +233,45 @@ impl State {
                     Msg::Done,
                 );
                 return Cmd::batch([save, self.request_tiles()]);
+            }
+            Msg::EnableLookups | Msg::DisableLookups => {
+                let on = matches!(msg, Msg::EnableLookups);
+                self.lookups_enabled = on;
+                self.offer_existing = on;
+                self.lookup_result = None;
+                let db = self.db.clone();
+                let save = Cmd::perform(
+                    async move { db.call(move |s| s.set_setting(KEY_PLACE_LOOKUPS, if on { "1" } else { "0" })).await },
+                    Msg::Done,
+                );
+                return save.chain(self.load());
+            }
+            Msg::LookUp => {
+                if self.looking_up {
+                    return Cmd::none();
+                }
+                self.looking_up = true;
+                self.offer_existing = false;
+                self.lookup_result = None;
+                let store = self.db.shared();
+                return Cmd::perform(
+                    async move {
+                        let wd = Wikidata::new()?;
+                        Ok(lookup_places(&store, &wd, LOOKUP_LIMIT, |_, _| {}).await)
+                    },
+                    Msg::LookedUp,
+                );
+            }
+            Msg::LookedUp(r) => {
+                self.looking_up = false;
+                match r {
+                    Ok(summary) => self.lookup_result = Some(summary_line(&summary)),
+                    Err(e) => self.error = Some(e),
+                }
+                return self.load();
+            }
+            Msg::OpenLink(url) => {
+                let _ = open::that_detached(url);
             }
             Msg::Viewport(size) => {
                 self.size = size;
@@ -276,7 +346,34 @@ impl State {
         Cmd::none()
     }
 
+    fn view_notice(&self) -> Element<'_, Msg> {
+        let card = container(
+            column![
+                text(
+                    "The map needs place lookups. To put places on the map, Juttusihti looks up the names of \
+                     places found by AI on Wikidata, run by the Wikimedia Foundation. Only place names and the \
+                     language to search in are sent, never article text, titles or links. Found coordinates are \
+                     saved on this computer and deleted after 180 days unused."
+                )
+                .size(SIZE_BODY)
+                .style(style::body),
+                style::main_button("Turn on place lookups", Some(Msg::EnableLookups)),
+            ]
+            .spacing(SPACE[2]),
+        )
+        .padding(SPACE[2])
+        .style(style::card);
+        let mut col = column![style::title("Map"), card].spacing(SPACE[2]).padding([SPACE[2], SPACE[3]]);
+        if let Some(e) = &self.error {
+            col = col.push(text(e).size(SIZE_SMALL).style(style::danger));
+        }
+        col.into()
+    }
+
     pub fn view(&self) -> Element<'_, Msg> {
+        if !self.lookups_enabled {
+            return self.view_notice();
+        }
         let mut sessions = vec![SessionChoice(0, "All locations".into())];
         sessions.extend(
             self.sessions.iter().map(|s| SessionChoice(s.id, format!("Session #{} · {}", s.id, s.range_label))),
@@ -302,10 +399,13 @@ impl State {
                     .menu_style(style::menu)
                     .text_size(SIZE_SMALL),
                 style::check(self.tiles_enabled, format!("Load map tiles from {host}")).on_toggle(Msg::EnableTiles),
+                style::check(true, "Look up places on Wikidata")
+                    .on_toggle(|on| { if on { Msg::EnableLookups } else { Msg::DisableLookups } }),
             ]
             .spacing(SPACE[2])
             .align_y(Center),
             tiles_note,
+            self.view_lookup_line(),
         ]
         .spacing(SPACE[1])
         .padding([SPACE[2], SPACE[3]]);
@@ -334,18 +434,19 @@ impl State {
         } else {
             column![canvas]
         };
+        let link = |label: &'static str, url: &'static str| {
+            button(text(label).size(SIZE_SMALL).style(style::muted))
+                .style(style::row)
+                .padding([2.0, SPACE[1]])
+                .on_press(Msg::OpenUrl(url))
+        };
+        let mut credits = row![].spacing(SPACE[1]);
         if self.tiles_enabled {
-            let link = |label: &'static str, url: &'static str| {
-                button(text(label).size(SIZE_SMALL).style(style::muted))
-                    .style(style::row)
-                    .padding([2.0, SPACE[1]])
-                    .on_press(Msg::OpenUrl(url))
-            };
-            map = map.push(
-                row![link(ATTRIBUTION, OSM_COPYRIGHT_URL), link("Report a map issue", OSM_FIX_THE_MAP_URL)]
-                    .spacing(SPACE[1]),
-            );
+            credits = credits
+                .push(link(ATTRIBUTION, OSM_COPYRIGHT_URL))
+                .push(link("Report a map issue", OSM_FIX_THE_MAP_URL));
         }
+        map = map.push(credits.push(link("Places: Wikidata", WIKIDATA_URL)));
         column![
             top,
             row![container(map).width(Length::FillPortion(3)), rule::vertical(1), self.view_places()].height(Fill)
@@ -353,12 +454,32 @@ impl State {
         .into()
     }
 
-    fn view_places(&self) -> Element<'_, Msg> {
+    /// Counts, the look-up button or its progress, and the result of the last pass.
+    fn view_lookup_line(&self) -> Element<'_, Msg> {
         let placed = self.locations.iter().filter(|l| l.coordinates.is_some()).count();
-        let mut col = column![
-            style::note(format!("{} places, {placed} on the map", self.locations.len())),
-            style::note("AI-suggested places have no coordinates. Use “Place on map” after checking the evidence."),
-        ]
+        let mut line = row![style::note(format!("{} places found, {placed} on the map", self.locations.len()))]
+            .spacing(SPACE[2])
+            .align_y(Center);
+        if self.looking_up {
+            line = line.push(style::note("Looking up places on Wikidata…"));
+        } else if self.unplaced > 0 {
+            let label = if self.offer_existing {
+                format!("Look up the {} places already found", self.unplaced)
+            } else {
+                "Look up places".to_string()
+            };
+            line = line.push(style::quiet_button(None, label, style::quiet, Some(Msg::LookUp)));
+        }
+        if let Some(r) = &self.lookup_result {
+            line = line.push(style::note(r));
+        }
+        line.into()
+    }
+
+    fn view_places(&self) -> Element<'_, Msg> {
+        let mut col = column![style::note(
+            "Places looked up automatically are AI suggestions: check them, then Confirm, Place on map or Clear."
+        )]
         .spacing(SPACE[1])
         .padding(SPACE[2]);
         for l in &self.locations {
@@ -378,13 +499,34 @@ impl State {
                 .padding(0)
                 .on_press(Msg::Select(l.id)),
                 style::note(format!("{} · {status}", role_label(l.role))),
-                style::note(match l.coordinates {
-                    Some((lat, lon)) =>
-                        format!("{lat:.4}, {lon:.4} ({})", l.coordinate_source.as_deref().unwrap_or("?")),
-                    None => "Not placed".into(),
-                }),
             ]
             .spacing(2);
+            let label = source_label(l.coordinate_source.as_deref(), l.coordinates.is_some());
+            let wikidata = l.coordinate_source.as_deref().and_then(wikidata_url);
+            let position = match l.coordinates {
+                Some((lat, lon)) => format!("{lat:.4}, {lon:.4} · "),
+                None => String::new(),
+            };
+            item = item.push(match wikidata {
+                Some(url) => row![
+                    style::note(position),
+                    button(text(label).size(SIZE_SMALL).style(style::muted))
+                        .style(style::row)
+                        .padding(0)
+                        .on_press(Msg::OpenLink(url))
+                ]
+                .into(),
+                None => Element::from(style::note(format!("{position}{label}"))),
+            });
+            if l.ambiguous {
+                item = item.push(style::note("⚠ Several places have this name"));
+            }
+            // A user may have placed or cleared a place that still carries an old lookup note.
+            if l.coordinate_source.as_deref().is_some_and(|s| s.starts_with("wikidata:"))
+                && let Some(n) = &l.lookup_note
+            {
+                item = item.push(style::note(n.clone()));
+            }
             if selected {
                 if let Some(e) = &l.evidence {
                     item = item.push(text(format!("“{e}”")).size(SIZE_SMALL).style(style::faint));
@@ -419,6 +561,44 @@ impl State {
         }
         scrollable(col).width(Length::FillPortion(1)).into()
     }
+}
+
+const WIKIDATA_URL: &str = "https://www.wikidata.org/";
+
+/// Where a place's coordinates came from, for the places list.
+fn source_label(source: Option<&str>, has_coordinates: bool) -> &'static str {
+    match source {
+        Some(s) if s.starts_with("wikidata:") => "Wikidata",
+        Some("country-list") => "Country list (from Wikidata)",
+        Some("user") => "Placed by you",
+        Some("not-found") => "Not found on Wikidata",
+        Some("cleared") => "Not placed (cleared)",
+        _ if has_coordinates => "Placed",
+        _ => "Not placed",
+    }
+}
+
+/// The Wikidata page behind a `wikidata:Q…` source, when it is well formed.
+fn wikidata_url(source: &str) -> Option<String> {
+    let id = source.strip_prefix("wikidata:")?;
+    let digits = id.strip_prefix('Q')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("https://www.wikidata.org/wiki/{id}"))
+}
+
+/// One line for the end of a lookup pass; a stop reason replaces the counts.
+fn summary_line(s: &LookupSummary) -> String {
+    if let Some(reason) = &s.stopped {
+        return format!("Place lookup stopped: {reason}. The rest stay unplaced and are tried next time.");
+    }
+    let mut parts = vec![format!("Placed {}", s.placed)];
+    if s.not_found > 0 {
+        parts.push(format!("{} not found on Wikidata", s.not_found));
+    }
+    if s.from_saved > 0 {
+        parts.push(format!("{} from saved places", s.from_saved));
+    }
+    parts.join(" · ")
 }
 
 fn role_label(r: LocationRole) -> &'static str {
@@ -678,5 +858,38 @@ impl canvas::Program<Msg> for MapCanvas<'_> {
             Some(_) => mouse::Interaction::Grab,
             None => mouse::Interaction::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_labels() {
+        assert_eq!(source_label(Some("wikidata:Q1757"), true), "Wikidata");
+        assert_eq!(source_label(Some("country-list"), true), "Country list (from Wikidata)");
+        assert_eq!(source_label(Some("user"), true), "Placed by you");
+        assert_eq!(source_label(Some("not-found"), false), "Not found on Wikidata");
+        assert_eq!(source_label(Some("cleared"), false), "Not placed (cleared)");
+        assert_eq!(source_label(None, false), "Not placed");
+    }
+
+    #[test]
+    fn wikidata_links() {
+        assert_eq!(wikidata_url("wikidata:Q1757").as_deref(), Some("https://www.wikidata.org/wiki/Q1757"));
+        assert_eq!(wikidata_url("wikidata:Q1757x"), None);
+        assert_eq!(wikidata_url("user"), None);
+    }
+
+    #[test]
+    fn summary_lines() {
+        let s = LookupSummary { placed: 41, not_found: 12, from_saved: 3, ..LookupSummary::default() };
+        assert_eq!(summary_line(&s), "Placed 41 · 12 not found on Wikidata · 3 from saved places");
+        let s = LookupSummary { stopped: Some("Wikidata is busy".into()), ..LookupSummary::default() };
+        assert_eq!(
+            summary_line(&s),
+            "Place lookup stopped: Wikidata is busy. The rest stay unplaced and are tried next time."
+        );
     }
 }
