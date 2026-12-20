@@ -10,10 +10,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use juttusihti_core::analysis::{ArticleRecord, Task};
 use juttusihti_core::normalize::normalize_text;
+use juttusihti_core::places::country_by_code;
 use juttusihti_core::{EntityKind, LocationRole, RelationshipKind};
 use serde_json::{Value, json};
 
 use crate::Request;
+use crate::sources::valid_lang;
 
 const MAX_LABELS: usize = 5;
 const MAX_LABEL_CHARS: usize = 60;
@@ -114,6 +116,19 @@ pub struct EntityHit {
     pub kind: EntityKind,
     pub role: EntityRole,
     pub evidence: Option<String>,
+    /// Lookup-friendly form of a place; `None` for other kinds of entity.
+    pub place: Option<PlaceHint>,
+}
+
+/// What the model says about a place, cleaned. Never coordinates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaceHint {
+    /// The place's own name in base form (Helsingissä -> Helsinki).
+    pub lookup_name: Option<String>,
+    /// For a place smaller than a town, the town it is in.
+    pub town: Option<String>,
+    /// Upper-case ISO 3166-1 alpha-2 code of a country the app knows.
+    pub country: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +139,8 @@ pub struct Extraction {
     pub relevance: Option<(RelevanceClass, String)>,
     /// Informative replacement for a clickbait or vague headline.
     pub headline: Option<String>,
+    /// ISO 639-1 code of the article's language, when asked for and valid.
+    pub language: Option<String>,
 }
 
 fn extraction_schema(tasks: &BTreeSet<Task>) -> Value {
@@ -144,9 +161,14 @@ fn extraction_schema(tasks: &BTreeSet<Task>) -> Value {
                 "kind": {"type": "string", "enum": kinds},
                 "role": {"type": "string", "enum": roles},
                 "evidence": {"type": "string"},
-            }), &["name", "kind", "role", "evidence"])}),
+                "lookup_name": {"type": "string"},
+                "town": {"type": "string"},
+                "country": {"type": "string"},
+            }), &["name", "kind", "role", "evidence", "lookup_name", "town", "country"])}),
         );
         required.push("entities");
+        props.insert("language".into(), json!({"type": "string"}));
+        required.push("language");
     }
     if tasks.contains(&Task::Relevance) {
         let classes: Vec<&str> = RelevanceClass::ALL.iter().map(|(s, _)| *s).collect();
@@ -187,7 +209,11 @@ pub fn extraction_request(
             "entities: up to {MAX_ENTITIES} named people, organizations and places that appear in the article text, \
              with the exact words from the article as evidence. Use role event_location only for where the reported \
              event happened, publisher_location for where the publisher is, associated_location for a place tied to an \
-             entity, and mentioned for any other place. Do not guess ambiguous names."
+             entity, and mentioned for any other place. Do not guess ambiguous names. For each place also give \
+             lookup_name: the place's own name in English or its usual local form, in base form, not inflected \
+             (Helsingissä -> Helsinki); town: for a place smaller than a town (district, street, building, venue) \
+             the town it is in, else empty; country: the ISO 3166-1 alpha-2 code of its country. Leave a field \
+             empty rather than guess. Also give language: the article's ISO 639-1 code."
         ));
     }
     if tasks.contains(&Task::Relevance) {
@@ -222,6 +248,15 @@ pub fn extraction_request(
         reasoning_effort: None,
         web_search: None,
         schema_in_prompt: false,
+    }
+}
+
+fn place_hint(e: &Value) -> PlaceHint {
+    let text = |k: &str| e[k].as_str().and_then(|s| clean(s, MAX_NAME_CHARS));
+    PlaceHint {
+        lookup_name: text("lookup_name"),
+        town: text("town"),
+        country: e["country"].as_str().map(str::trim).and_then(country_by_code).map(|c| c.code.to_ascii_uppercase()),
     }
 }
 
@@ -279,9 +314,15 @@ pub fn validate_extraction(
                 };
                 let evidence =
                     e["evidence"].as_str().and_then(|s| clean(s, MAX_TEXT_CHARS)).filter(|ev| contains_ci(&source, ev));
-                entities.push(EntityHit { name, kind, role, evidence });
+                let place = (kind == EntityKind::Place).then(|| place_hint(e));
+                entities.push(EntityHit { name, kind, role, evidence, place });
             }
         }
+        let language = if tasks.contains(&Task::Entities) {
+            item["language"].as_str().map(str::trim).filter(|l| valid_lang(l) == *l).map(str::to_string)
+        } else {
+            None
+        };
         let relevance = if tasks.contains(&Task::Relevance) {
             let class = item["relevance"]["class"]
                 .as_str()
@@ -297,7 +338,7 @@ pub fn validate_extraction(
         } else {
             None
         };
-        out.push(Extraction { id, labels, entities, relevance, headline });
+        out.push(Extraction { id, labels, entities, relevance, headline, language });
     }
     if out.is_empty() && !records.is_empty() {
         return Err("response covered none of the requested articles".into());
@@ -619,6 +660,40 @@ mod tests {
         assert_eq!(v[0].relevance.as_ref().unwrap().0, RelevanceClass::Relevant);
         assert_eq!(v[1].relevance, None);
         assert!(validate_extraction(&json!({"nope": 1}), &[&a], &all_tasks()).is_err());
+    }
+
+    #[test]
+    fn place_hints_are_kept_and_cleaned() {
+        let a = rec(1, "Tulipalo", "Tulipalo syttyi Helsingissä eilen.");
+        let out = json!({"articles": [{"id": 1, "language": " fi ", "entities": [
+            {"name": "Helsingissä", "kind": "place", "role": "event_location", "evidence": "",
+             "lookup_name": " Helsinki ", "town": "", "country": "fi"}]}]});
+        let v = validate_extraction(&out, &[&a], &all_tasks()).unwrap();
+        assert_eq!(
+            v[0].entities[0].place,
+            Some(PlaceHint { lookup_name: Some("Helsinki".into()), town: None, country: Some("FI".into()) })
+        );
+        assert_eq!(v[0].language.as_deref(), Some("fi"));
+    }
+
+    #[test]
+    fn junk_place_hints_are_dropped() {
+        let a = rec(1, "Tulipalo", "Tulipalo syttyi Helsingissä eilen. Matti Meikäläinen kertoi.");
+        let place = |country: &str, lookup: &str| {
+            json!({"name": "Helsingissä", "kind": "place", "role": "mentioned", "evidence": "",
+                   "lookup_name": lookup, "town": "", "country": country})
+        };
+        let out = json!({"articles": [{"id": 1, "language": "Finnish", "entities": [
+            place("Finland", "Helsinki"), place("XX", "Helsinki"), place("FI", &"x".repeat(300)),
+            {"name": "Matti Meikäläinen", "kind": "person", "role": "subject", "evidence": "",
+             "lookup_name": "Matti", "town": "Espoo", "country": "FI"}]}]});
+        let v = validate_extraction(&out, &[&a], &all_tasks()).unwrap();
+        let e = &v[0].entities;
+        assert_eq!(e[0].place.as_ref().unwrap().country, None, "country name instead of a code");
+        assert_eq!(e[1].place.as_ref().unwrap().country, None, "unknown code");
+        assert_eq!(e[2].place.as_ref().unwrap().lookup_name, None, "oversized name");
+        assert_eq!(e[3].place, None, "hints only belong on places");
+        assert_eq!(v[0].language, None);
     }
 
     #[test]

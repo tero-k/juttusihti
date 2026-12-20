@@ -863,7 +863,11 @@ impl Runner {
             "labels": item.labels,
             "entities": item.entities.iter().map(|e| serde_json::json!({
                 "name": e.name, "kind": e.kind.as_str(), "role": e.role.as_str(), "evidence": e.evidence,
+                "lookup_name": e.place.as_ref().and_then(|p| p.lookup_name.as_deref()),
+                "town": e.place.as_ref().and_then(|p| p.town.as_deref()),
+                "country": e.place.as_ref().and_then(|p| p.country.as_deref()),
             })).collect::<Vec<_>>(),
+            "language": item.language,
             "relevance": item.relevance.as_ref().map(|(c, r)| serde_json::json!({"class": c.as_str(), "reason": r})),
             "headline": item.headline,
         });
@@ -889,7 +893,7 @@ impl Runner {
                         rec.id,
                         &NewLocation {
                             place_name: e.name.clone(),
-                            country: None,
+                            country: e.place.as_ref().and_then(|p| p.country.clone()),
                             // An AI place name is not a verified coordinate.
                             coordinates: None,
                             role,
@@ -897,9 +901,9 @@ impl Runner {
                             confidence: None,
                             coordinate_source: None,
                             ambiguous: false,
-                            lookup_name: None,
-                            town: None,
-                            language: None,
+                            lookup_name: e.place.as_ref().and_then(|p| p.lookup_name.clone()),
+                            town: e.place.as_ref().and_then(|p| p.town.clone()),
+                            language: item.language.clone(),
                         },
                         Origin::Ai,
                     )?;

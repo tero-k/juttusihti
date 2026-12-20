@@ -331,6 +331,42 @@ async fn cached_results_are_reused_by_later_sessions() {
 }
 
 #[tokio::test]
+async fn runner_stores_place_hints_on_the_location() {
+    let db = seed(1);
+    let cfg = config(Provider::Anthropic, &[Task::Entities]);
+    let sid = session(&db, &cfg);
+    let m = mock(Arc::new(|r: &Recorded, _| {
+        let items = articles_in(&user_text(Provider::Anthropic, &r.body));
+        let payload = json!({"articles": items.iter().map(|a| {
+            let first = a["title"].as_str().unwrap_or_default().split_whitespace().next().unwrap_or("x").to_string();
+            json!({"id": a["id"], "language": "fi", "entities": [{
+                "name": first, "kind": "place", "role": "event_location", "evidence": first,
+                "lookup_name": "Helsinki", "town": "", "country": "fi"}]})
+        }).collect::<Vec<_>>()});
+        ok(envelope(Provider::Anthropic, &payload, 1_000, 200))
+    }))
+    .await;
+    let run = runner(&db, Provider::Anthropic, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(run.final_status, Some(SessionStatus::Completed));
+    let s = db.lock().unwrap();
+    let rows: Vec<(Option<String>, Option<String>, Option<String>, Option<String>, Option<f64>)> = s
+        .conn()
+        .prepare("SELECT lookup_name, town, country, language, latitude FROM article_locations")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert_eq!(row, (Some("Helsinki".into()), None, Some("FI".into()), Some("fi".into()), None));
+    }
+    let cached: String =
+        s.conn().query_row("SELECT result_json FROM ai_result_cache LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert!(cached.contains("\"lookup_name\":\"Helsinki\"") && cached.contains("\"language\":\"fi\""), "{cached}");
+}
+
+#[tokio::test]
 async fn budget_limits_stop_before_sending() {
     let db = seed(3);
     let mut cfg = config(Provider::Openai, &[Task::Labels]);
