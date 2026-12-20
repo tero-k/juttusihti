@@ -261,10 +261,34 @@ tokenizer, or AI-assisted query expansion.
     - "© OpenStreetMap contributors" is drawn on the map, with links to the copyright page and
       "Report a map issue".
     - The tile URL is configurable in Settings (https only), and the cache can be cleared there.
-    - Places named by AI have no coordinates. The user checks the evidence and clicks
-      "Place on map", which records `coordinate_source = user` and confirms the place.
-      Ambiguous places are flagged.
-    - There is no geocoder: Nominatim's policy rules out automatic bulk lookups.
+    - Places named by AI come without coordinates; the AI never supplies them. Lookups are
+      off until the user turns them on (setting `place_lookups_enabled = 1`); while off the
+      Map shows only a notice with "Turn on place lookups" and nothing is sent anywhere.
+    - When on, places without coordinates are looked up at the end of an AI run that included
+      People & places, and when "Look up places" is pressed. Order: the built-in country list
+      (`crates/core/data/countries.json`, no request), saved places on this computer (no
+      request), then Wikidata. At most 200 places per pass; Pause/Cancel stops the lookup
+      after an AI run.
+    - Wikidata only: requests run one at a time, never in parallel, with `maxlag=5`, gzip and
+      the app's User-Agent; at most 4 requests per uncached place, English first, then the
+      article's language. Sent: the place name and the language to search in. The country
+      only chooses which results count. Never article text, titles or links.
+    - Only towns, villages and municipalities count (`town_types.json`). The most populous in
+      the AI-given country wins; close or unknown populations are flagged "Several places have
+      this name".
+    - Results are AI suggestions; lookups never change `status`. `coordinate_source` is
+      `wikidata:<QID>`, `country-list`, `user`, `cleared` or `not-found`. Places placed by
+      hand (`user`) and cleared ones are never touched, so Clear stays cleared.
+    - Saved places (name, country, coordinates, source) are kept on this computer: places
+      unused for 180 days are deleted at start, and names not found on Wikidata are retried
+      after 30 days. A saved place matching a name means no request.
+    - Each place shows its source ("Wikidata" with a link to the item, "Country list (from
+      Wikidata)", "Placed by you", "Not found on Wikidata", "Not placed (cleared)", "Not
+      placed"), and the credit strip always shows "Places: Wikidata".
+    - `packaging/make_places_data.py` generates `countries.json` and `town_types.json` from
+      Wikidata; rerun it to refresh them.
+    - Nominatim and other OpenStreetMap search are not used: Nominatim's policy forbids
+      automatic lookups by apps.
     - Markers, labels and the attribution strip are drawn in a layer above the tiles, and
       tiles are clipped to the map area with the CPU renderer too.
 - **Full articles**: done on Windows. The built-in browser engine (`juttusihti-browser`, Servo

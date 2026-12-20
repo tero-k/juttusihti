@@ -454,9 +454,39 @@ week or month buckets, and export any report as CSV.
   to zoom.
 - **Map** shows places from articles. Map tiles stay off until you turn them on, because the
   area you view is then sent to the tile server; without them a coordinate grid is shown.
-  Places named by AI have no coordinates: check the evidence and use **Place on map**.
+  Places named by AI have no coordinates of their own, so Juttusihti can look them up; see
+  below. Check the evidence and use **Confirm**, **Place on map** or **Clear** on each one.
 - **Relationship map** draws people, organisations and places and how they connect: solid
   lines are confirmed, dashed lines are AI suggestions.
+
+### Where map data comes from
+
+- **The AI** finds the places in your articles and rewrites their names. It never gives
+  coordinates.
+- **Wikidata** (run by the Wikimedia Foundation) gives coordinates, and a built-in country
+  list made from Wikidata needs no request at all. Place lookups are off until you turn them
+  on: until then the Map shows only a notice with **Turn on place lookups**, and nothing is
+  sent. Once on, the **Look up places on Wikidata** checkbox on the Map turns them off again.
+- **OpenStreetMap** gives the map tiles, only when you turn them on.
+
+With lookups on, places without coordinates are looked up at the end of an AI run that
+included People & places, and when you press **Look up places** on the Map. The country list
+and places saved on this computer are tried first; Wikidata is asked only for the rest, one
+request at a time. What is sent is the place name and the language to search in. Article
+text, titles and links are never sent. Pause or Cancel stops a lookup after an AI run.
+
+Only towns, villages and municipalities count, and the most populous one in the country the
+AI gave wins. If several are close, or the population is unknown, the place is flagged
+"Several places have this name". Results are AI suggestions: confirm them, place them by
+hand, or clear them. A cleared place stays cleared, and a place you placed by hand is never
+moved.
+
+Found places are saved on this computer so the same name is not asked twice. Places not
+mentioned for 180 days are deleted, and names not found on Wikidata are tried again after 30
+days. Each place says where its coordinates came from: **Wikidata** (with a link to the
+item), **Country list (from Wikidata)**, **Placed by you**, **Not found on Wikidata**,
+**Not placed (cleared)** or **Not placed**. The map's credit strip always shows
+"Places: Wikidata".
 
 ![Timeline](screenshots/timeline.png)
 ![Map](screenshots/map.png)
