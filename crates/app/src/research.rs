@@ -645,7 +645,15 @@ impl State {
                         Progress::Stage { name, requests } if name == PLACES_STAGE => {
                             r.log.push(format!("{name}: {requests} places"))
                         }
+                        Progress::Stage { name, requests } if name == PLACES_STAGE => {
+                            r.log.push(format!("{name}: {requests} places"))
+                        }
                         Progress::Stage { name, requests } => r.log.push(format!("{name}: {requests} requests")),
+                        Progress::Call { stage, tokens, cost, .. } if stage == PLACES_STAGE => {
+                            // Counts reach the log as periodic notes, not a line per place.
+                            r.tokens = tokens;
+                            r.cost = cost;
+                        }
                         Progress::Call { stage, done, total, tokens, cost } => {
                             r.tokens = tokens;
                             r.cost = cost;
@@ -1252,7 +1260,11 @@ pub fn run_session(
             runner = runner.with_check_client(c);
         }
         let handle = tokio::spawn(async move { runner.run(id, Approval { consent_to_send: true }).await });
+        let mut spent = (0, None);
         while let Some(p) = rx.recv().await {
+            if let Progress::Call { tokens, cost, .. } = &p {
+                spent = (*tokens, *cost);
+            }
             let _ = out.send(RunEvent::Progress(p)).await;
         }
         let result = match handle.await {
@@ -1262,7 +1274,7 @@ pub fn run_session(
         };
         let completed = matches!(&result, Ok(r) if r.final_status == Some(SessionStatus::Completed));
         if completed && entities {
-            lookup_places_after_run(&shared, &control, &mut out).await;
+            lookup_places_after_run(&shared, &control, spent, &mut out).await;
         }
         let _ = out.send(RunEvent::Finished(result)).await;
     })
@@ -1288,6 +1300,7 @@ pub(crate) const PLACES_STAGE: &str = "Looking up places on Wikidata";
 async fn lookup_places_after_run(
     shared: &Arc<Mutex<Store>>,
     control: &Control,
+    spent: (u64, Option<Micros>),
     out: &mut iced::futures::channel::mpsc::Sender<RunEvent>,
 ) {
     use iced::futures::SinkExt;
@@ -1326,6 +1339,8 @@ async fn lookup_places_after_run(
             }
             Some((done, total)) = rx.recv() => {
                 last = Some((done, total));
+                let call = Progress::Call { stage: PLACES_STAGE, done, total, tokens: spent.0, cost: spent.1 };
+                let _ = out.send(RunEvent::Progress(call)).await;
                 if done % 10 == 0 {
                     reported = last;
                     let _ = out.send(note(done, total)).await;
