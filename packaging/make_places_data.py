@@ -1,7 +1,7 @@
 """Writes the built-in place data from Wikidata (a one-off, dev-time fetch).
 
-Produces crates/core/data/countries.json (countries with their names in every
-language and a coordinate) and crates/core/data/town_types.json (the QIDs of
+Produces crates/core/data/countries.json (countries with their labels (names) and
+aliases in every language and a coordinate) and crates/core/data/town_types.json (the QIDs of
 settlement and municipality types). Standard library only. Run from the
 repository root:
     python -I packaging/make_places_data.py
@@ -61,23 +61,23 @@ SELECT ?item ?code ?coord ?links WHERE {%s ?item wikibase:sitelinks ?links . }""
             continue
         entry = (links, qid(r["item"]["value"]), float(m.group(2)), float(m.group(1)))
         if code not in best or (entry[0], entry[1]) > (best[code][0], best[code][1]):
-            if code in best:
+            if code in best and best[code][1] != entry[1]:
                 print("duplicate code", code, "keeping", entry[1], "over", best[code][1])
             best[code] = entry
     chosen = {v[1]: code for code, v in best.items()}
     names = {q: set() for q in chosen}
-    rows = sparql("""
-SELECT ?item ?name WHERE {%s
-  { ?item rdfs:label ?name } UNION { ?item skos:altLabel ?name } }""" % COUNTRY_FILTER)
-    for r in rows:
-        q = qid(r["item"]["value"])
-        if q in names:
-            names[q].add(r["name"]["value"])
+    aliases = {q: set() for q in chosen}
+    for prop, target in (("rdfs:label", names), ("skos:altLabel", aliases)):
+        rows = sparql("SELECT ?item ?name WHERE {%s ?item %s ?name . }" % (COUNTRY_FILTER, prop))
+        for r in rows:
+            q = qid(r["item"]["value"])
+            if q in target:
+                target[q].add(r["name"]["value"])
     out = []
     for code in sorted(best):
         _, q, lat, lon = best[code]
         out.append({"code": code, "qid": q, "lat": round(lat, 4), "lon": round(lon, 4),
-                    "names": sorted(names[q])})
+                    "names": sorted(names[q]), "aliases": sorted(aliases[q] - names[q])})
     return out
 
 

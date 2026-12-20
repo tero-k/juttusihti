@@ -19,6 +19,8 @@ pub struct Country {
     pub lon: f64,
     #[serde(default)]
     names: Vec<String>,
+    #[serde(default)]
+    aliases: Vec<String>,
 }
 
 struct Data {
@@ -27,6 +29,11 @@ struct Data {
     by_code: HashMap<String, usize>,
     by_qid: HashMap<String, usize>,
     town_types: HashSet<String>,
+}
+
+/// Two or three ASCII capitals, like "FI" or "AND": a code, not a name.
+fn is_code_like(s: &str) -> bool {
+    (2..=3).contains(&s.len()) && s.chars().all(|c| c.is_ascii_uppercase())
 }
 
 fn data() -> &'static Data {
@@ -38,26 +45,34 @@ fn data() -> &'static Data {
             serde_json::from_str(include_str!("../data/town_types.json")).expect("town_types.json");
         let mut by_code = HashMap::new();
         let mut by_qid = HashMap::new();
-        // None marks a name shared by two countries: it matches neither.
-        let mut names: HashMap<String, Option<usize>> = HashMap::new();
+        // A name that is the label of exactly one country belongs to it, even if
+        // other countries list it as an alias. Otherwise it needs exactly one
+        // alias owner; anything else is ambiguous and matches no country.
+        let mut label_owners: HashMap<String, HashSet<usize>> = HashMap::new();
+        let mut alias_owners: HashMap<String, HashSet<usize>> = HashMap::new();
         for (i, c) in countries.iter().enumerate() {
             by_code.insert(c.code.to_lowercase(), i);
             by_qid.insert(c.qid.clone(), i);
             for name in &c.names {
                 let key = normalize_text(name);
-                if key.is_empty() {
-                    continue;
-                }
-                match names.get(&key) {
-                    Some(Some(j)) if *j != i => {
-                        names.insert(key, None);
-                    }
-                    Some(_) => {}
-                    None => {
-                        names.insert(key, Some(i));
-                    }
+                if !key.is_empty() {
+                    label_owners.entry(key).or_default().insert(i);
                 }
             }
+            for alias in c.aliases.iter().filter(|a| !is_code_like(a)) {
+                let key = normalize_text(alias);
+                if !key.is_empty() {
+                    alias_owners.entry(key).or_default().insert(i);
+                }
+            }
+        }
+        let only = |owners: &HashSet<usize>| (owners.len() == 1).then(|| *owners.iter().next().unwrap());
+        let mut names: HashMap<String, Option<usize>> = HashMap::new();
+        for (key, owners) in &alias_owners {
+            names.insert(key.clone(), only(owners));
+        }
+        for (key, owners) in &label_owners {
+            names.insert(key.clone(), only(owners));
         }
         let by_name = names.into_iter().filter_map(|(k, v)| v.map(|i| (k, i))).collect();
         Data { countries, by_name, by_code, by_qid, town_types: town_types.into_iter().collect() }
