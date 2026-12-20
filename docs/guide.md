@@ -469,11 +469,14 @@ week or month buckets, and export any report as CSV.
   sent. Once on, the **Look up places on Wikidata** checkbox on the Map turns them off again.
 - **OpenStreetMap** gives the map tiles, only when you turn them on.
 
-With lookups on, places without coordinates are looked up at the end of an AI run that
-included People & places, and when you press **Look up places** on the Map. The country list
-and places saved on this computer are tried first; Wikidata is asked only for the rest, one
-request at a time. What is sent is the place name and the language to search in. Article
-text, titles and links are never sent. Pause or Cancel stops a lookup after an AI run.
+With lookups on, places without coordinates are looked up after an AI run that finished and
+included People & places, and when you press **Look up places** on the Map. Right after you
+turn lookups on, that button reads **Look up the N places already found**, so places found
+earlier are placed too. The country list and places saved on this computer are tried first;
+Wikidata is asked only for the rest, one request at a time. What is sent is the place name and
+the language to search in, and in a second request the IDs of the Wikidata items that search
+found. Article text, titles and links are never sent. Pause or Cancel stops a lookup after an
+AI run.
 
 Only towns, villages and municipalities count, and the most populous one in the country the
 AI gave wins. If several are close, or the population is unknown, the place is flagged

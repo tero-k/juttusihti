@@ -264,15 +264,17 @@ tokenizer, or AI-assisted query expansion.
     - Places named by AI come without coordinates; the AI never supplies them. Lookups are
       off until the user turns them on (setting `place_lookups_enabled = 1`); while off the
       Map shows only a notice with "Turn on place lookups" and nothing is sent anywhere.
-    - When on, places without coordinates are looked up at the end of an AI run that included
-      People & places, and when "Look up places" is pressed. Order: the built-in country list
+    - When on, places without coordinates are looked up after an AI run that finished and
+      included People & places, and when "Look up places" is pressed (right after turning
+      lookups on it reads "Look up the N places already found"). Order: the built-in country list
       (`crates/core/data/countries.json`, no request), saved places on this computer (no
       request), then Wikidata. At most 200 places per pass; Pause/Cancel stops the lookup
       after an AI run.
     - Wikidata only: requests run one at a time, never in parallel, with `maxlag=5`, gzip and
-      the app's User-Agent; at most 4 requests per uncached place, English first, then the
-      article's language. Sent: the place name and the language to search in. The country
-      only chooses which results count. Never article text, titles or links.
+      the app's User-Agent; at most 4 requests per uncached place (polite retries after
+      `maxlag`, rate limits, 429 and 503 are not counted), English first, then the article's
+      language. Sent: the place name and the language to search in, and in the second request
+      the IDs of the items the search found. The country only chooses which results count. Never article text, titles or links.
     - Only towns, villages and municipalities count (`town_types.json`). The most populous in
       the AI-given country wins; close or unknown populations are flagged "Several places have
       this name".

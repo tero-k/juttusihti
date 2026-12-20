@@ -141,11 +141,13 @@ lookup step is skipped in AI runs.
   setting on offers to run it right away for the places already found. *(Decided by the
   author.)* It covers places
   from before this change: those have no `lookup_name`, `country` or language, so they're tried
-  with their stored `name`, in English only, with no country filter, and are flagged `ambiguous`
-  if more than one candidate qualifies. *(My call. In the author's database 57 of the 60 distinct
+  with their stored `name`, in English only, with no country filter. The most populous
+  qualifying town wins, and the place is flagged `ambiguous` when the runner-up is close or a
+  population is unknown. *(My call. In the author's database 57 of the 60 distinct
   names are already in base form, like "Oulu" and "Ruotsi", so no extra AI call is needed; the
-  country list matches country names in any language, and the rest can be placed by hand or
-  picked up by rerunning the AI.)*
+  country list matches country names in any language, and the rest can be placed by hand.
+  Rerunning the AI reuses earlier results, so it does not give old places better names; they are
+  looked up by their stored name.)*
 - Places the user has placed by hand (`coordinate_source = 'user'`) or rejected are never looked
   up or moved.
 - "Clear" on a looked-up place means "this lookup was wrong": the coordinates are removed and
@@ -157,8 +159,8 @@ lookup step is skipped in AI runs.
 ### 5. Map changes
 
 - While lookups are off, the Map screen shows no map and no places list. Instead it shows a
-  notice: the map needs place lookups, what that sends (place names and a country code to
-  Wikidata), and a "Turn on place lookups" button. *(Decided by the author.)* Hand placement and
+  notice: the map needs place lookups, what that sends (place names, the search language and
+  the IDs of found items to Wikidata; the country only chooses which results count), and a "Turn on place lookups" button. *(Decided by the author.)* Hand placement and
   map tiles are not reachable until it's on. Tiles keep their own separate setting once the map is
   shown.
 - The AI run's description of what it sends mentions Wikidata only when lookups are on.
@@ -183,8 +185,9 @@ Wikidata is CC0, so no credit is required; it is shown anyway.
   link to the exact item, so the user can check it), "Country list (from Wikidata)", "Placed by
   you", or "Not found on Wikidata". An ambiguous match says so and names the other candidates
   it could have been, when known.
-- The turn-on notice and the help say exactly what is sent (place names, a country code and the
-  article's language code; never article text, titles or links), to whom (Wikidata, run by the
+- The turn-on notice and the help say exactly what is sent (the place name, the search language
+  and the IDs of the items the search found; the country is not sent, it only chooses which
+  results count; never article text, titles or links), to whom (Wikidata, run by the
   Wikimedia Foundation), when (at the end of an AI run and when "Look up places" is pressed),
   and what is kept locally (saved places, cleaned after 180 days unused).
 - The AI run's progress shows the lookup step by name ("Looking up places on Wikidata"), so it's
@@ -196,8 +199,8 @@ Wikidata is CC0, so no credit is required; it is shown anyway.
 ### 6. Docs
 
 `docs/development.md` (the map section that says there is no geocoder), the user guide and
-in-app help are updated to say places are looked up on Wikidata, what is sent (place names and a
-country code only), and that results stay suggestions.
+in-app help are updated to say places are looked up on Wikidata, what is sent (the place name,
+the search language and the IDs of found items only), and that results stay suggestions.
 
 ## Left to the builder
 
