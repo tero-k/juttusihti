@@ -31,9 +31,9 @@ struct Data {
     town_types: HashSet<String>,
 }
 
-/// Two or three ASCII capitals, like "FI" or "AND": a code, not a name.
+/// Two or three ASCII letters, like "FI", "fi" or "AND": a code, not a name.
 fn is_code_like(s: &str) -> bool {
-    (2..=3).contains(&s.len()) && s.chars().all(|c| c.is_ascii_uppercase())
+    (2..=3).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphabetic())
 }
 
 fn data() -> &'static Data {
