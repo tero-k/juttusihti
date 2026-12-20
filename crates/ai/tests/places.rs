@@ -133,3 +133,13 @@ async fn other_errors_are_not_retried_and_hide_the_address() {
     let dead = Wikidata::with_base("http://127.0.0.1:1").unwrap();
     assert!(!dead.search("x", "en").await.unwrap_err().contains("127.0.0.1"));
 }
+
+#[tokio::test]
+async fn english_searches_ask_for_english_labels_once() {
+    let (base, seen) = serve(vec![(200, r#"{"entities":{}}"#)]).await;
+    let w = Wikidata::with_base(&base).unwrap();
+    w.candidates(&["Q1".into()], "en").await.unwrap();
+    let seen = seen.lock().unwrap();
+    let line = seen[0].lines().next().unwrap();
+    assert!(line.contains("languages=en&") || line.contains("languages=en "), "{line}");
+}

@@ -55,6 +55,7 @@ pub fn pick(candidates: &[Candidate], country_qid: Option<&str>) -> Option<Pick>
         None => false,
         Some((second, _)) => match (first.population, second.population) {
             (Some(a), Some(b)) => b >= 0.5 * a,
+            (Some(_), None) => false,
             _ => true,
         },
     };
@@ -67,6 +68,8 @@ pub fn pick(candidates: &[Candidate], country_qid: Option<&str>) -> Option<Pick>
     Some(Pick { qid: first.qid.clone(), coordinates, ambiguous, others })
 }
 
+/// Wikidata client. It does not serialise calls itself: callers must await
+/// them one at a time, never in parallel.
 pub struct Wikidata {
     http: reqwest::Client,
     base: String,
@@ -284,6 +287,20 @@ mod tests {
         let p = pick(&none, None).unwrap();
         assert_eq!(p.qid, "Q1");
         assert!(p.ambiguous);
+    }
+
+    #[test]
+    fn a_populated_town_beside_an_unpopulated_one_is_not_ambiguous() {
+        let c = [town("Q1", "Q33", Some(100_000.0)), town("Q2", "Q33", None)];
+        let p = pick(&c, None).unwrap();
+        assert_eq!(p.qid, "Q1");
+        assert!(!p.ambiguous);
+    }
+
+    #[test]
+    fn equal_populations_keep_search_order() {
+        let c = [town("Q7", "Q33", Some(5.0)), town("Q3", "Q33", Some(5.0))];
+        assert_eq!(pick(&c, None).unwrap().qid, "Q7");
     }
 
     #[test]
