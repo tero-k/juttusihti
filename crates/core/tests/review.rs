@@ -123,6 +123,9 @@ fn locations_carry_provenance_and_user_placement() {
         confidence: None,
         coordinate_source: None,
         ambiguous: name == "Springfield",
+        lookup_name: None,
+        town: None,
+        language: None,
     };
     let hki = s.add_location(ids[0], &loc("Helsinki", LocationRole::Event), Origin::Ai).unwrap();
     let spr = s.add_location(ids[1], &loc("Springfield", LocationRole::Mentioned), Origin::Ai).unwrap();

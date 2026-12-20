@@ -33,6 +33,11 @@ pub struct NewLocation {
     pub confidence: Option<f64>,
     pub coordinate_source: Option<String>,
     pub ambiguous: bool,
+    /// The name to look up when it differs from `place_name`.
+    pub lookup_name: Option<String>,
+    pub town: Option<String>,
+    /// Language to search in.
+    pub language: Option<String>,
 }
 
 /// An AI suggestion with provenance.
@@ -541,8 +546,9 @@ impl Store {
         }
         self.conn().execute(
             "INSERT INTO article_locations(article_id, place_name, country, latitude, longitude, role, evidence,
-                                           confidence, coordinate_source, ambiguous, origin, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                           confidence, coordinate_source, ambiguous, origin, status, created_at,
+                                           lookup_name, town, language)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 article,
                 loc.place_name.trim(),
@@ -556,7 +562,10 @@ impl Store {
                 loc.ambiguous,
                 origin,
                 initial_status(origin),
-                now()
+                now(),
+                loc.lookup_name,
+                loc.town,
+                loc.language
             ],
         )?;
         Ok(self.conn().last_insert_rowid())

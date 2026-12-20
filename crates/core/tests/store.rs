@@ -346,6 +346,9 @@ fn locations_require_coordinate_provenance() {
         confidence: Some(0.6),
         coordinate_source: None,
         ambiguous: false,
+        lookup_name: None,
+        town: None,
+        language: None,
     };
     assert!(s.add_location(id, &loc, Origin::Ai).is_err(), "coordinates without source");
     loc.coordinate_source = Some("user".into());

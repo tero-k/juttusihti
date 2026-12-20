@@ -897,6 +897,9 @@ impl Runner {
                             confidence: None,
                             coordinate_source: None,
                             ambiguous: false,
+                            lookup_name: None,
+                            town: None,
+                            language: None,
                         },
                         Origin::Ai,
                     )?;

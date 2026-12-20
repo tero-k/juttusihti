@@ -285,6 +285,7 @@ pub struct LocationRow {
     pub ambiguous: bool,
     pub origin: Origin,
     pub status: Status,
+    pub lookup_note: Option<String>,
 }
 
 impl Store {
@@ -293,7 +294,7 @@ impl Store {
     pub fn locations(&self, session: Option<i64>, limit: u32) -> Result<Vec<LocationRow>> {
         let mut stmt = self.conn().prepare(
             "SELECT l.id, a.id, a.title, l.place_name, l.country, l.latitude, l.longitude, l.role, l.evidence,
-                    l.coordinate_source, l.ambiguous, l.origin, l.status
+                    l.coordinate_source, l.ambiguous, l.origin, l.status, l.lookup_note
              FROM article_locations l JOIN articles a ON a.id = l.article_id
              WHERE l.status <> 'rejected'
                AND (?1 IS NULL OR l.article_id IN (SELECT article_id FROM analysis_session_articles WHERE session_id = ?1))
@@ -314,6 +315,7 @@ impl Store {
                 ambiguous: r.get(10)?,
                 origin: r.get(11)?,
                 status: r.get(12)?,
+                lookup_note: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -321,7 +323,8 @@ impl Store {
 
     /// Sets (or clears) coordinates placed by the user. Placing a location
     /// is a user verification, so it also confirms it and clears the
-    /// ambiguity flag; clearing coordinates leaves the status unchanged.
+    /// ambiguity flag; clearing coordinates leaves the status unchanged and marks the
+    /// location `cleared`, so place lookups leave it alone.
     pub fn set_location_coordinates(&self, id: i64, coordinates: Option<(f64, f64)>) -> Result<()> {
         let n = match coordinates {
             Some((lat, lon)) => {
@@ -335,7 +338,7 @@ impl Store {
                 )?
             }
             None => self.conn().execute(
-                "UPDATE article_locations SET latitude = NULL, longitude = NULL, coordinate_source = NULL WHERE id = ?1",
+                "UPDATE article_locations SET latitude = NULL, longitude = NULL, coordinate_source = 'cleared' WHERE id = ?1",
                 [id],
             )?,
         };

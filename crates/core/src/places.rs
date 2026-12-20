@@ -4,9 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::normalize::normalize_text;
+use crate::store::Store;
+use crate::{Result, now};
 
 /// Setting key: "1" means place lookups on Wikidata are on.
 pub const KEY_PLACE_LOOKUPS: &str = "place_lookups_enabled";
@@ -99,4 +102,138 @@ pub fn country_by_qid(qid: &str) -> Option<&'static Country> {
 /// Whether this Wikidata type is a settlement or municipality, or a subclass of one.
 pub fn is_town_type(qid: &str) -> bool {
     data().town_types.contains(qid)
+}
+
+/// A place still waiting for a lookup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingPlace {
+    pub id: i64,
+    pub name: String,
+    pub lookup_name: Option<String>,
+    pub town: Option<String>,
+    pub country: Option<String>,
+    pub language: Option<String>,
+}
+
+/// A remembered lookup result, keyed by normalized query and country code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedPlace {
+    pub query: String,
+    pub country: String,
+    pub coordinates: Option<(f64, f64)>,
+    pub source: String,
+    pub ambiguous: bool,
+    pub note: Option<String>,
+    pub looked_up_at: i64,
+}
+
+impl Store {
+    /// AI places that have no coordinates yet and were never decided by the
+    /// user (not rejected, placed, or cleared), oldest first. Places that
+    /// were not found earlier are included so they can be retried.
+    pub fn pending_places(&self, limit: u32) -> Result<Vec<PendingPlace>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, place_name, lookup_name, town, country, language FROM article_locations
+             WHERE status <> 'rejected' AND latitude IS NULL
+               AND (coordinate_source IS NULL OR coordinate_source = 'not-found')
+             ORDER BY id LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| {
+            Ok(PendingPlace {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                lookup_name: r.get(2)?,
+                town: r.get(3)?,
+                country: r.get(4)?,
+                language: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn saved_place(&self, query: &str, country: &str) -> Result<Option<SavedPlace>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT query, country, latitude, longitude, source, ambiguous, note, looked_up_at
+                 FROM saved_places WHERE query = ?1 AND country = ?2",
+                params![query, country],
+                |r| {
+                    let (lat, lon): (Option<f64>, Option<f64>) = (r.get(2)?, r.get(3)?);
+                    Ok(SavedPlace {
+                        query: r.get(0)?,
+                        country: r.get(1)?,
+                        coordinates: lat.zip(lon),
+                        source: r.get(4)?,
+                        ambiguous: r.get(5)?,
+                        note: r.get(6)?,
+                        looked_up_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Stores a lookup result (replacing any earlier one) and marks it as
+    /// mentioned now.
+    pub fn save_place(&self, p: &SavedPlace) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO saved_places(query, country, latitude, longitude, source, ambiguous, note,
+                                      looked_up_at, last_mentioned_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(query, country) DO UPDATE SET
+                 latitude = excluded.latitude, longitude = excluded.longitude, source = excluded.source,
+                 ambiguous = excluded.ambiguous, note = excluded.note,
+                 looked_up_at = excluded.looked_up_at, last_mentioned_at = excluded.last_mentioned_at",
+            params![
+                p.query,
+                p.country,
+                p.coordinates.map(|c| c.0),
+                p.coordinates.map(|c| c.1),
+                p.source,
+                p.ambiguous,
+                p.note,
+                p.looked_up_at,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a saved place as mentioned now, keeping when it was looked up.
+    pub fn touch_saved_place(&self, query: &str, country: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE saved_places SET last_mentioned_at = ?3 WHERE query = ?1 AND country = ?2",
+            params![query, country, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Records a lookup result on a location. Only places that are still
+    /// pending are touched, so a user's decision is never overwritten; the
+    /// status stays as it was. Returns whether the location was updated.
+    pub fn apply_place(
+        &self,
+        location: i64,
+        coordinates: Option<(f64, f64)>,
+        source: &str,
+        ambiguous: bool,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE article_locations SET latitude = ?2, longitude = ?3, coordinate_source = ?4,
+                    ambiguous = ?5, lookup_note = ?6
+             WHERE id = ?1 AND status <> 'rejected' AND latitude IS NULL
+               AND (coordinate_source IS NULL OR coordinate_source = 'not-found')",
+            params![location, coordinates.map(|c| c.0), coordinates.map(|c| c.1), source, ambiguous, note],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Deletes saved places not mentioned for `unused_days` days. Coordinates
+    /// already on locations are not affected.
+    pub fn prune_saved_places(&self, unused_days: u32) -> Result<usize> {
+        let cutoff = now() - i64::from(unused_days) * 86_400;
+        Ok(self.conn().execute("DELETE FROM saved_places WHERE last_mentioned_at < ?1", [cutoff])?)
+    }
 }
