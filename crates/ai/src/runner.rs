@@ -70,6 +70,10 @@ impl Control {
     pub fn reset(&self) {
         self.0.0.store(RUNNING, Ordering::SeqCst);
     }
+    /// Whether pause or cancel has been asked for.
+    pub fn is_stopping(&self) -> bool {
+        self.state() != RUNNING
+    }
     pub fn is_cancelled(&self) -> bool {
         self.state() == CANCEL
     }

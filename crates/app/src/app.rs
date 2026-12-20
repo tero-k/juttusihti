@@ -1618,7 +1618,9 @@ impl App {
                 Task::none()
             }
             Message::PlacesPruned(Ok(n)) => {
-                tracing::info!(removed = n, "unused saved places pruned");
+                if n > 0 {
+                    tracing::info!(removed = n, "unused saved places pruned");
+                }
                 Task::none()
             }
             Message::LabelInput(s) => {

@@ -642,6 +642,9 @@ impl State {
             Msg::Run(RunEvent::Progress(p)) => {
                 if let Some(r) = self.run.as_mut() {
                     match p {
+                        Progress::Stage { name, requests } if name == PLACES_STAGE => {
+                            r.log.push(format!("{name}: {requests} places"))
+                        }
                         Progress::Stage { name, requests } => r.log.push(format!("{name}: {requests} requests")),
                         Progress::Call { stage, done, total, tokens, cost } => {
                             r.tokens = tokens;
@@ -1244,7 +1247,7 @@ pub fn run_session(
             }
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut runner = juttusihti_ai::Runner::new(shared.clone(), client, catalog, control).with_progress(tx);
+        let mut runner = juttusihti_ai::Runner::new(shared.clone(), client, catalog, control.clone()).with_progress(tx);
         if let Some(c) = check_client {
             runner = runner.with_check_client(c);
         }
@@ -1259,7 +1262,7 @@ pub fn run_session(
         };
         let completed = matches!(&result, Ok(r) if r.final_status == Some(SessionStatus::Completed));
         if completed && entities {
-            lookup_places_after_run(&shared, &mut out).await;
+            lookup_places_after_run(&shared, &control, &mut out).await;
         }
         let _ = out.send(RunEvent::Finished(result)).await;
     })
@@ -1277,46 +1280,70 @@ pub(crate) fn places_note(lookups_on: bool) -> Option<&'static str> {
     )
 }
 
+/// Stage name of the place lookup after a run; its "requests" count is places.
+pub(crate) const PLACES_STAGE: &str = "Looking up places on Wikidata";
+
 /// Looks up the places the run found, reporting progress. Does nothing when lookups are off or
 /// nothing is waiting, so no stage shows then.
-async fn lookup_places_after_run(shared: &Arc<Mutex<Store>>, out: &mut iced::futures::channel::mpsc::Sender<RunEvent>) {
+async fn lookup_places_after_run(
+    shared: &Arc<Mutex<Store>>,
+    control: &Control,
+    out: &mut iced::futures::channel::mpsc::Sender<RunEvent>,
+) {
     use iced::futures::SinkExt;
     const LIMIT: u32 = 200;
     let total = match shared.lock() {
-        Ok(s) if place_lookups_on(&s) => s.pending_places(LIMIT).map(|p| p.len()).unwrap_or(0),
+        Ok(s) if place_lookups_on(&s) => s.pending_places(LIMIT).map(|p| p.len()).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not list places waiting for lookup");
+            0
+        }),
         _ => 0,
     };
     if total == 0 {
         return;
     }
     let Ok(wd) = juttusihti_ai::places::Wikidata::new() else { return };
-    const STAGE: &str = "Looking up places on Wikidata";
-    let _ = out.send(RunEvent::Progress(Progress::Stage { name: STAGE, requests: total })).await;
+    let _ = out.send(RunEvent::Progress(Progress::Stage { name: PLACES_STAGE, requests: total })).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let lookup = juttusihti_ai::places::lookup_places(shared, &wd, LIMIT, move |done, total| {
         let _ = tx.send((done, total));
     });
     tokio::pin!(lookup);
-    let note =
-        |done: usize, total: usize| RunEvent::Progress(Progress::Note(format!("{STAGE} \u{b7} {done} of {total}")));
-    let mut last = None;
+    let note = |done: usize, total: usize| {
+        RunEvent::Progress(Progress::Note(format!("{PLACES_STAGE} \u{b7} {done} of {total}")))
+    };
+    let mut last: Option<(usize, usize)> = None;
+    let mut reported = None;
+    let mut watch = tokio::time::interval(std::time::Duration::from_millis(250));
+    // Pause or cancel drops the lookup; that is safe because each place is saved as it is done.
     let summary = loop {
         tokio::select! {
-            summary = &mut lookup => break summary,
+            summary = &mut lookup => break Some(summary),
+            _ = watch.tick() => {
+                if control.is_stopping() {
+                    break None;
+                }
+            }
             Some((done, total)) = rx.recv() => {
                 last = Some((done, total));
                 if done % 10 == 0 {
+                    reported = last;
                     let _ = out.send(note(done, total)).await;
                 }
             }
         }
     };
-    while let Ok((done, total)) = rx.try_recv() {
-        last = Some((done, total));
+    while let Ok(l) = rx.try_recv() {
+        last = Some(l);
     }
-    if let Some((done, total)) = last {
+    if let Some((done, total)) = last.filter(|l| Some(*l) != reported) {
         let _ = out.send(note(done, total)).await;
     }
+    let Some(summary) = summary else {
+        let line = "Place lookup stopped. The rest stay unplaced and are tried next time.".to_string();
+        let _ = out.send(RunEvent::Progress(Progress::Note(line))).await;
+        return;
+    };
     let line = format!(
         "Places: {} put on the map, {} not found on Wikidata, {} from saved places.",
         summary.placed, summary.not_found, summary.from_saved
