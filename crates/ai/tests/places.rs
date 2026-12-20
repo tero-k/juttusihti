@@ -2,7 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use juttusihti_ai::places::Wikidata;
+use juttusihti_ai::places::{LookupSummary, Wikidata, lookup_places};
+use juttusihti_core::places::{KEY_PLACE_LOOKUPS, SavedPlace};
+use juttusihti_core::research::NewLocation;
+use juttusihti_core::store::Store;
+use juttusihti_core::{LocationRole, NewArticle, NewFeed, Origin};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -142,4 +146,244 @@ async fn english_searches_ask_for_english_labels_once() {
     let seen = seen.lock().unwrap();
     let line = seen[0].lines().next().unwrap();
     assert!(line.contains("languages=en&") || line.contains("languages=en "), "{line}");
+}
+
+// ---- lookup_places ----------------------------------------------------------------
+
+const NO_HITS: &str = r#"{"search":[]}"#;
+const ONE_HIT: &str = r#"{"search":[{"id":"Q1"}]}"#;
+const OULU: &str = r#"{"entities":{"Q1":{"labels":{"en":{"language":"en","value":"Oulu"}},
+ "claims":{"P625":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"latitude":65.01,"longitude":25.47}}}}],
+  "P17":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"id":"Q33"}}}}],
+  "P31":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"id":"Q515"}}}}],
+  "P1082":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"amount":"+200000"}}}}]}}}}"#;
+const SPRINGFIELDS: &str = r#"{"search":[{"id":"Q1"},{"id":"Q2"}],"entities":{}}"#;
+const TWO_TOWNS: &str = r#"{"entities":{
+ "Q1":{"labels":{"en":{"language":"en","value":"Springfield (Illinois)"}},
+  "claims":{"P625":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"latitude":39.8,"longitude":-89.6}}}}],
+   "P17":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"id":"Q30"}}}}],
+   "P31":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"id":"Q515"}}}}],
+   "P1082":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"amount":"+110000"}}}}]}},
+ "Q2":{"labels":{"en":{"language":"en","value":"Springfield (Missouri)"}},
+  "claims":{"P625":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"latitude":37.2,"longitude":-93.3}}}}],
+   "P17":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"id":"Q30"}}}}],
+   "P31":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"id":"Q515"}}}}],
+   "P1082":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"amount":"+100000"}}}}]}}}}"#;
+
+struct Place<'a> {
+    name: &'a str,
+    town: Option<&'a str>,
+    country: Option<&'a str>,
+    language: Option<&'a str>,
+}
+
+fn place<'a>(name: &'a str, country: Option<&'a str>) -> Place<'a> {
+    Place { name, town: None, country, language: None }
+}
+
+/// A store with one article per place and the lookup setting on or off.
+fn store_with(places: &[Place], enabled: bool) -> Arc<Mutex<Store>> {
+    let mut s = Store::open_in_memory().unwrap();
+    if enabled {
+        s.set_setting(KEY_PLACE_LOOKUPS, "1").unwrap();
+    }
+    let f =
+        s.add_feed(&NewFeed { url: "https://f.example/rss".into(), title: "F".into(), ..Default::default() }).unwrap();
+    let entries: Vec<NewArticle> = (0..places.len())
+        .map(|i| NewArticle {
+            guid: format!("g{i}"),
+            url: Some(format!("https://f.example/{i}")),
+            title: format!("Uutinen {i}"),
+            summary: None,
+            content: None,
+            author: None,
+            published_at: Some(1_700_000_000 + i as i64),
+            terms: vec![],
+        })
+        .collect();
+    s.ingest(f, &entries).unwrap();
+    let ids: Vec<i64> = {
+        let mut stmt = s.conn().prepare("SELECT id FROM articles ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    for (id, p) in ids.iter().zip(places) {
+        s.add_location(
+            *id,
+            &NewLocation {
+                place_name: p.name.into(),
+                country: p.country.map(str::to_string),
+                coordinates: None,
+                role: LocationRole::Mentioned,
+                evidence: None,
+                confidence: None,
+                coordinate_source: None,
+                ambiguous: false,
+                lookup_name: None,
+                town: p.town.map(str::to_string),
+                language: p.language.map(str::to_string),
+            },
+            Origin::Ai,
+        )
+        .unwrap();
+    }
+    Arc::new(Mutex::new(s))
+}
+
+/// (source, coordinates, ambiguous, note)
+type Located = (Option<String>, Option<(f64, f64)>, bool, Option<String>);
+
+/// Every location, by id.
+fn locations(db: &Arc<Mutex<Store>>) -> Vec<Located> {
+    let s = db.lock().unwrap();
+    let mut stmt = s
+        .conn()
+        .prepare(
+            "SELECT coordinate_source, latitude, longitude, ambiguous, lookup_note FROM article_locations ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        let (lat, lon): (Option<f64>, Option<f64>) = (r.get(1)?, r.get(2)?);
+        Ok((r.get(0)?, lat.zip(lon), r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
+
+async fn run(db: &Arc<Mutex<Store>>, base: &str) -> LookupSummary {
+    let w = Wikidata::with_base(base).unwrap();
+    lookup_places(db, &w, 200, |_, _| {}).await
+}
+
+fn saved_count(db: &Arc<Mutex<Store>>) -> i64 {
+    db.lock().unwrap().conn().query_row("SELECT COUNT(*) FROM saved_places", [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn does_nothing_when_lookups_are_off() {
+    let (base, seen) = serve(vec![(200, NO_HITS)]).await;
+    let db = store_with(&[place("Oulu", Some("FI")), place("Ruotsi", None)], false);
+    let sum = run(&db, &base).await;
+    assert_eq!(sum, LookupSummary::default());
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(locations(&db).iter().all(|l| l.0.is_none() && l.1.is_none()));
+}
+
+#[tokio::test]
+async fn countries_never_reach_wikidata() {
+    let (base, seen) = serve(vec![(200, NO_HITS)]).await;
+    let db = store_with(&[place("Ruotsi", None)], true);
+    let sum = run(&db, &base).await;
+    assert_eq!((sum.placed, sum.requests, sum.from_saved), (1, 0, 0));
+    assert!(seen.lock().unwrap().is_empty());
+    let l = &locations(&db)[0];
+    assert_eq!(l.0.as_deref(), Some("country-list"));
+    assert!(l.1.is_some());
+    assert_eq!(saved_count(&db), 0);
+}
+
+#[tokio::test]
+async fn a_hint_for_another_country_keeps_a_country_name_off_the_country_list() {
+    let (base, seen) = serve(vec![(200, NO_HITS)]).await;
+    let db = store_with(&[place("Georgia", Some("US"))], true);
+    let sum = run(&db, &base).await;
+    assert_eq!(sum.not_found, 1);
+    assert!(!seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn one_town_in_many_articles_is_looked_up_once() {
+    let (base, seen) = serve(vec![(200, ONE_HIT), (200, OULU)]).await;
+    let db = store_with(&[place("Oulu", Some("FI")), place("Oulu", Some("FI")), place("Oulu", Some("FI"))], true);
+    let mut calls = Vec::new();
+    let w = Wikidata::with_base(&base).unwrap();
+    let sum = lookup_places(&db, &w, 200, |d, t| calls.push((d, t))).await;
+    assert_eq!((sum.placed, sum.from_saved, sum.requests, sum.not_found), (3, 2, 2, 0));
+    assert_eq!(sum.stopped, None);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(saved_count(&db), 1);
+    assert_eq!(calls, vec![(1, 3), (2, 3), (3, 3)]);
+    for l in locations(&db) {
+        assert_eq!(l.0.as_deref(), Some("wikidata:Q1"));
+        assert_eq!(l.1, Some((65.01, 25.47)));
+    }
+}
+
+#[tokio::test]
+async fn falls_back_to_the_article_language_then_records_not_found() {
+    let (base, seen) = serve(vec![(200, NO_HITS)]).await;
+    let db = store_with(&[Place { name: "Nowhere", town: None, country: None, language: Some("fi") }], true);
+    let sum = run(&db, &base).await;
+    assert_eq!((sum.not_found, sum.placed, sum.requests), (1, 0, 2));
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].lines().next().unwrap().contains("language=en"));
+        assert!(seen[1].lines().next().unwrap().contains("language=fi"));
+    }
+    assert_eq!(locations(&db)[0].0.as_deref(), Some("not-found"));
+    assert_eq!(db.lock().unwrap().saved_place("nowhere", "").unwrap().unwrap().source, "not-found");
+
+    let sum = run(&db, &base).await;
+    assert_eq!((sum.requests, sum.from_saved, sum.not_found), (0, 1, 1));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    let old = juttusihti_core::now() - 31 * 86_400;
+    db.lock().unwrap().conn().execute("UPDATE saved_places SET looked_up_at = ?1", [old]).unwrap();
+    let sum = run(&db, &base).await;
+    assert_eq!((sum.requests, sum.from_saved), (2, 0));
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn uses_the_town_for_places_smaller_than_a_town() {
+    let (base, seen) = serve(vec![(200, ONE_HIT), (200, OULU)]).await;
+    let db = store_with(&[Place { name: "Pohjantie", town: Some("Oulu"), country: Some("FI"), language: None }], true);
+    let sum = run(&db, &base).await;
+    assert_eq!(sum.placed, 1);
+    assert!(seen.lock().unwrap()[0].lines().next().unwrap().contains("search=Oulu"));
+}
+
+#[tokio::test]
+async fn stops_on_network_failure_and_leaves_places_pending() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let db = store_with(&[place("Oulu", Some("FI")), place("Tampere", Some("FI"))], true);
+    let sum = run(&db, &base).await;
+    assert!(sum.stopped.is_some());
+    assert_eq!((sum.placed, sum.not_found), (0, 0));
+    assert_eq!(db.lock().unwrap().pending_places(10).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn ambiguity_and_alternatives_reach_the_location() {
+    let (base, _) = serve(vec![(200, SPRINGFIELDS), (200, TWO_TOWNS)]).await;
+    let db = store_with(&[place("Springfield", Some("US"))], true);
+    let sum = run(&db, &base).await;
+    assert_eq!(sum.placed, 1);
+    let l = &locations(&db)[0];
+    assert!(l.2);
+    assert_eq!(l.3.as_deref(), Some("Also possible: Springfield (Missouri)"));
+}
+
+#[tokio::test]
+async fn a_saved_match_is_used_without_a_request() {
+    let (base, seen) = serve(vec![(200, NO_HITS)]).await;
+    let db = store_with(&[place("Oulu", Some("FI"))], true);
+    db.lock()
+        .unwrap()
+        .save_place(&SavedPlace {
+            query: "oulu".into(),
+            country: "FI".into(),
+            coordinates: Some((1.0, 2.0)),
+            source: "wikidata:Q9".into(),
+            ambiguous: false,
+            note: None,
+            looked_up_at: 0,
+        })
+        .unwrap();
+    let sum = run(&db, &base).await;
+    assert_eq!((sum.placed, sum.from_saved, sum.requests), (1, 1, 0));
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(locations(&db)[0].1, Some((1.0, 2.0)));
 }

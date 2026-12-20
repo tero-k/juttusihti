@@ -3,14 +3,21 @@
 //! among the results. Requests go one at a time, with `maxlag`, gzip and
 //! back-off, as Wikidata's API etiquette asks.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use juttusihti_core::places::is_town_type;
+use juttusihti_core::normalize::normalize_text;
+use juttusihti_core::places::{
+    KEY_PLACE_LOOKUPS, PendingPlace, SavedPlace, country_by_code, country_by_name, is_town_type,
+};
+use juttusihti_core::store::Store;
 use serde_json::Value;
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_OTHERS: usize = 3;
+/// A place that was not found is searched for again after this many days.
+const NOT_FOUND_RETRY_DAYS: i64 = 30;
 
 /// What Wikidata knows about one search hit.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,10 +143,7 @@ impl Wikidata {
             .append_pair("maxlag", "5");
         let v = self.get_json(url).await?;
         let entities = v.get("entities");
-        Ok(qids
-            .iter()
-            .filter_map(|qid| entities?.get(qid).map(|e| parse_candidate(qid, e, lang)))
-            .collect())
+        Ok(qids.iter().filter_map(|qid| entities?.get(qid).map(|e| parse_candidate(qid, e, lang))).collect())
     }
 
     fn url(&self) -> Result<url::Url, String> {
@@ -156,7 +160,8 @@ impl Wikidata {
                 .as_ref()
                 .and_then(|v| v.get("error"))
                 .map(|e| e.get("code").and_then(Value::as_str).unwrap_or("unknown").to_string());
-            let retryable = matches!(status, 429 | 503) || matches!(error_code.as_deref(), Some("maxlag" | "ratelimited"));
+            let retryable =
+                matches!(status, 429 | 503) || matches!(error_code.as_deref(), Some("maxlag" | "ratelimited"));
             if retryable {
                 let Some(&step) = self.backoff.get(attempt) else {
                     return Err("Wikidata is busy; giving up for now".into());
@@ -195,6 +200,160 @@ impl Wikidata {
     }
 }
 
+/// What one lookup pass did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LookupSummary {
+    /// Places that got coordinates.
+    pub placed: u32,
+    /// Places recorded as not found.
+    pub not_found: u32,
+    /// Places answered from saved places, without a request.
+    pub from_saved: u32,
+    /// Wikidata calls made (search or candidates); retries are not counted.
+    pub requests: u32,
+    /// Why the pass ended early, when it did.
+    pub stopped: Option<String>,
+}
+
+/// Looks up to `limit` pending places: country list first, then saved places,
+/// then Wikidata. Calls go one at a time and the store lock is never held
+/// across one. `progress(done, total)` is called after each place.
+pub async fn lookup_places(
+    db: &Arc<Mutex<Store>>,
+    wd: &Wikidata,
+    limit: u32,
+    mut progress: impl FnMut(usize, usize),
+) -> LookupSummary {
+    let mut summary = LookupSummary::default();
+    if let Err(e) = run_pass(db, wd, limit, &mut progress, &mut summary).await {
+        summary.stopped = Some(e);
+    }
+    summary
+}
+
+fn locked<T>(db: &Arc<Mutex<Store>>, f: impl FnOnce(&Store) -> juttusihti_core::Result<T>) -> Result<T, String> {
+    let guard = db.lock().map_err(|_| "the store is unavailable".to_string())?;
+    f(&guard).map_err(|e| e.to_string())
+}
+
+async fn run_pass(
+    db: &Arc<Mutex<Store>>,
+    wd: &Wikidata,
+    limit: u32,
+    progress: &mut impl FnMut(usize, usize),
+    summary: &mut LookupSummary,
+) -> Result<(), String> {
+    let enabled = locked(db, |s| s.setting(KEY_PLACE_LOOKUPS))?;
+    if enabled.as_deref() != Some("1") {
+        return Ok(());
+    }
+    let pending = locked(db, |s| s.pending_places(limit))?;
+    let total = pending.len();
+    for (i, place) in pending.iter().enumerate() {
+        lookup_one(db, wd, place, summary).await?;
+        progress(i + 1, total);
+    }
+    Ok(())
+}
+
+/// Counts an applied result; a refused one (the user acted meanwhile) counts nothing.
+fn record(summary: &mut LookupSummary, applied: bool, coordinates: Option<(f64, f64)>) {
+    if !applied {
+        return;
+    }
+    if coordinates.is_some() {
+        summary.placed += 1;
+    } else {
+        summary.not_found += 1;
+    }
+}
+
+async fn lookup_one(
+    db: &Arc<Mutex<Store>>,
+    wd: &Wikidata,
+    place: &PendingPlace,
+    summary: &mut LookupSummary,
+) -> Result<(), String> {
+    let non_empty = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let lookup_name = non_empty(&place.lookup_name);
+    let hint = non_empty(&place.country).map(|c| c.to_ascii_uppercase());
+    let hint_country = hint.as_deref().and_then(country_by_code);
+
+    // A country is placed from the bundled list, unless the hint says it is something else.
+    let names = lookup_name.iter().map(String::as_str).chain([place.name.as_str()]);
+    let by_list = names.filter_map(country_by_name).find(|c| hint.as_deref().is_none_or(|h| h == c.code));
+    if let Some(c) = by_list {
+        let coordinates = Some((c.lat, c.lon));
+        let applied = locked(db, |s| s.apply_place(place.id, coordinates, "country-list", false, None))?;
+        record(summary, applied, coordinates);
+        return Ok(());
+    }
+
+    let query = non_empty(&place.town).or(lookup_name).unwrap_or_else(|| place.name.trim().to_string());
+    let key = normalize_text(&query);
+    let country_key = hint.clone().unwrap_or_default();
+
+    let saved = locked(db, |s| s.saved_place(&key, &country_key))?;
+    if let Some(saved) = saved {
+        let fresh_enough =
+            saved.source != "not-found" || juttusihti_core::now() - saved.looked_up_at < NOT_FOUND_RETRY_DAYS * 86_400;
+        if fresh_enough {
+            let applied = locked(db, |s| {
+                let applied =
+                    s.apply_place(place.id, saved.coordinates, &saved.source, saved.ambiguous, saved.note.as_deref())?;
+                s.touch_saved_place(&key, &country_key)?;
+                Ok(applied)
+            })?;
+            summary.from_saved += 1;
+            record(summary, applied, saved.coordinates);
+            return Ok(());
+        }
+    }
+
+    let country_qid = hint_country.map(|c| c.qid.as_str());
+    let mut languages = vec!["en".to_string()];
+    if let Some(l) = non_empty(&place.language).filter(|l| l != "en") {
+        languages.push(l);
+    }
+    let mut found = None;
+    for lang in &languages {
+        let qids = wd.search(&query, lang).await?;
+        summary.requests += 1;
+        let candidates = wd.candidates(&qids, lang).await?;
+        if !qids.is_empty() {
+            summary.requests += 1;
+        }
+        found = pick(&candidates, country_qid);
+        if found.is_some() {
+            break;
+        }
+    }
+
+    let (coordinates, source, ambiguous, note) = match &found {
+        Some(p) => (
+            Some(p.coordinates),
+            format!("wikidata:{}", p.qid),
+            p.ambiguous,
+            (!p.others.is_empty()).then(|| format!("Also possible: {}", p.others.join(", "))),
+        ),
+        None => (None, "not-found".to_string(), false, None),
+    };
+    let applied = locked(db, |s| {
+        s.save_place(&SavedPlace {
+            query: key.clone(),
+            country: country_key.clone(),
+            coordinates,
+            source: source.clone(),
+            ambiguous,
+            note: note.clone(),
+            looked_up_at: juttusihti_core::now(),
+        })?;
+        s.apply_place(place.id, coordinates, &source, ambiguous, note.as_deref())
+    })?;
+    record(summary, applied, coordinates);
+    Ok(())
+}
+
 /// Non-deprecated statements of a property.
 fn statements<'a>(entity: &'a Value, prop: &str) -> impl Iterator<Item = &'a Value> {
     entity
@@ -211,15 +370,12 @@ fn value_of(statement: &Value) -> Option<&Value> {
 }
 
 fn ids(entity: &Value, prop: &str) -> Vec<String> {
-    statements(entity, prop)
-        .filter_map(|s| value_of(s)?.get("id")?.as_str().map(str::to_string))
-        .collect()
+    statements(entity, prop).filter_map(|s| value_of(s)?.get("id")?.as_str().map(str::to_string)).collect()
 }
 
 fn parse_candidate(qid: &str, entity: &Value, lang: &str) -> Candidate {
-    let label = |l: &str| {
-        entity.get("labels")?.get(l)?.get("value")?.as_str().map(str::to_string).filter(|s| !s.is_empty())
-    };
+    let label =
+        |l: &str| entity.get("labels")?.get(l)?.get("value")?.as_str().map(str::to_string).filter(|s| !s.is_empty());
     let coordinates = statements(entity, "P625").find_map(|s| {
         let v = value_of(s)?;
         Some((v.get("latitude")?.as_f64()?, v.get("longitude")?.as_f64()?))
