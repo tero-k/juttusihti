@@ -23,6 +23,7 @@ pub mod headlines;
 pub mod model;
 pub mod normalize;
 pub mod opml_io;
+pub mod places;
 pub mod pricing;
 pub mod research;
 pub mod review;
