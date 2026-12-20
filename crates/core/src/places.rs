@@ -113,6 +113,8 @@ pub struct PendingPlace {
     pub town: Option<String>,
     pub country: Option<String>,
     pub language: Option<String>,
+    /// `None` when never looked up, `not-found` when a lookup found nothing.
+    pub coordinate_source: Option<String>,
 }
 
 /// A remembered lookup result, keyed by normalized query and country code.
@@ -133,10 +135,11 @@ impl Store {
     /// were not found earlier are included so they can be retried.
     pub fn pending_places(&self, limit: u32) -> Result<Vec<PendingPlace>> {
         let mut stmt = self.conn().prepare(
-            "SELECT id, place_name, lookup_name, town, country, language FROM article_locations
+            "SELECT id, place_name, lookup_name, town, country, language,
+                    coordinate_source FROM article_locations
              WHERE status <> 'rejected' AND latitude IS NULL
                AND (coordinate_source IS NULL OR coordinate_source = 'not-found')
-             ORDER BY id LIMIT ?1",
+             ORDER BY coordinate_source IS NOT NULL, id LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit], |r| {
             Ok(PendingPlace {
@@ -146,6 +149,7 @@ impl Store {
                 town: r.get(3)?,
                 country: r.get(4)?,
                 language: r.get(5)?,
+                coordinate_source: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

@@ -19,6 +19,28 @@ const MAX_OTHERS: usize = 3;
 /// A place that was not found is searched for again after this many days.
 const NOT_FOUND_RETRY_DAYS: i64 = 30;
 
+/// Only one lookup pass runs at a time, however many callers there are.
+static PASS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Why a Wikidata call failed. Neither variant ever carries the address.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WikidataError {
+    /// This request was refused (an API error object, HTTP 4xx): other requests may still work.
+    Request(String),
+    /// Wikidata cannot be reached or is not answering (network, 5xx, still busy after back-off).
+    Unreachable(String),
+}
+
+impl std::fmt::Display for WikidataError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request(m) | Self::Unreachable(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for WikidataError {}
+
 /// What Wikidata knows about one search hit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -108,7 +130,7 @@ impl Wikidata {
     }
 
     /// QIDs matching `query`, in Wikidata's ranking order.
-    pub async fn search(&self, query: &str, lang: &str) -> Result<Vec<String>, String> {
+    pub async fn search(&self, query: &str, lang: &str) -> Result<Vec<String>, WikidataError> {
         let mut url = self.url()?;
         url.query_pairs_mut()
             .append_pair("action", "wbsearchentities")
@@ -128,7 +150,7 @@ impl Wikidata {
     }
 
     /// Coordinates, country, types, population and label for each of `qids`.
-    pub async fn candidates(&self, qids: &[String], lang: &str) -> Result<Vec<Candidate>, String> {
+    pub async fn candidates(&self, qids: &[String], lang: &str) -> Result<Vec<Candidate>, WikidataError> {
         if qids.is_empty() {
             return Ok(Vec::new());
         }
@@ -146,12 +168,12 @@ impl Wikidata {
         Ok(qids.iter().filter_map(|qid| entities?.get(qid).map(|e| parse_candidate(qid, e, lang))).collect())
     }
 
-    fn url(&self) -> Result<url::Url, String> {
-        url::Url::parse(&self.base).map_err(|_| "invalid Wikidata address".to_string())
+    fn url(&self) -> Result<url::Url, WikidataError> {
+        url::Url::parse(&self.base).map_err(|_| WikidataError::Unreachable("invalid Wikidata address".to_string()))
     }
 
     /// GET with retries on maxlag, rate limits, 429 and 503. Errors never carry the URL.
-    async fn get_json(&self, url: url::Url) -> Result<Value, String> {
+    async fn get_json(&self, url: url::Url) -> Result<Value, WikidataError> {
         let mut attempt = 0;
         loop {
             let (status, retry_after, body) = self.get(url.clone()).await?;
@@ -164,24 +186,30 @@ impl Wikidata {
                 matches!(status, 429 | 503) || matches!(error_code.as_deref(), Some("maxlag" | "ratelimited"));
             if retryable {
                 let Some(&step) = self.backoff.get(attempt) else {
-                    return Err("Wikidata is busy; giving up for now".into());
+                    return Err(WikidataError::Unreachable("Wikidata is busy; giving up for now".into()));
                 };
                 tokio::time::sleep(retry_after.map_or(step, |d| d.min(MAX_RETRY_AFTER))).await;
                 attempt += 1;
                 continue;
             }
             if let Some(code) = error_code {
-                return Err(format!("Wikidata error: {code}"));
+                return Err(WikidataError::Request(format!("Wikidata error: {code}")));
             }
             if !(200..300).contains(&status) {
-                return Err(format!("request failed with HTTP {status}"));
+                let message = format!("request failed with HTTP {status}");
+                return Err(if (400..500).contains(&status) {
+                    WikidataError::Request(message)
+                } else {
+                    WikidataError::Unreachable(message)
+                });
             }
-            return json.ok_or_else(|| "unreadable Wikidata reply".to_string());
+            return json.ok_or_else(|| WikidataError::Unreachable("unreadable Wikidata reply".to_string()));
         }
     }
 
-    async fn get(&self, url: url::Url) -> Result<(u16, Option<Duration>, Vec<u8>), String> {
-        let mut resp = self.http.get(url).send().await.map_err(|e| e.without_url().to_string())?;
+    async fn get(&self, url: url::Url) -> Result<(u16, Option<Duration>, Vec<u8>), WikidataError> {
+        let unreachable = |e: reqwest::Error| WikidataError::Unreachable(e.without_url().to_string());
+        let mut resp = self.http.get(url).send().await.map_err(unreachable)?;
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
@@ -190,9 +218,9 @@ impl Wikidata {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        while let Some(chunk) = resp.chunk().await.map_err(unreachable)? {
             if bytes.len() + chunk.len() > MAX_BODY_BYTES {
-                return Err("response too large".into());
+                return Err(WikidataError::Unreachable("response too large".into()));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -217,13 +245,16 @@ pub struct LookupSummary {
 
 /// Looks up to `limit` pending places: country list first, then saved places,
 /// then Wikidata. Calls go one at a time and the store lock is never held
-/// across one. `progress(done, total)` is called after each place.
+/// across one. Passes never overlap: a second caller waits for the first.
+/// `progress(done, total)` is called after each place.
 pub async fn lookup_places(
     db: &Arc<Mutex<Store>>,
     wd: &Wikidata,
     limit: u32,
     mut progress: impl FnMut(usize, usize),
 ) -> LookupSummary {
+    // Dropping this future while it waits for the lock is fine: nothing has started.
+    let _one_pass_at_a_time = PASS_LOCK.lock().await;
     let mut summary = LookupSummary::default();
     if let Err(e) = run_pass(db, wd, limit, &mut progress, &mut summary).await {
         summary.stopped = Some(e);
@@ -304,6 +335,10 @@ async fn lookup_one(
     if let Some(saved) = saved {
         let fresh_enough =
             saved.source != "not-found" || juttusihti_core::now() - saved.looked_up_at < NOT_FOUND_RETRY_DAYS * 86_400;
+        if fresh_enough && saved.source == "not-found" && place.coordinate_source.as_deref() == Some("not-found") {
+            // Already recorded as not found and the saved answer is still fresh: nothing to do.
+            return Ok(());
+        }
         if fresh_enough {
             let applied = locked(db, |s| {
                 let applied =
@@ -324,9 +359,18 @@ async fn lookup_one(
     }
     let mut found = None;
     for lang in &languages {
-        let qids = wd.search(&query, lang).await?;
+        // A refusal of this one request counts as "no result"; only an unreachable Wikidata stops the pass.
+        let qids = match wd.search(&query, lang).await {
+            Ok(q) => q,
+            Err(WikidataError::Request(_)) => Vec::new(),
+            Err(e) => return Err(e.to_string()),
+        };
         summary.requests += 1;
-        let candidates = wd.candidates(&qids, lang).await?;
+        let candidates = match wd.candidates(&qids, lang).await {
+            Ok(c) => c,
+            Err(WikidataError::Request(_)) => Vec::new(),
+            Err(e) => return Err(e.to_string()),
+        };
         if !qids.is_empty() {
             summary.requests += 1;
         }

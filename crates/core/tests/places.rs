@@ -148,10 +148,31 @@ fn apply_place_keeps_status_suggested() {
 fn clearing_coordinates_marks_cleared() {
     let (s, a) = store_with_article();
     let id = add(&s, a, "Oulu");
-    s.set_location_coordinates(id, Some((65.0, 25.5))).unwrap();
+    assert!(s.apply_place(id, Some((65.0, 25.5)), "wikidata:Q3315", true, Some("Also possible: Oulu, Texas")).unwrap());
     s.set_location_coordinates(id, None).unwrap();
-    let (lat, src, _, _, _) = row(&s, id);
+    let (lat, src, _, amb, note) = row(&s, id);
     assert_eq!((lat, src.as_deref()), (None, Some("cleared")));
+    assert!(!amb);
+    assert_eq!(note, None);
+
+    assert!(!s.apply_place(id, Some((1.0, 2.0)), "wikidata:Q1", true, None).unwrap());
+    s.conn().execute("UPDATE article_locations SET lookup_note = 'x', ambiguous = 1 WHERE id = ?1", [id]).unwrap();
+    s.set_location_coordinates(id, Some((65.0, 25.5))).unwrap();
+    let (_, src, _, amb, note) = row(&s, id);
+    assert_eq!(src.as_deref(), Some("user"));
+    assert!(!amb);
+    assert_eq!(note, None);
+}
+
+#[test]
+fn pending_places_list_never_looked_up_before_not_found() {
+    let (s, a) = store_with_article();
+    let old_not_found = add(&s, a, "Xyzzy");
+    let fresh = add(&s, a, "Oulu");
+    assert!(s.apply_place(old_not_found, None, "not-found", false, None).unwrap());
+    let ids: Vec<i64> = s.pending_places(200).unwrap().iter().map(|p| p.id).collect();
+    assert_eq!(ids, vec![fresh, old_not_found]);
+    assert_eq!(s.pending_places(1).unwrap()[0].id, fresh);
 }
 
 fn saved(query: &str, looked_up_at: i64) -> SavedPlace {

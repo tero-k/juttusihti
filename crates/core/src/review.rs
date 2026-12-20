@@ -333,12 +333,13 @@ impl Store {
                 }
                 self.conn().execute(
                     "UPDATE article_locations SET latitude = ?2, longitude = ?3, coordinate_source = 'user',
-                            status = 'confirmed', ambiguous = 0 WHERE id = ?1",
+                            status = 'confirmed', ambiguous = 0, lookup_note = NULL WHERE id = ?1",
                     params![id, lat, lon],
                 )?
             }
             None => self.conn().execute(
-                "UPDATE article_locations SET latitude = NULL, longitude = NULL, coordinate_source = 'cleared' WHERE id = ?1",
+                "UPDATE article_locations SET latitude = NULL, longitude = NULL, coordinate_source = 'cleared',
+                        ambiguous = 0, lookup_note = NULL WHERE id = ?1",
                 [id],
             )?,
         };

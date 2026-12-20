@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use juttusihti_ai::places::{LookupSummary, Wikidata, lookup_places};
+use juttusihti_ai::places::{LookupSummary, Wikidata, WikidataError, lookup_places};
 use juttusihti_core::places::{KEY_PLACE_LOOKUPS, SavedPlace};
 use juttusihti_core::research::NewLocation;
 use juttusihti_core::store::Store;
@@ -123,6 +123,8 @@ async fn backs_off_on_maxlag_and_ratelimited_then_gives_up() {
     let (base, seen) = serve(vec![(200, r#"{"error":{"code":"maxlag"}}"#)]).await;
     let w = Wikidata::with_base(&base).unwrap();
     let err = w.search("x", "en").await.unwrap_err();
+    assert!(matches!(err, WikidataError::Unreachable(_)));
+    let err = err.to_string();
     assert_eq!(seen.lock().unwrap().len(), 4, "{err}");
     assert!(!err.contains("127.0.0.1"), "{err}");
 }
@@ -132,10 +134,20 @@ async fn other_errors_are_not_retried_and_hide_the_address() {
     let (base, seen) = serve(vec![(200, r#"{"error":{"code":"badvalue"}}"#)]).await;
     let w = Wikidata::with_base(&base).unwrap();
     let err = w.search("x", "en").await.unwrap_err();
+    assert!(matches!(err, WikidataError::Request(_)));
     assert_eq!(seen.lock().unwrap().len(), 1);
-    assert!(!err.contains("127.0.0.1"), "{err}");
+    assert!(!err.to_string().contains("127.0.0.1"), "{err}");
     let dead = Wikidata::with_base("http://127.0.0.1:1").unwrap();
-    assert!(!dead.search("x", "en").await.unwrap_err().contains("127.0.0.1"));
+    let err = dead.search("x", "en").await.unwrap_err();
+    assert!(matches!(err, WikidataError::Unreachable(_)));
+    assert!(!err.to_string().contains("127.0.0.1"));
+
+    let (base, _) = serve(vec![(404, "")]).await;
+    let w = Wikidata::with_base(&base).unwrap();
+    assert!(matches!(w.search("x", "en").await.unwrap_err(), WikidataError::Request(_)));
+    let (base, _) = serve(vec![(500, "")]).await;
+    let w = Wikidata::with_base(&base).unwrap();
+    assert!(matches!(w.search("x", "en").await.unwrap_err(), WikidataError::Unreachable(_)));
 }
 
 #[tokio::test]
@@ -323,8 +335,9 @@ async fn falls_back_to_the_article_language_then_records_not_found() {
     assert_eq!(locations(&db)[0].0.as_deref(), Some("not-found"));
     assert_eq!(db.lock().unwrap().saved_place("nowhere", "").unwrap().unwrap().source, "not-found");
 
+    // A second pass finds it already recorded: nothing is applied, counted or sent.
     let sum = run(&db, &base).await;
-    assert_eq!((sum.requests, sum.from_saved, sum.not_found), (0, 1, 1));
+    assert_eq!((sum.placed, sum.not_found, sum.from_saved, sum.requests), (0, 0, 0, 0));
     assert_eq!(seen.lock().unwrap().len(), 2);
 
     let old = juttusihti_core::now() - 31 * 86_400;
@@ -401,4 +414,100 @@ async fn turning_lookups_off_mid_pass_sends_nothing_more() {
     assert_eq!((sum.placed, sum.requests, sum.stopped), (1, 2, None));
     assert_eq!(seen.lock().unwrap().len(), 2);
     assert_eq!(locations(&db)[1].0, None);
+}
+
+#[tokio::test]
+async fn old_not_found_places_do_not_crowd_out_new_ones() {
+    let (base, seen) = serve(vec![(200, ONE_HIT), (200, OULU)]).await;
+    let db = store_with(
+        &[place("Aaa", None), place("Bbb", None), place("Ccc", None), place("Oulu", Some("FI"))],
+        true,
+    );
+    {
+        let s = db.lock().unwrap();
+        for (id, q) in [(1, "aaa"), (2, "bbb"), (3, "ccc")] {
+            s.save_place(&SavedPlace {
+                query: q.into(),
+                country: String::new(),
+                coordinates: None,
+                source: "not-found".into(),
+                ambiguous: false,
+                note: None,
+                looked_up_at: juttusihti_core::now(),
+            })
+            .unwrap();
+            assert!(s.apply_place(id, None, "not-found", false, None).unwrap());
+        }
+    }
+    let w = Wikidata::with_base(&base).unwrap();
+    let sum = lookup_places(&db, &w, 3, |_, _| {}).await;
+    assert_eq!((sum.placed, sum.not_found, sum.from_saved, sum.requests), (1, 0, 0, 2));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(locations(&db)[3].0.as_deref(), Some("wikidata:Q1"));
+}
+
+#[tokio::test]
+async fn a_request_the_api_refuses_means_no_result_and_the_pass_goes_on() {
+    let (base, seen) = serve(vec![
+        (200, NO_HITS),
+        (200, r#"{"error":{"code":"badvalue"}}"#),
+        (200, ONE_HIT),
+        (200, OULU),
+    ])
+    .await;
+    let db = store_with(
+        &[
+            Place { name: "Nowhere", town: None, country: None, language: Some("xx") },
+            place("Oulu", Some("FI")),
+        ],
+        true,
+    );
+    let sum = run(&db, &base).await;
+    assert_eq!(sum.stopped, None);
+    assert_eq!((sum.not_found, sum.placed), (1, 1));
+    assert_eq!(locations(&db)[0].0.as_deref(), Some("not-found"));
+    assert_eq!(locations(&db)[1].0.as_deref(), Some("wikidata:Q1"));
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn two_passes_never_overlap() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let now = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (n, m) = (now.clone(), max.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let (n, m) = (n.clone(), m.clone());
+            tokio::spawn(async move {
+                use std::sync::atomic::Ordering::SeqCst;
+                m.fetch_max(n.fetch_add(1, SeqCst) + 1, SeqCst);
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                let body = NO_HITS;
+                let resp = format!(
+                    "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                n.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    let (a, b) = (store_with(&[place("Aaa", None)], true), store_with(&[place("Bbb", None)], true));
+    let (wa, wb) = (Wikidata::with_base(&base).unwrap(), Wikidata::with_base(&base).unwrap());
+    let (sa, sb) =
+        tokio::join!(lookup_places(&a, &wa, 200, |_, _| {}), lookup_places(&b, &wb, 200, |_, _| {}));
+    assert_eq!((sa.not_found, sb.not_found), (1, 1));
+    assert_eq!(max.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

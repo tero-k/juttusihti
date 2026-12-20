@@ -645,9 +645,6 @@ impl State {
                         Progress::Stage { name, requests } if name == PLACES_STAGE => {
                             r.log.push(format!("{name}: {requests} places"))
                         }
-                        Progress::Stage { name, requests } if name == PLACES_STAGE => {
-                            r.log.push(format!("{name}: {requests} places"))
-                        }
                         Progress::Stage { name, requests } => r.log.push(format!("{name}: {requests} requests")),
                         Progress::Call { stage, tokens, cost, .. } if stage == PLACES_STAGE => {
                             // Counts reach the log as periodic notes, not a line per place.
