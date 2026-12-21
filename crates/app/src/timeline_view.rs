@@ -101,6 +101,8 @@ pub struct State {
     pub(crate) list: Option<SquareList>,
     pub(crate) story: Option<Vec<SquareArticle>>,
     pub(crate) list_error: Option<String>,
+    /// Why a story or the reading list did not open.
+    pub(crate) open_error: Option<String>,
     hover: Option<Hover>,
     error: Option<String>,
     /// Where the grid and the panel are scrolled to, to return there after reading an article.
@@ -113,6 +115,9 @@ pub struct State {
     grid_run: u64,
     list_run: u64,
     story_run: u64,
+    /// The article whose story is asked for or open.
+    story_of: Option<ArticleId>,
+    find_run: u64,
 }
 
 fn today() -> Date {
@@ -193,6 +198,7 @@ impl State {
             list: None,
             story: None,
             list_error: None,
+            open_error: None,
             hover: None,
             error: None,
             grid_at: 0.0,
@@ -203,6 +209,8 @@ impl State {
             grid_run: 0,
             list_run: 0,
             story_run: 0,
+            story_of: None,
+            find_run: 0,
         }
     }
 
@@ -222,6 +230,9 @@ impl State {
 
     /// Loads the timeline as its screen opens, back where it was scrolled to.
     pub fn show(&mut self) -> Cmd<Msg> {
+        // The theme may have changed on another screen.
+        self.cache.clear();
+        self.header_cache.clear();
         // Read now: the new widgets report that they are at the top before they are scrolled.
         let (grid, panel) = (scroll_to(GRID_ID, self.grid_at), scroll_to(PANEL_ID, self.panel_at));
         Cmd::batch([self.load(), grid, panel])
@@ -236,6 +247,11 @@ impl State {
     fn scroll_panel(&mut self, y: f32) -> Cmd<Msg> {
         self.panel_at = y;
         scroll_to(PANEL_ID, y)
+    }
+
+    /// Whether the selected square's headlines are still on their way.
+    pub(crate) fn waiting(&self) -> bool {
+        self.list.is_none() && self.list_error.is_none()
     }
 
     pub fn load(&mut self) -> Cmd<Msg> {
@@ -257,6 +273,7 @@ impl State {
 
     fn load_square(&mut self) -> Cmd<Msg> {
         self.list_run += 1;
+        self.list_error = None;
         let Some((filter, period, row, slot)) = self.square_query() else { return Cmd::none() };
         let (db, run) = (self.db.clone(), self.list_run);
         Cmd::perform(async move { db.call(move |s| s.timeline_square(&filter, &period, row, slot)).await }, move |r| {
@@ -264,8 +281,18 @@ impl State {
         })
     }
 
+    /// Asks for the story of `story_of`.
+    fn load_story(&mut self) -> Cmd<Msg> {
+        self.story_run += 1;
+        let Some(id) = self.story_of else { return Cmd::none() };
+        let (db, run) = (self.db.clone(), self.story_run);
+        Cmd::perform(async move { db.call(move |s| s.timeline_story(id)).await }, move |r| Msg::StoryLoaded(run, r))
+    }
+
     fn close_story(&mut self) {
         self.story = None;
+        self.story_of = None;
+        self.open_error = None;
         self.story_run += 1;
     }
 
@@ -274,6 +301,7 @@ impl State {
         self.list = None;
         self.list_error = None;
         self.list_run += 1;
+        self.find_run += 1;
         self.close_story();
         self.cache.clear();
     }
@@ -305,7 +333,8 @@ impl State {
             }
             (Some(_), Some(_)) => {
                 self.selected = kept;
-                self.load_square()
+                let story = if self.story.is_some() { self.load_story() } else { Cmd::none() };
+                Cmd::batch([self.load_square(), story])
             }
         }
     }
@@ -318,7 +347,10 @@ impl State {
             }
             Msg::Shift(by) => {
                 let Ok(last) = shift(self.kind, self.last.unwrap_or_else(today), by) else { return Cmd::none() };
-                self.last = (last != today()).then_some(last);
+                // Midnight and months of different lengths leave a step back to today a little short.
+                let short = today().since(last).map_or(0, |s| s.get_days());
+                let is_today = last == today() || (by > 0 && (1..=3).contains(&short));
+                self.last = (!is_today).then_some(last);
                 return self.load_with_text();
             }
             Msg::Today => {
@@ -365,11 +397,9 @@ impl State {
             }
             Msg::Deselect => self.deselect(),
             Msg::OpenStory(id) => {
-                self.story_run += 1;
-                let (db, run) = (self.db.clone(), self.story_run);
-                return Cmd::perform(async move { db.call(move |s| s.timeline_story(id)).await }, move |r| {
-                    Msg::StoryLoaded(run, r)
-                });
+                self.story_of = Some(id);
+                self.open_error = None;
+                return self.load_story();
             }
             Msg::CloseStory => {
                 self.close_story();
@@ -387,28 +417,37 @@ impl State {
                 Err(e) => self.list_error = Some(e),
             },
             Msg::StoryLoaded(run, r) if run == self.story_run => match r {
+                // Loaded again: its links may have been marked wrong elsewhere.
+                Ok(story) if self.story.is_some() => {
+                    if story.len() < 2 {
+                        return self.update(Msg::CloseStory);
+                    }
+                    self.story = Some(story);
+                }
                 Ok(story) => {
                     self.before_story = self.panel_at;
                     self.story = Some(story);
                     return self.scroll_panel(0.0);
                 }
-                Err(e) => self.list_error = Some(e),
+                Err(e) => self.open_error = Some(e),
             },
             Msg::ShowInReader => {
                 let (Some(shown), Some(selected)) = (&self.shown, self.selected) else { return Cmd::none() };
                 let Some((filter, period, row, slot)) = self.square_query() else { return Cmd::none() };
                 let name = shown.square_name(selected.mark, slot);
-                let (db, run) = (self.db.clone(), self.list_run);
+                self.find_run += 1;
+                self.open_error = None;
+                let (db, run) = (self.db.clone(), self.find_run);
                 return Cmd::perform(
                     async move { db.call(move |s| s.timeline_square_ids(&filter, &period, row, slot)).await },
                     move |r| Msg::ListFound(run, name.clone(), r),
                 );
             }
-            Msg::ListFound(run, name, r) if run == self.list_run => match r {
+            Msg::ListFound(run, name, r) if run == self.find_run => match r {
                 // To the reading list, no articles would mean no filter: show what is there now.
                 Ok(ids) if ids.is_empty() => return self.load(),
                 Ok(ids) => return Cmd::done(Msg::ShowList(name, ids)),
-                Err(e) => self.list_error = Some(e),
+                Err(e) => self.open_error = Some(e),
             },
             Msg::Loaded(..) | Msg::SquareLoaded(..) | Msg::StoryLoaded(..) | Msg::ListFound(..) => {}
             Msg::OpenArticle(_) | Msg::ShowList(..) | Msg::OpenOrganise => {}
@@ -476,6 +515,7 @@ impl State {
             slots: shown.period.slots(),
             open: &self.open,
             selected: self.selected.map(|s| (s.mark, s.slot)),
+            hover: self.hover,
             cache: &self.cache,
         };
         let grid = scrollable(canvas_widget(grid).width(Fill).height(height(line_count)))
@@ -504,24 +544,32 @@ impl State {
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
-        let mut col = column![self.view_controls()].height(Fill);
-        if let Some(e) = &self.error {
-            col = col.push(container(text(e).size(SIZE_SMALL).style(style::danger)).padding([SPACE[0], SPACE[3]]));
-        }
+        // Lines that come and go keep an empty place: the grid would lose its scroll position if it
+        // moved among its siblings.
+        let error: Element<'_, Msg> = match &self.error {
+            Some(e) => container(text(e).size(SIZE_SMALL).style(style::danger)).padding([SPACE[0], SPACE[3]]).into(),
+            None => Space::new().into(),
+        };
+        let col = column![self.view_controls(), error].height(Fill);
         let Some(shown) = &self.shown else {
             return col.push(container(style::note("Loading…")).center(Fill)).into();
         };
-        if !shown.has_categories {
+        let hint: Element<'_, Msg> = if shown.has_categories {
+            Space::new().into()
+        } else {
             let hint = row![
                 style::note("Your news has no categories yet."),
                 style::quiet_button(None, "Organise…", style::quiet, Some(Msg::OpenOrganise)),
             ]
             .spacing(SPACE[1])
             .align_y(Center);
-            col = col.push(container(hint).padding([SPACE[0], SPACE[3]]));
-        }
+            container(hint).padding([SPACE[0], SPACE[3]]).into()
+        };
         let grid = container(self.view_grid(shown)).padding([0.0, SPACE[2]]);
-        col.push(rule::horizontal(1)).push(row![grid, rule::vertical(1), self.view_panel(shown)].height(Fill)).into()
+        col.push(hint)
+            .push(rule::horizontal(1))
+            .push(row![grid, rule::vertical(1), self.view_panel(shown)].height(Fill))
+            .into()
     }
 }
 
@@ -811,14 +859,97 @@ mod tests {
         let mut t = test();
         t.select_politics();
         let _ = t.st.update(Msg::ShowInReader);
-        let (grid_run, list_run) = (t.st.grid_run, t.st.list_run);
-        let _ = t.st.update(Msg::ListFound(list_run, "Politics".into(), Ok(vec![1])));
+        let (grid_run, find_run) = (t.st.grid_run, t.st.find_run);
+        let _ = t.st.update(Msg::ListFound(find_run, "Politics".into(), Ok(vec![1])));
         assert_eq!(t.st.grid_run, grid_run);
         // An empty list would open every article.
-        let _ = t.st.update(Msg::ListFound(list_run, "Politics".into(), Ok(vec![])));
+        let _ = t.st.update(Msg::ListFound(find_run, "Politics".into(), Ok(vec![])));
         assert_eq!(t.st.grid_run, grid_run + 1, "the grid is loaded again");
-        let _ = t.st.update(Msg::ListFound(list_run, "Politics".into(), Err("broken".into())));
-        assert_eq!(t.st.list_error.as_deref(), Some("broken"));
+        let _ = t.st.update(Msg::ListFound(find_run, "Politics".into(), Err("broken".into())));
+        assert_eq!(t.st.open_error.as_deref(), Some("broken"));
+    }
+
+    #[test]
+    fn a_reload_does_not_lose_the_click_on_show_in_reading_list() {
+        let mut t = test();
+        t.select_politics();
+        let _ = t.st.update(Msg::ShowInReader);
+        let run = t.st.find_run;
+        let _ = t.st.load();
+        t.settle();
+        assert_eq!(t.st.update(Msg::ListFound(run, "Politics".into(), Ok(vec![1]))).units(), 1);
+        t.act(Msg::Deselect);
+        assert_eq!(t.st.update(Msg::ListFound(run, "Politics".into(), Ok(vec![1]))).units(), 0, "no longer wanted");
+    }
+
+    #[test]
+    fn an_open_story_follows_changes_made_elsewhere() {
+        let mut t = test();
+        t.select_politics();
+        t.act(Msg::PanelScrolled(500.0));
+        let id = t.ids[0];
+        let story = |t: &Test| t.store(|s| s.timeline_story(id)).map_err(|e| e.to_string());
+        let _ = t.st.update(Msg::OpenStory(id));
+        let found = story(&t);
+        let _ = t.st.update(Msg::StoryLoaded(t.st.story_run, found));
+        let _ = t.st.update(Msg::PanelScrolled(80.0));
+
+        let run = t.st.story_run;
+        let _ = t.st.load();
+        t.settle();
+        assert!(t.st.story_run > run, "the story is asked for again");
+        let found = story(&t);
+        let _ = t.st.update(Msg::StoryLoaded(t.st.story_run, found));
+        assert_eq!((t.st.story.as_ref().unwrap().len(), t.st.panel_at), (2, 80.0), "same place in the same story");
+
+        // Its link was marked wrong: no story is left, so back to the square.
+        t.store(|s| s.conn().execute("UPDATE article_relationships SET status = 'rejected'", [])).unwrap();
+        let found = story(&t);
+        let _ = t.st.update(Msg::StoryLoaded(t.st.story_run, found));
+        assert!(t.st.story.is_none());
+        assert_eq!(t.st.panel_at, 500.0);
+    }
+
+    #[test]
+    fn a_failed_list_stops_waiting_and_a_story_error_goes_away() {
+        let mut t = test();
+        let slot = t.st.shown.as_ref().unwrap().period.slots() - 1;
+        let _ = t.st.update(Msg::Select(Mark::Row(TimelineRow::All), slot));
+        assert!(t.st.waiting());
+        let _ = t.st.update(Msg::SquareLoaded(t.st.list_run, Err("broken".into())));
+        assert!(!t.st.waiting(), "the error says it, not Loading…");
+        let _ = t.st.view();
+
+        t.settle();
+        let _ = t.st.update(Msg::OpenStory(t.ids[0]));
+        let _ = t.st.update(Msg::StoryLoaded(t.st.story_run, Err("broken".into())));
+        assert_eq!(t.st.open_error.as_deref(), Some("broken"));
+        let _ = t.st.update(Msg::OpenStory(t.ids[0]));
+        assert_eq!(t.st.open_error, None);
+    }
+
+    /// iced keeps a widget's scroll position by its place among its siblings.
+    #[test]
+    fn an_error_does_not_move_the_grid_among_its_siblings() {
+        let mut t = test();
+        let places = |t: &Test| t.st.view().as_widget().children().len();
+        let without = places(&t);
+        t.st.error = Some("broken".into());
+        assert_eq!(places(&t), without);
+        t.st.shown.as_mut().unwrap().has_categories = false;
+        assert_eq!(places(&t), without, "nor does the hint about categories");
+    }
+
+    #[test]
+    fn later_does_not_stop_just_short_of_today() {
+        let mut t = test();
+        // A week back, and then midnight passed.
+        t.st.last = shift(PeriodKind::Week, today().yesterday().unwrap(), -1).ok();
+        t.act(Msg::Kind(PeriodKind::Week));
+        t.act(Msg::Shift(1));
+        assert_eq!(t.st.last, None);
+        t.act(Msg::Shift(-1));
+        assert!(t.st.last.is_some());
     }
 
     #[test]

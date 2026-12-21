@@ -61,7 +61,11 @@ impl State {
             (None, Some(s)) => self.view_selected(shown, s),
             (None, None) => view_nothing_selected(shown),
         };
-        let error = self.list_error.as_ref().map(|e| text(e).size(SIZE_SMALL).style(style::danger));
+        let error = self
+            .list_error
+            .as_ref()
+            .or(self.open_error.as_ref())
+            .map(|e| text(e).size(SIZE_SMALL).style(style::danger));
         let col = column![].push(error).push(content).spacing(SPACE[1]).padding(SPACE[2]).width(Fill);
         scrollable(col)
             .id(PANEL_ID)
@@ -78,7 +82,9 @@ impl State {
             return col.push(entries(shown.grid.events.iter().filter(|e| e.slots.contains(&s.slot)).map(event))).into();
         }
         col = col.push(style::quiet_button(None, "Show in reading list", style::quiet, Some(Msg::ShowInReader)));
-        let Some(list) = &self.list else { return col.push(style::note("Loading…")).into() };
+        let Some(list) = &self.list else {
+            return col.push(self.waiting().then(|| style::note("Loading…"))).into();
+        };
         if list.total > u64::from(SQUARE_LIMIT) {
             col = col.push(style::note(format!("Showing the newest {SQUARE_LIMIT} of {}", list.total)));
         }

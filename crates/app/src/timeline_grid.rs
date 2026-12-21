@@ -7,7 +7,7 @@ use iced::alignment::Vertical;
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::text::Alignment;
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Point, Rectangle, Renderer, Size, Theme, window};
 use juttusihti_core::timeline::{GridEvent, GridRow, TimelineGrid, TimelineRow};
 use juttusihti_core::timeline_period::{Period, PeriodKind};
 
@@ -185,6 +185,8 @@ pub struct Grid<'a> {
     pub slots: usize,
     pub open: &'a HashSet<TimelineRow>,
     pub selected: Option<(Mark, usize)>,
+    /// What the tooltip names.
+    pub hover: Option<Hover>,
     pub cache: &'a Cache,
 }
 
@@ -231,25 +233,22 @@ impl Grid<'_> {
 }
 
 impl canvas::Program<Msg> for Grid<'_> {
-    /// What the pointer was last over.
-    type State = Option<Hover>;
+    type State = ();
 
     fn update(
         &self,
-        last: &mut Option<Hover>,
+        _: &mut (),
         event: &canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Msg>> {
         let over = cursor.position_in(bounds).and_then(|p| self.over(p, bounds.width));
         match event {
-            canvas::Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
+            // Also on a redraw: scrolling and loading change what is under a pointer that stays put.
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+            | canvas::Event::Window(window::Event::RedrawRequested(_)) => {
                 let hover = over.map(|(h, _)| h);
-                if hover == *last {
-                    return None;
-                }
-                *last = hover;
-                Some(canvas::Action::publish(Msg::Hover(hover)))
+                (hover != self.hover).then(|| canvas::Action::publish(Msg::Hover(hover)))
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => match over? {
                 (Hover::Name(row), true) => Some(canvas::Action::publish(Msg::ToggleGroup(row)).and_capture()),
@@ -260,14 +259,7 @@ impl canvas::Program<Msg> for Grid<'_> {
         }
     }
 
-    fn draw(
-        &self,
-        _: &Option<Hover>,
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<Geometry> {
+    fn draw(&self, _: &(), renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
             let t = tokens(theme);
             let w = slot_width(bounds.width, self.slots);
@@ -309,7 +301,7 @@ impl canvas::Program<Msg> for Grid<'_> {
         vec![geometry]
     }
 
-    fn mouse_interaction(&self, _: &Option<Hover>, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+    fn mouse_interaction(&self, _: &(), bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
         match cursor.position_in(bounds).and_then(|p| self.over(p, bounds.width)) {
             Some((_, true)) => mouse::Interaction::Pointer,
             _ => mouse::Interaction::default(),
@@ -386,6 +378,29 @@ mod tests {
         assert_eq!(at(NAME_WIDTH + 195.0, 2.0 * LINE_HEIGHT + 5.0), Some(Hit::Square(2, 1)));
         assert_eq!(at(10.0, 3.0 * LINE_HEIGHT + 1.0), None);
         assert_eq!(at(width - 2.0, 5.0), None);
+    }
+
+    #[test]
+    fn the_tooltip_follows_what_is_under_the_pointer() {
+        let (grid, open, cache) = (grid(), HashSet::new(), Cache::new());
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(NAME_WIDTH + 200.0 + RIGHT, 3.0 * LINE_HEIGHT));
+        let told = |hover, event: canvas::Event, y: f32| {
+            let g = Grid { grid: &grid, slots: 2, open: &open, selected: None, hover, cache: &cache };
+            let cursor = mouse::Cursor::Available(Point::new(NAME_WIDTH + 5.0, y));
+            let action = canvas::Program::update(&g, &mut Default::default(), &event, bounds, cursor);
+            match action.and_then(|a| a.into_inner().0) {
+                Some(Msg::Hover(h)) => Some(h),
+                _ => None,
+            }
+        };
+        let redraw = || canvas::Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        let square = |row| Some(Hover::Square(Mark::Row(row), 0));
+        let (first, second) = (square(TimelineRow::All), square(TimelineRow::Group(1)));
+        assert_eq!(told(first, redraw(), LINE_HEIGHT + 5.0), Some(second), "scrolled under a still pointer");
+        assert_eq!(told(None, redraw(), 5.0), Some(first), "loaded again under a still pointer");
+        assert_eq!(told(first, redraw(), 5.0), None, "nothing new to say, or it would redraw for ever");
+        let moved = canvas::Event::Mouse(mouse::Event::CursorMoved { position: Point::ORIGIN });
+        assert_eq!(told(first, moved, 9_999.0), Some(None));
     }
 
     #[test]

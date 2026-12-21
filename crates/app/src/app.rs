@@ -1547,6 +1547,10 @@ impl App {
                 self.update(Message::ShowScreen(Screen::Organise))
             }
             Message::Timeline(crate::timeline_view::Msg::ShowList(name, ids)) => {
+                // A late answer must not pull the user back from another screen.
+                if self.screen != Screen::Timeline {
+                    return Task::none();
+                }
                 self.show_fixed_list(FixedList { name: ListName::Square(name), ids })
             }
             Message::Timeline(msg) => self.timeline.update(msg).map(Message::Timeline),
@@ -3091,6 +3095,17 @@ mod tests {
         assert_eq!(loads(Screen::Timeline, 2), 0, "a feed is still on its way");
         assert_eq!(loads(Screen::Timeline, 1), 1);
         assert_eq!(loads(Screen::Reader, 1), 0);
+    }
+
+    #[test]
+    fn a_late_square_does_not_leave_another_screen() {
+        let (mut app, a, _) = app_with_articles();
+        app.screen = Screen::Settings;
+        app.search_terms = vec!["vaalit".into()];
+        let square = crate::timeline_view::Msg::ShowList("Politics".into(), vec![a]);
+        let _ = app.update(Message::Timeline(square));
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(app.fixed_list.is_none() && app.search_terms == ["vaalit"]);
     }
 
     #[test]

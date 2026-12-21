@@ -483,7 +483,8 @@ week or month buckets, and export any report as CSV.
     beside the grid when no square is selected.
   - Articles are placed by publication time, or by the time they were fetched when the feed gives
     no date. Articles in a hidden category are left out, also when they are in another category
-    too, so a category can show fewer articles here than in the reading list.
+    too, so a category can show fewer articles here than in the reading list. Articles that
+    **Hide dismissed** leaves out of the reading list still count here.
 - **Map** shows places from articles. Map tiles stay off until you turn them on, because the
   area you view is then sent to the tile server; without them a coordinate grid is shown.
   Places named by AI have no coordinates of their own, so Juttusihti can look them up; see
