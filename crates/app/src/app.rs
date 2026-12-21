@@ -580,7 +580,7 @@ pub struct App {
     status: Option<String>,
     /// Whether the status line reports an error (drawn in the danger colour).
     status_error: bool,
-    /// Session of an AI run whose result line is the status, for its "Review" button.
+    /// Session of an AI run whose result line is the status, for its "Check AI findings" button.
     status_review: Option<i64>,
     label_input: String,
     feed_edit: Option<FeedEdit>,
@@ -1486,6 +1486,7 @@ impl App {
                 self.screen = Screen::Reader;
                 self.update(Message::Open(id))
             }
+            Message::Review(crate::review::Msg::OpenScreen(screen)) => self.update(Message::ShowScreen(screen)),
             Message::Review(msg) => self.review.update(msg).map(Message::Review),
             Message::Graph(crate::graph_view::Msg::OpenArticle(id))
             | Message::Timeline(crate::timeline_view::Msg::OpenArticle(id))
@@ -1959,7 +1960,7 @@ impl App {
             if let Some(id) = self.status_review {
                 line = line.push(style::quiet_button(
                     None,
-                    "Review",
+                    "Check AI findings",
                     style::quiet,
                     Some(Message::Quick(crate::quick::Msg::Review(id))),
                 ));
@@ -3661,6 +3662,16 @@ mod tests {
         assert_eq!(app.status_review, Some(7));
         let _ = app.update(Message::DismissStatus);
         assert_eq!((app.status.as_deref(), app.status_review), (None, None));
+    }
+
+    #[test]
+    fn check_ai_findings_links_to_the_other_screens() {
+        let (mut app, _) = app_with_feed();
+        for screen in [Screen::Labels, Screen::Organise, Screen::Map] {
+            let _ = app.update(Message::ShowScreen(Screen::Review));
+            let _ = app.update(Message::Review(crate::review::Msg::OpenScreen(screen)));
+            assert_eq!(app.screen, screen);
+        }
     }
 
     #[test]

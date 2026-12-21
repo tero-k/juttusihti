@@ -1,22 +1,44 @@
-//! Review screen: confirm or reject what an analysis session suggested.
+//! Check AI findings: an optional look at the names, linked stories and
+//! clickbait an analysis run noted, to put right what is wrong.
 
-use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text};
-use iced::{Center, Element, Fill, Length, Task as Cmd};
+use std::collections::HashSet;
+
+use iced::widget::{Column, Space, button, column, container, pick_list, row, scrollable, text};
+use iced::{Center, Element, Fill, Task as Cmd};
 use juttusihti_core::analysis::SessionSummary;
-use juttusihti_core::review::{MentionRow, RelationshipRow, RelevanceRow, ReviewCounts, ReviewKind, ReviewTarget};
-use juttusihti_core::{ArticleId, RelationshipKind, Status};
+use juttusihti_core::review::{
+    MentionRow, NameRow, RelationshipRow, RelevanceRow, ReviewCounts, ReviewKind, ReviewTarget, ReviewUndo,
+};
+use juttusihti_core::{ArticleId, EntityKind, RelationshipKind, Status};
 
+use crate::app::Screen;
 use crate::db::Db;
-use crate::icons::Icon;
+use crate::icons::{Icon, icon};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
+/// Rows shown per list; counts and the "Mark all" buttons cover everything.
 const LIMIT: u32 = 300;
+
+/// Width of the explanation at the top before it wraps.
+const TEXT_WIDTH: f32 = 820.0;
+
+const INTRO: &str = "Optional. When you run an analysis, the AI notes who and what your articles mention, which \
+    stories belong together, and which look like clickbait or repeats. The app uses these notes either way. Look \
+    here when something seems wrong.";
+const ABOUT_CLICKBAIT: &str = "Mark one Correct and the reading list can leave that article out with \u{201c}Hide \
+    dismissed\u{201d}. Wrong takes it out of the reports. Articles are never deleted.";
+const ABOUT_NAMES: &str = "People, organisations, places and topics the AI found. They are on the relationship map \
+    already. Wrong removes the name from those articles, there and in the reports. Pins on the Map are not affected.";
+const ABOUT_LINKS: &str = "Articles the AI thinks belong together. They are already joined on the timeline and the \
+    relationship map. Wrong separates them; Correct turns the dashed line solid.";
+const ABOUT_SUMMARY: &str = "Written by the AI from the articles in this run. Nothing to decide; check the cited \
+    articles before relying on a point.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Entities,
-    Relationships,
-    Relevance,
+    Clickbait,
+    Names,
+    Links,
     Summary,
 }
 
@@ -63,7 +85,7 @@ pub fn kind_label(k: RelationshipKind) -> &'static str {
 #[derive(Debug, Clone, Default)]
 pub struct Data {
     counts: ReviewCounts,
-    mentions: Vec<MentionRow>,
+    names: Vec<NameRow>,
     relationships: Vec<RelationshipRow>,
     relevance: Vec<RelevanceRow>,
     summary: Option<SummaryView>,
@@ -83,12 +105,15 @@ pub enum Msg {
     Tab(Tab),
     ShowAll(bool),
     Loaded(Result<Box<Data>, String>),
-    Mention(i64, Status),
-    Relationship(i64, Status),
+    Decide(ReviewTarget, Status),
     Retype(i64, KindChoice),
-    Relevance(i64, Status),
-    Bulk(ReviewKind, Status),
-    Done(Result<(), String>),
+    /// A decision was saved: what to say about it and how to take it back.
+    Decided(Result<(String, ReviewUndo), String>),
+    Undo,
+    /// Open or close a name's articles.
+    Expand(i64),
+    /// Handled by the app: labels, categories and places are checked there.
+    OpenScreen(Screen),
     /// Handled by the app: show the article in the reader.
     OpenArticle(ArticleId),
 }
@@ -98,8 +123,13 @@ pub struct State {
     sessions: Vec<SessionSummary>,
     session: Option<i64>,
     tab: Tab,
+    /// The next load picks the tab: a run was just opened or chosen.
+    pick_tab: bool,
     show_all: bool,
     data: Data,
+    expanded: HashSet<i64>,
+    /// The latest decision; an empty undo means it cannot be taken back.
+    done: Option<(String, ReviewUndo)>,
     error: Option<String>,
 }
 
@@ -109,9 +139,12 @@ impl State {
             db,
             sessions: Vec::new(),
             session: None,
-            tab: Tab::Entities,
+            tab: Tab::Clickbait,
+            pick_tab: true,
             show_all: false,
             data: Data::default(),
+            expanded: HashSet::new(),
+            done: None,
             error: None,
         }
     }
@@ -124,8 +157,15 @@ impl State {
 
     /// Opens a session's review directly (e.g. after a run finishes).
     pub fn open(&mut self, session: i64) -> Cmd<Msg> {
-        self.session = Some(session);
+        self.show_run(session);
         self.load()
+    }
+
+    fn show_run(&mut self, session: i64) {
+        self.session = Some(session);
+        self.pick_tab = true;
+        self.expanded.clear();
+        self.done = None;
     }
 
     fn reload(&self) -> Cmd<Msg> {
@@ -175,7 +215,7 @@ impl State {
                     };
                     Ok(Box::new(Data {
                         counts: s.review_counts(id)?,
-                        mentions: s.session_names(id, pending, LIMIT)?.into_iter().flat_map(|n| n.mentions).collect(),
+                        names: s.session_names(id, pending, LIMIT)?,
                         relationships: s.session_relationships(id, pending, LIMIT)?,
                         relevance: s.session_relevance(id, pending, LIMIT)?,
                         summary,
@@ -187,12 +227,44 @@ impl State {
         )
     }
 
+    /// Saves a decision; `text` is what the screen says once it is done.
     fn act(
         &self,
-        f: impl FnOnce(&mut juttusihti_core::store::Store) -> juttusihti_core::Result<()> + Send + 'static,
+        text: String,
+        f: impl FnOnce(&mut juttusihti_core::store::Store) -> juttusihti_core::Result<ReviewUndo> + Send + 'static,
     ) -> Cmd<Msg> {
         let db = self.db.clone();
-        Cmd::perform(async move { db.call(f).await }, Msg::Done)
+        Cmd::perform(async move { db.call(f).await.map(|undo| (text, undo)) }, Msg::Decided)
+    }
+
+    /// The line shown after a decision on `target`.
+    fn describe(&self, target: ReviewTarget, status: Status) -> String {
+        let c = self.data.counts;
+        match target {
+            ReviewTarget::Mention(id) => {
+                let name = self.data.names.iter().find(|n| n.mentions.iter().any(|m| m.mention_id == id));
+                done_text(name.map_or("Name", |n| &n.name), status, 1)
+            }
+            ReviewTarget::Name { entity, .. } => {
+                let name = self.data.names.iter().find(|n| n.entity_id == entity);
+                let articles: HashSet<ArticleId> = name
+                    .into_iter()
+                    .flat_map(|n| &n.mentions)
+                    .filter(|m| m.status == Status::Suggested)
+                    .map(|m| m.article_id)
+                    .collect();
+                done_text(name.map_or("Name", |n| &n.name), status, articles.len() as u64)
+            }
+            ReviewTarget::Relationship(_) => format!("Link marked {}.", verdict(status)),
+            ReviewTarget::Relevance(_) => format!("Article marked {}.", verdict(status)),
+            ReviewTarget::All { kind: ReviewKind::Entities, .. } => counted(c.entities, "name", status),
+            ReviewTarget::All { kind: ReviewKind::Relationships, .. } => counted(c.relationships, "link", status),
+            ReviewTarget::All { kind: ReviewKind::Relevance, .. } => counted(c.relevance, "article", status),
+        }
+    }
+
+    fn can_undo(&self) -> bool {
+        self.done.as_ref().is_some_and(|(_, undo)| !undo.is_empty())
     }
 
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
@@ -202,38 +274,60 @@ impl State {
                 if self.session.is_none()
                     && let Some(first) = self.sessions.iter().find(|s| s.status.as_str() != "draft")
                 {
-                    self.session = Some(first.id);
+                    let id = first.id;
+                    self.show_run(id);
                     return self.reload();
                 }
             }
-            Msg::SessionsLoaded(Err(e)) | Msg::Loaded(Err(e)) | Msg::Done(Err(e)) => self.error = Some(e),
+            Msg::SessionsLoaded(Err(e)) | Msg::Loaded(Err(e)) | Msg::Decided(Err(e)) => self.error = Some(e),
             Msg::Select(SessionChoice(id, _)) => {
-                self.session = Some(id);
+                self.show_run(id);
                 return self.reload();
             }
-            Msg::Tab(t) => self.tab = t,
+            Msg::Tab(t) => {
+                self.tab = t;
+                self.pick_tab = false;
+            }
             Msg::ShowAll(on) => {
                 self.show_all = on;
                 return self.reload();
             }
             Msg::Loaded(Ok(d)) => {
                 self.data = *d;
+                if std::mem::take(&mut self.pick_tab) {
+                    self.tab = first_tab(self.data.counts);
+                }
                 self.error = None;
             }
-            Msg::Mention(id, st) => return self.act(move |s| s.decide_review(ReviewTarget::Mention(id), st).map(drop)),
-            Msg::Relationship(id, st) => {
-                return self.act(move |s| s.decide_review(ReviewTarget::Relationship(id), st).map(drop));
+            Msg::Decide(target, status) => {
+                return self.act(self.describe(target, status), move |s| s.decide_review(target, status));
             }
-            Msg::Retype(id, KindChoice(k)) => return self.act(move |s| s.retype_relationship(id, k).map(drop)),
-            Msg::Relevance(id, st) => {
-                return self.act(move |s| s.decide_review(ReviewTarget::Relevance(id), st).map(drop));
+            Msg::Retype(id, KindChoice(k)) => {
+                return self.act("Link type changed.".into(), move |s| s.retype_relationship(id, k));
             }
-            Msg::Bulk(kind, st) => {
-                let Some(session) = self.session else { return Cmd::none() };
-                return self.act(move |s| s.decide_review(ReviewTarget::All { session, kind }, st).map(drop));
+            Msg::Decided(Ok(done)) => {
+                self.done = Some(done);
+                return self.reload();
             }
-            Msg::Done(Ok(())) => return self.reload(),
-            Msg::OpenArticle(_) => {}
+            Msg::Undo => {
+                let Some((_, undo)) = self.done.take() else { return Cmd::none() };
+                let db = self.db.clone();
+                return Cmd::perform(
+                    async move {
+                        let restored = db.call(move |s| s.undo_review(&undo)).await?;
+                        let text =
+                            if restored == 0 { "Nothing to undo: it was changed again since." } else { "Undone." };
+                        Ok((text.to_string(), ReviewUndo::default()))
+                    },
+                    Msg::Decided,
+                );
+            }
+            Msg::Expand(id) => {
+                if !self.expanded.remove(&id) {
+                    self.expanded.insert(id);
+                }
+            }
+            Msg::OpenArticle(_) | Msg::OpenScreen(_) => {}
         }
         Cmd::none()
     }
@@ -249,27 +343,36 @@ impl State {
         let selected = choices.iter().find(|c| Some(c.0) == self.session).cloned();
         let c = self.data.counts;
         let tabs = [
-            (Tab::Entities, format!("Entities ({})", c.entities)),
-            (Tab::Relationships, format!("Relationships ({})", c.relationships)),
-            (Tab::Relevance, format!("Relevance ({})", c.relevance)),
-            (Tab::Summary, if c.has_summary { "Summary".into() } else { "Summary (none)".into() }),
+            (Tab::Clickbait, format!("Clickbait & repeats ({})", c.relevance)),
+            (Tab::Names, format!("Names ({})", c.entities)),
+            (Tab::Links, format!("Linked stories ({})", c.relationships)),
+            (Tab::Summary, "Summary".into()),
         ];
+        let elsewhere =
+            |label: &'static str, screen| style::quiet_button(None, label, style::quiet, Some(Msg::OpenScreen(screen)));
         let header = column![
             column![
-                style::title("Review AI suggestions"),
-                style::intro(
-                    "Nothing here is treated as fact until you confirm it.",
-                    "Nothing here is treated as fact until you confirm it. Rejected items stay recorded but hidden.",
-                ),
+                style::title("Check AI findings"),
+                style::note(INTRO).size(SIZE_BODY).width(Fill),
+                row![
+                    style::note("Labels, categories and map places are checked on their own screens:"),
+                    elsewhere("Labels", Screen::Labels),
+                    elsewhere("Categories", Screen::Organise),
+                    elsewhere("Map", Screen::Map),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center)
+                .wrap(),
             ]
-            .spacing(SPACE[1]),
+            .spacing(SPACE[1])
+            .max_width(TEXT_WIDTH),
             row![
                 pick_list(choices, selected, Msg::Select)
                     .style(style::pick_list)
                     .menu_style(style::menu)
-                    .placeholder("Choose a session")
+                    .placeholder("Choose a run")
                     .text_size(SIZE_BODY),
-                style::check(self.show_all, "Show decided items").on_toggle(Msg::ShowAll),
+                style::check(self.show_all, "Show checked items").on_toggle(Msg::ShowAll),
             ]
             .spacing(SPACE[2])
             .align_y(Center),
@@ -278,45 +381,117 @@ impl State {
         .spacing(SPACE[3]);
 
         let body: Element<'_, Msg> = if self.session.is_none() {
-            style::note("Run an analysis first; its suggestions appear here.").into()
+            style::note("Nothing here yet. Run an analysis and its findings appear here.").into()
         } else {
             match self.tab {
-                Tab::Entities => self.view_entities(),
-                Tab::Relationships => self.view_relationships(),
-                Tab::Relevance => self.view_relevance(),
+                Tab::Clickbait => self.view_clickbait(),
+                Tab::Names => self.view_names(),
+                Tab::Links => self.view_links(),
                 Tab::Summary => self.view_summary(),
             }
         };
-        let mut col = column![header, body].spacing(SPACE[4]).padding(SPACE[4]);
-        if let Some(e) = &self.error {
-            col = col.push(text(e).size(SIZE_SMALL).style(style::danger));
+        let page = scrollable(column![header, body].spacing(SPACE[4]).padding(SPACE[4])).height(Fill);
+        // Below the list, so that it is in sight wherever the list is scrolled to.
+        let mut bar = column![];
+        if let Some((done, _)) = &self.done {
+            let mut line = row![text(done).size(SIZE_SMALL).style(style::body)].spacing(SPACE[2]).align_y(Center);
+            if self.can_undo() {
+                line = line.push(style::quiet_button(None, "Undo", style::quiet, Some(Msg::Undo)));
+            }
+            bar = bar.push(line);
         }
-        scrollable(col).height(Fill).into()
+        if let Some(e) = &self.error {
+            bar = bar.push(text(e).size(SIZE_SMALL).style(style::danger));
+        }
+        let mut layout = column![page].height(Fill);
+        if self.done.is_some() || self.error.is_some() {
+            layout = layout.push(container(bar.spacing(SPACE[1])).padding([SPACE[1], SPACE[4]]));
+        }
+        layout.into()
     }
 
-    fn view_entities(&self) -> Element<'_, Msg> {
-        let mut col = column![bulk(ReviewKind::Entities, self.data.counts.entities)].spacing(SPACE[1]);
-        for m in &self.data.mentions {
-            col = col.push(item_row(
-                column![
-                    text(format!("{} · {} · {}", m.entity_name, m.kind.as_str(), m.role.replace('_', " ")))
-                        .size(SIZE_BODY),
+    /// A tab's explanation, its bulk buttons and a note when the list is cut short.
+    fn list_head<'a>(&self, about: &'a str, kind: ReviewKind, unchecked: u64, shown: usize) -> Column<'a, Msg> {
+        let all = ReviewTarget::All { session: self.session.unwrap_or_default(), kind };
+        let button = |label: &'static str, look, status| {
+            style::quiet_button(None, label, look, (unchecked > 0).then_some(Msg::Decide(all, status)))
+        };
+        let mut head = column![
+            style::note(about).width(Fill),
+            row![
+                style::note(format!("{unchecked} not checked")).width(Fill),
+                button("Mark all correct", style::quiet, Status::Confirmed),
+                button("Mark all wrong", style::quiet_danger, Status::Rejected),
+            ]
+            .spacing(SPACE[1])
+            .align_y(Center),
+        ]
+        .spacing(SPACE[1]);
+        if shown >= LIMIT as usize {
+            head = head.push(style::note(format!("Showing the first {LIMIT}. The buttons above cover all of them.")));
+        }
+        if shown == 0 {
+            head = head.push(style::note(if self.show_all { "Nothing here." } else { "Nothing left to check here." }));
+        }
+        head
+    }
+
+    fn view_names(&self) -> Element<'_, Msg> {
+        let names = &self.data.names;
+        let mut col = self.list_head(ABOUT_NAMES, ReviewKind::Entities, self.data.counts.entities, names.len());
+        for n in names {
+            col = col.push(self.view_name(n));
+        }
+        col.into()
+    }
+
+    /// One name with its articles folded under it.
+    fn view_name<'a>(&'a self, n: &'a NameRow) -> Element<'a, Msg> {
+        let open = self.expanded.contains(&n.entity_id);
+        let target = ReviewTarget::Name { session: self.session.unwrap_or_default(), entity: n.entity_id };
+        let title = button(
+            row![
+                icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).size(SIZE_SMALL),
+                text(&n.name).size(SIZE_BODY),
+                style::note(format!("{} · {}", entity_label(n.kind), plural(n.articles, "article"))),
+            ]
+            .spacing(SPACE[1])
+            .align_y(Center),
+        )
+        .style(style::row)
+        .padding(0)
+        .on_press(Msg::Expand(n.entity_id));
+        let decision: Element<'_, Msg> =
+            if n.unchecked > 0 { decide_buttons(target) } else { style::note(name_state(n)).into() };
+        let mut card =
+            column![row![container(title).width(Fill), decision].spacing(SPACE[2]).align_y(Center)].spacing(SPACE[1]);
+        if open {
+            for m in &n.mentions {
+                let about = column![
                     article_link(m.article_id, &m.article_title),
+                    style::note(m.role.replace('_', " ")),
                     evidence(m.evidence.as_deref()),
                 ]
-                .spacing(2)
-                .into(),
-                m.status,
-                Msg::Mention(m.mention_id, Status::Confirmed),
-                Msg::Mention(m.mention_id, Status::Rejected),
-            ));
+                .spacing(2);
+                card = card.push(
+                    row![
+                        Space::new().width(SPACE[2]),
+                        container(about).width(Fill),
+                        decision_for(ReviewTarget::Mention(m.mention_id), m.status),
+                    ]
+                    .spacing(SPACE[1])
+                    .align_y(Center),
+                );
+            }
         }
-        empty_hint(col, self.data.mentions.is_empty())
+        container(card).padding(SPACE[1]).width(Fill).style(style::card).into()
     }
 
-    fn view_relationships(&self) -> Element<'_, Msg> {
-        let mut col = column![bulk(ReviewKind::Relationships, self.data.counts.relationships)].spacing(SPACE[1]);
-        for r in &self.data.relationships {
+    fn view_links(&self) -> Element<'_, Msg> {
+        let rows = &self.data.relationships;
+        let mut col =
+            self.list_head(ABOUT_LINKS, ReviewKind::Relationships, self.data.counts.relationships, rows.len());
+        for r in rows {
             let conf = r.confidence.map(|c| format!(" · model confidence {:.0}%", c * 100.0)).unwrap_or_default();
             col = col.push(item_row(
                 column![
@@ -335,24 +510,17 @@ impl State {
                 ]
                 .spacing(2)
                 .into(),
+                ReviewTarget::Relationship(r.id),
                 r.status,
-                Msg::Relationship(r.id, Status::Confirmed),
-                Msg::Relationship(r.id, Status::Rejected),
             ));
         }
-        empty_hint(col, self.data.relationships.is_empty())
+        col.into()
     }
 
-    fn view_relevance(&self) -> Element<'_, Msg> {
-        let mut col = column![
-            bulk(ReviewKind::Relevance, self.data.counts.relevance),
-            style::note(
-                "Confirmed unrelated, duplicate, low-information or clickbait articles can be hidden in the reader; \
-                 they are never deleted."
-            ),
-        ]
-        .spacing(SPACE[1]);
-        for r in &self.data.relevance {
+    fn view_clickbait(&self) -> Element<'_, Msg> {
+        let rows = &self.data.relevance;
+        let mut col = self.list_head(ABOUT_CLICKBAIT, ReviewKind::Relevance, self.data.counts.relevance, rows.len());
+        for r in rows {
             col = col.push(item_row(
                 column![
                     text(r.class.replace('_', " ")).size(SIZE_BODY),
@@ -361,20 +529,19 @@ impl State {
                 ]
                 .spacing(2)
                 .into(),
+                ReviewTarget::Relevance(r.id),
                 r.status,
-                Msg::Relevance(r.id, Status::Confirmed),
-                Msg::Relevance(r.id, Status::Rejected),
             ));
         }
-        empty_hint(col, self.data.relevance.is_empty())
+        col.into()
     }
 
     fn view_summary(&self) -> Element<'_, Msg> {
         let Some(s) = &self.data.summary else {
-            return style::note("This session has no summary.").into();
+            return style::note("This run has no summary.").into();
         };
         let mut col = column![
-            style::note("AI-generated summary. Check the cited articles before relying on any point."),
+            style::note(ABOUT_SUMMARY),
             text(&s.text).size(SIZE_BODY).line_height(1.6).style(style::body),
             style::heading("Key points"),
         ]
@@ -397,44 +564,89 @@ impl State {
     }
 }
 
-fn bulk<'a>(kind: ReviewKind, pending: u64) -> Element<'a, Msg> {
+/// The tab a run opens on: the first with something unchecked.
+fn first_tab(c: ReviewCounts) -> Tab {
+    if c.relevance > 0 {
+        Tab::Clickbait
+    } else if c.entities > 0 {
+        Tab::Names
+    } else if c.relationships > 0 {
+        Tab::Links
+    } else if c.has_summary {
+        Tab::Summary
+    } else {
+        Tab::Clickbait
+    }
+}
+
+fn plural(n: u64, noun: &str) -> String {
+    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+}
+
+fn verdict(status: Status) -> &'static str {
+    match status {
+        Status::Suggested => "not checked",
+        Status::Confirmed => "correct",
+        Status::Rejected => "wrong",
+    }
+}
+
+/// "Venäjä marked wrong in 8 articles."
+fn done_text(what: &str, status: Status, articles: u64) -> String {
+    format!("{what} marked {} in {}.", verdict(status), plural(articles, "article"))
+}
+
+/// "241 names marked correct."
+fn counted(n: u64, noun: &str, status: Status) -> String {
+    format!("{} marked {}.", plural(n, noun), verdict(status))
+}
+
+fn entity_label(k: EntityKind) -> &'static str {
+    match k {
+        EntityKind::Person => "person",
+        EntityKind::Organization => "organisation",
+        EntityKind::Place => "place",
+        EntityKind::Concept => "topic",
+        EntityKind::Other => "other",
+    }
+}
+
+/// How a name with nothing left to check was decided.
+fn name_state(n: &NameRow) -> &'static str {
+    let is = |st| n.mentions.iter().all(|m: &MentionRow| m.status == st);
+    if is(Status::Confirmed) {
+        "Correct"
+    } else if is(Status::Rejected) {
+        "Wrong"
+    } else {
+        "Mixed"
+    }
+}
+
+fn decide_buttons<'a>(target: ReviewTarget) -> Element<'a, Msg> {
     row![
-        style::note(format!("{pending} pending")).width(Length::Fill),
-        style::main_button("Confirm all pending", (pending > 0).then_some(Msg::Bulk(kind, Status::Confirmed))),
-        style::quiet_button(
-            None,
-            "Reject all pending",
-            style::quiet_danger,
-            (pending > 0).then_some(Msg::Bulk(kind, Status::Rejected))
-        ),
+        style::quiet_button(Some(Icon::Check), "Correct", style::quiet, Some(Msg::Decide(target, Status::Confirmed))),
+        style::quiet_button(Some(Icon::Close), "Wrong", style::quiet, Some(Msg::Decide(target, Status::Rejected))),
     ]
     .spacing(SPACE[1])
-    .align_y(Center)
     .into()
 }
 
-fn item_row<'a>(content: Element<'a, Msg>, status: Status, yes: Msg, no: Msg) -> Element<'a, Msg> {
-    let decision: Element<'a, Msg> = match status {
-        Status::Suggested => row![
-            style::quiet_button(Some(Icon::Check), "Confirm", style::quiet, Some(yes)),
-            style::quiet_button(Some(Icon::Close), "Reject", style::quiet, Some(no)),
-        ]
-        .spacing(SPACE[1])
-        .into(),
-        Status::Confirmed => {
-            row![style::note("Confirmed"), style::quiet_button(None, "Reject", style::quiet, Some(no))]
-                .spacing(SPACE[1])
-                .align_y(Center)
-                .into()
-        }
-        Status::Rejected => {
-            row![style::note("Rejected"), style::quiet_button(None, "Confirm", style::quiet, Some(yes))]
-                .spacing(SPACE[1])
-                .align_y(Center)
-                .into()
-        }
+/// Both buttons for an unchecked item; the decision and the other choice for a checked one.
+fn decision_for<'a>(target: ReviewTarget, status: Status) -> Element<'a, Msg> {
+    let (now, other, change) = match status {
+        Status::Suggested => return decide_buttons(target),
+        Status::Confirmed => ("Correct", "Wrong", Status::Rejected),
+        Status::Rejected => ("Wrong", "Correct", Status::Confirmed),
     };
-    container(row![container(content).width(Fill), decision].spacing(SPACE[2]).align_y(Center))
+    row![style::note(now), style::quiet_button(None, other, style::quiet, Some(Msg::Decide(target, change)))]
+        .spacing(SPACE[1])
+        .align_y(Center)
+        .into()
+}
+
+fn item_row<'a>(content: Element<'a, Msg>, target: ReviewTarget, status: Status) -> Element<'a, Msg> {
+    container(row![container(content).width(Fill), decision_for(target, status)].spacing(SPACE[2]).align_y(Center))
         .padding(SPACE[1])
         .style(style::card)
         .into()
@@ -455,6 +667,199 @@ fn evidence<'a>(e: Option<&str>) -> Element<'a, Msg> {
     }
 }
 
-fn empty_hint(col: iced::widget::Column<'_, Msg>, empty: bool) -> Element<'_, Msg> {
-    if empty { col.push(style::note("Nothing to review here.")).into() } else { col.into() }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use juttusihti_core::store::Store;
+
+    fn state() -> State {
+        State::new(Db::new(Store::open_in_memory().unwrap()))
+    }
+
+    fn mention(id: i64, article: i64, status: Status) -> MentionRow {
+        MentionRow {
+            mention_id: id,
+            article_id: article,
+            article_title: format!("Juttu {article}"),
+            entity_id: 1,
+            entity_name: "Venäjä".into(),
+            kind: EntityKind::Place,
+            role: "event_location".into(),
+            evidence: Some("Venäjällä".into()),
+            status,
+        }
+    }
+
+    /// Venäjä in articles 1 (two roles) and 2 unchecked, and in 3 already wrong.
+    fn data() -> Data {
+        Data {
+            counts: ReviewCounts { entities: 1, relationships: 1, relevance: 0, has_summary: true },
+            names: vec![NameRow {
+                entity_id: 1,
+                name: "Venäjä".into(),
+                kind: EntityKind::Place,
+                articles: 3,
+                unchecked: 3,
+                mentions: vec![
+                    mention(1, 1, Status::Suggested),
+                    mention(2, 1, Status::Suggested),
+                    mention(3, 2, Status::Suggested),
+                    mention(4, 3, Status::Rejected),
+                ],
+            }],
+            relationships: vec![RelationshipRow {
+                id: 5,
+                source_id: 1,
+                source_title: "Juttu 1".into(),
+                target_id: 2,
+                target_title: "Juttu 2".into(),
+                kind: RelationshipKind::SameEvent,
+                evidence: None,
+                confidence: Some(0.9),
+                status: Status::Suggested,
+            }],
+            relevance: vec![RelevanceRow {
+                id: 6,
+                article_id: 1,
+                article_title: "Juttu 1".into(),
+                class: "clickbait".into(),
+                reason: None,
+                status: Status::Confirmed,
+            }],
+            summary: Some(SummaryView { text: "S".into(), points: vec![], open_questions: vec![] }),
+        }
+    }
+
+    fn loaded() -> State {
+        let mut s = state();
+        let _ = s.open(1);
+        let _ = s.update(Msg::Loaded(Ok(Box::new(data()))));
+        s
+    }
+
+    /// A real, non-empty undo.
+    fn undo() -> ReviewUndo {
+        let mut s = Store::open_in_memory().unwrap();
+        let f = s
+            .add_feed(&juttusihti_core::NewFeed {
+                url: "https://f.example/".into(),
+                title: "F".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let a = juttusihti_core::NewArticle {
+            guid: "1".into(),
+            url: None,
+            title: "T".into(),
+            summary: None,
+            content: None,
+            author: None,
+            published_at: Some(1),
+            terms: vec![],
+        };
+        s.ingest(f, &[a]).unwrap();
+        let article = s.conn().query_row("SELECT id FROM articles", [], |r| r.get(0)).unwrap();
+        s.record_relevance(article, None, "clickbait", None, juttusihti_core::Origin::Ai, None).unwrap();
+        let id = s.conn().query_row("SELECT id FROM article_relevance", [], |r| r.get(0)).unwrap();
+        s.decide_review(ReviewTarget::Relevance(id), Status::Confirmed).unwrap()
+    }
+
+    #[test]
+    fn the_first_tab_with_something_unchecked_opens() {
+        let c = |relevance, entities, relationships, has_summary| ReviewCounts {
+            relevance,
+            entities,
+            relationships,
+            has_summary,
+        };
+        assert_eq!(first_tab(c(1, 1, 1, true)), Tab::Clickbait);
+        assert_eq!(first_tab(c(0, 1, 1, true)), Tab::Names);
+        assert_eq!(first_tab(c(0, 0, 1, true)), Tab::Links);
+        assert_eq!(first_tab(c(0, 0, 0, true)), Tab::Summary);
+        assert_eq!(first_tab(c(0, 0, 0, false)), Tab::Clickbait);
+    }
+
+    #[test]
+    fn the_tab_is_picked_for_a_new_run_only() {
+        let mut s = loaded();
+        assert_eq!(s.tab, Tab::Names);
+        // The last name was just decided: the reload must not move the user away.
+        let left = ReviewCounts { entities: 0, ..data().counts };
+        let _ = s.update(Msg::Loaded(Ok(Box::new(Data { counts: left, ..data() }))));
+        assert_eq!(s.tab, Tab::Names);
+        let _ = s.update(Msg::Select(SessionChoice(2, "#2".into())));
+        let _ = s.update(Msg::Loaded(Ok(Box::new(Data { counts: left, ..data() }))));
+        assert_eq!(s.tab, Tab::Links);
+    }
+
+    #[test]
+    fn done_lines_say_what_changed() {
+        assert_eq!(done_text("Venäjä", Status::Rejected, 8), "Venäjä marked wrong in 8 articles.");
+        assert_eq!(done_text("Venäjä", Status::Confirmed, 1), "Venäjä marked correct in 1 article.");
+        let s = loaded();
+        let say = |t, st| s.describe(t, st);
+        let all = |kind| ReviewTarget::All { session: 1, kind };
+        assert_eq!(
+            say(ReviewTarget::Name { session: 1, entity: 1 }, Status::Rejected),
+            "Venäjä marked wrong in 2 articles.",
+            "only articles with something unchecked change"
+        );
+        assert_eq!(say(ReviewTarget::Mention(1), Status::Confirmed), "Venäjä marked correct in 1 article.");
+        assert_eq!(say(ReviewTarget::Relationship(5), Status::Rejected), "Link marked wrong.");
+        assert_eq!(say(ReviewTarget::Relevance(6), Status::Confirmed), "Article marked correct.");
+        assert_eq!(say(all(ReviewKind::Entities), Status::Confirmed), "1 name marked correct.");
+        assert_eq!(counted(241, "name", Status::Confirmed), "241 names marked correct.");
+    }
+
+    #[test]
+    fn undo_is_offered_for_the_latest_decision_only() {
+        let mut s = loaded();
+        let _ = s.update(Msg::Decided(Ok(("Venäjä marked wrong in 2 articles.".into(), undo()))));
+        assert_eq!(s.done.as_ref().unwrap().0, "Venäjä marked wrong in 2 articles.");
+        assert!(s.can_undo());
+        // A failed decision changed nothing, so the previous one can still be undone.
+        let _ = s.update(Msg::Decided(Err("boom".into())));
+        assert!(s.can_undo() && s.error.as_deref() == Some("boom"));
+        let _ = s.update(Msg::Undo);
+        assert!(s.done.is_none());
+        let _ = s.update(Msg::Decided(Ok(("Undone.".into(), ReviewUndo::default()))));
+        assert!(s.done.is_some() && !s.can_undo(), "an undo cannot be undone");
+
+        let _ = s.update(Msg::Decided(Ok(("x".into(), undo()))));
+        let _ = s.update(Msg::Select(SessionChoice(2, "#2".into())));
+        assert!(s.done.is_none(), "another run has other rows");
+    }
+
+    #[test]
+    fn a_name_opens_and_closes() {
+        let mut s = loaded();
+        let _ = s.update(Msg::Expand(1));
+        assert!(s.expanded.contains(&1));
+        let _ = s.view();
+        let _ = s.update(Msg::Expand(1));
+        assert!(!s.expanded.contains(&1));
+    }
+
+    #[test]
+    fn a_fully_checked_name_says_how() {
+        let mut n = data().names.remove(0);
+        for m in &mut n.mentions {
+            m.status = Status::Rejected;
+        }
+        assert_eq!(name_state(&n), "Wrong");
+        n.mentions[0].status = Status::Confirmed;
+        assert_eq!(name_state(&n), "Mixed");
+        n.mentions.truncate(1);
+        assert_eq!(name_state(&n), "Correct");
+    }
+
+    #[test]
+    fn every_tab_draws_with_and_without_a_run() {
+        for mut s in [state(), loaded()] {
+            for tab in [Tab::Clickbait, Tab::Names, Tab::Links, Tab::Summary] {
+                let _ = s.update(Msg::Tab(tab));
+                let _ = s.view();
+            }
+        }
+    }
 }

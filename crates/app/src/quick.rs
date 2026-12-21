@@ -41,7 +41,7 @@ pub enum Msg {
     Close,
     /// Handled by the app: open the AI setup screen.
     OpenSetup,
-    /// Handled by the app: open the Review screen for a session.
+    /// Handled by the app: open Check AI findings for a session.
     Review(i64),
 }
 
@@ -397,7 +397,7 @@ impl State {
                 let mut line =
                     row![text(m).size(SIZE_SMALL).style(style::body).width(Fill)].spacing(SPACE[1]).align_y(Center);
                 if let Some(id) = session {
-                    line = line.push(quiet("Review", Msg::Review(*id)));
+                    line = line.push(quiet("Check AI findings", Msg::Review(*id)));
                 }
                 col = col.push(line);
             }

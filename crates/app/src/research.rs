@@ -1203,7 +1203,7 @@ impl State {
         }
         if !running_here && d.spent.calls > 0 {
             col =
-                col.push(style::quiet_button(None, "Review suggestions", style::quiet, Some(Msg::ReviewSession(d.id))));
+                col.push(style::quiet_button(None, "Check AI findings", style::quiet, Some(Msg::ReviewSession(d.id))));
         }
         let log = self.run.as_ref().filter(|r| r.session == d.id).map(|r| &r.log).unwrap_or(&self.last_log);
         for line in log.iter().rev().take(12) {
