@@ -71,35 +71,6 @@ fn graph_respects_hops_status_and_node_cap() {
 }
 
 #[test]
-fn timeline_clusters_and_keeps_dates_honest() {
-    let (s, ids) = seeded(5);
-    s.relate(ids[0], ids[2], RelationshipKind::FollowUp, Origin::User, None, None, None).unwrap();
-    s.relate(ids[2], ids[3], RelationshipKind::Related, Origin::Ai, None, None, None).unwrap();
-    let dated = s.create_event("Vaalit", None, Some(OCT1 + DAY), None, Origin::User).unwrap();
-    let undated = s.create_event("Neuvottelut", None, None, None, Origin::Ai).unwrap();
-    let outside = s.create_event("Old", None, Some(OCT1 - 100 * DAY), None, Origin::User).unwrap();
-    for e in [dated, undated, outside] {
-        s.link_event(ids[0], e, Origin::User, None).unwrap();
-    }
-    let q = SearchQuery { from: Some(OCT1 - DAY), to: Some(OCT1 + 365 * DAY), ..Default::default() };
-    let t = s.timeline(&q, 100).unwrap();
-    assert_eq!(t.articles.len(), 5);
-    assert!(t.articles.windows(2).all(|w| w[0].at <= w[1].at), "oldest first");
-    let cluster = |id| t.articles.iter().find(|a| a.id == id).unwrap().cluster;
-    assert_eq!(cluster(ids[0]), Some(ids[0]));
-    assert_eq!(cluster(ids[3]), Some(ids[0]), "transitive story cluster");
-    assert_eq!(cluster(ids[1]), None);
-    let undated_article = t.articles.iter().find(|a| a.id == ids[4]).unwrap();
-    assert!(!undated_article.dated, "fetch-time fallback is flagged");
-    assert_eq!(t.events.iter().map(|e| e.id).collect::<Vec<_>>(), vec![dated]);
-    assert_eq!(t.undated_events.len(), 2, "undated and out-of-range events are listed, not placed");
-
-    let t = s.timeline(&q, 3).unwrap();
-    assert!(t.truncated);
-    assert_eq!(t.articles.len(), 3);
-}
-
-#[test]
 fn layout_handles_the_node_cap_quickly() {
     let n = 150;
     let edges: Vec<(usize, usize)> = (0..n).flat_map(|i| [(i, (i + 1) % n), (i, (i * 7 + 3) % n)]).collect();

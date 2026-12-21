@@ -691,6 +691,8 @@ mod tests {
             ("providers.rs", include_str!("providers.rs")),
             ("settings.rs", include_str!("settings.rs")),
             ("timeline_view.rs", include_str!("timeline_view.rs")),
+            ("timeline_grid.rs", include_str!("timeline_grid.rs")),
+            ("timeline_panel.rs", include_str!("timeline_panel.rs")),
             ("graph_view.rs", include_str!("graph_view.rs")),
             ("map_view.rs", include_str!("map_view.rs")),
             ("quick.rs", include_str!("quick.rs")),

@@ -1495,6 +1495,9 @@ impl App {
                 self.update(Message::Open(id))
             }
             Message::Graph(msg) => self.graph.update(msg).map(Message::Graph),
+            Message::Timeline(crate::timeline_view::Msg::OpenOrganise) => {
+                self.update(Message::ShowScreen(Screen::Organise))
+            }
             Message::Timeline(msg) => self.timeline.update(msg).map(Message::Timeline),
             Message::Map(crate::map_view::Msg::ShowInReader(name, ids)) => {
                 self.close_overlays();
@@ -1903,6 +1906,9 @@ impl App {
                 let close = self.update(Message::CloseOverlays);
                 if self.screen == Screen::Map && self.map.has_selection() {
                     return close.chain(self.update(Message::Map(crate::map_view::Msg::Deselect)));
+                }
+                if self.screen == Screen::Timeline && self.timeline.has_selection() {
+                    return close.chain(self.update(Message::Timeline(crate::timeline_view::Msg::Deselect)));
                 }
                 close
             }

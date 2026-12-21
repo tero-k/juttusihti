@@ -37,6 +37,8 @@ mod servers_setup;
 mod settings;
 mod startup;
 mod style;
+mod timeline_grid;
+mod timeline_panel;
 mod timeline_view;
 mod update_check;
 

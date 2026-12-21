@@ -19,6 +19,8 @@ use juttusihti_core::graph::{GraphQuery, NodeRef};
 use juttusihti_core::pricing::{Catalog, Provider};
 use juttusihti_core::search::SearchQuery;
 use juttusihti_core::store::{ListFilter, Store};
+use juttusihti_core::timeline::{TimelineFilter, TimelineRow};
+use juttusihti_core::timeline_period::{Period, PeriodKind};
 use juttusihti_core::{EntityKind, NewArticle, NewFeed, NewTerm, Origin, Page, RelationshipKind, View};
 
 const FEEDS: usize = 50;
@@ -348,10 +350,17 @@ fn main() {
     res.time("Estimate for that scope", || {
         juttusihti_core::estimate::estimate(&config, &scope, 8, &catalog, jiff::civil::date(2026, 10, 25));
     });
-    res.time("Timeline: 30 days (≤2,000 articles)", || {
-        store
-            .timeline(&SearchQuery { from: Some(END - 30 * 86_400), to: Some(END), ..Default::default() }, 2_000)
-            .unwrap();
+    let period = |kind| Period::ending(kind, jiff::civil::date(2026, 10, 24), &jiff::tz::TimeZone::UTC).unwrap();
+    let everything = TimelineFilter::default();
+    let (month, year) = (period(PeriodKind::Month), period(PeriodKind::Year));
+    res.time("Timeline: month", || {
+        store.timeline_grid(&everything, &month).unwrap();
+    });
+    res.time("Timeline: year", || {
+        store.timeline_grid(&everything, &year).unwrap();
+    });
+    res.time("Timeline: one day's headlines", || {
+        store.timeline_square(&everything, &month, TimelineRow::All, 29).unwrap();
     });
     let linked = ids[2];
     let mut graph = None;

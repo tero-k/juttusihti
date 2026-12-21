@@ -1,6 +1,7 @@
 //! Display formatting. Timestamps are stored in UTC and shown in local time.
 
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+use juttusihti_core::timeline_period::{Period, PeriodKind};
 
 pub fn local(ts: i64) -> Option<ZonedDateTime> {
     Timestamp::from_second(ts).ok().map(|t| t.to_zoned_datetime(TimeZone::system()))
@@ -21,6 +22,33 @@ pub fn list_date(ts: i64) -> String {
 
 pub fn full_date(ts: i64) -> String {
     local(ts).map(|d| d.strftime("%-d.%-m.%Y %H:%M").to_string()).unwrap_or_default()
+}
+
+/// A timeline square's date: "19.12.", "14.12.–20.12." or "12/2026".
+pub fn square_date(p: &Period, slot: usize) -> String {
+    let day = |d: jiff::civil::Date| d.strftime("%-d.%-m.").to_string();
+    let first = p.days[slot];
+    match p.kind {
+        PeriodKind::Week | PeriodKind::Month => day(first),
+        PeriodKind::Quarter => format!("{}–{}", day(first), day(p.days[slot + 1].yesterday().unwrap_or(first))),
+        PeriodKind::Year => first.strftime("%-m/%Y").to_string(),
+    }
+}
+
+/// When an article in a square came: the time in a day's square, else the date too.
+pub fn square_time(p: &Period, at: i64) -> String {
+    let format = match p.kind {
+        PeriodKind::Week | PeriodKind::Month => "%H:%M",
+        PeriodKind::Quarter | PeriodKind::Year => "%-d.%-m. %H:%M",
+    };
+    local(at).map(|d| d.strftime(format).to_string()).unwrap_or_default()
+}
+
+/// A period's first and last day.
+pub fn period_dates(p: &Period) -> String {
+    let day = |d: jiff::civil::Date| d.strftime("%-d.%-m.%Y").to_string();
+    let end = p.days[p.slots()];
+    format!("{} – {}", day(p.days[0]), day(end.yesterday().unwrap_or(end)))
 }
 
 /// Splits a search snippet into (text, highlighted) segments.
@@ -62,6 +90,20 @@ mod tests {
     #[test]
     fn local_keeps_the_instant() {
         assert_eq!(local(1_790_812_800).map(|d| d.timestamp().as_second()), Some(1_790_812_800));
+    }
+
+    #[test]
+    fn squares_are_named_after_their_dates() {
+        use jiff::civil::date;
+        let p = |kind| Period::ending(kind, date(2026, 12, 21), &TimeZone::system()).unwrap();
+        let (week, quarter, year) = (p(PeriodKind::Week), p(PeriodKind::Quarter), p(PeriodKind::Year));
+        assert_eq!(square_date(&week, 4), "19.12.");
+        assert_eq!(square_date(&quarter, 11), "14.12.–20.12.");
+        assert_eq!(square_date(&year, 11), "12/2026");
+        let at = week.edges[4] + 21 * 3_600 + 10 * 60;
+        assert_eq!(square_time(&week, at), "21:10");
+        assert_eq!(square_time(&quarter, at), "19.12. 21:10");
+        assert_eq!(period_dates(&week), "15.12.2026 – 21.12.2026");
     }
 
     #[test]
