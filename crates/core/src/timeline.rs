@@ -2,13 +2,13 @@
 //! derived from non-rejected relationships. Publication times and dates
 //! described by content (events) are kept apart; nothing is guessed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::params_from_iter;
 use rusqlite::types::Value;
 
 use crate::categories::{CategoryId, CategoryNode, GroupId, membership};
-use crate::search::{SearchQuery, build_where};
+use crate::search::{SearchQuery, build_where, category_membership};
 use crate::store::Store;
 use crate::timeline_period::Period;
 use crate::{ArticleId, FeedId, LabelId, Result, Status};
@@ -66,10 +66,31 @@ pub struct TimelineGrid {
     pub events: Vec<GridEvent>,
 }
 
-/// `FROM … WHERE …` for the articles of a period under the text and link filters. The label and
+/// A square's list shows this many articles, the newest.
+pub const SQUARE_LIMIT: u32 = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SquareArticle {
+    pub id: ArticleId,
+    pub feed_title: String,
+    pub title: String,
+    pub at: i64,
+    /// False when the feed gave no date and `at` is the fetch time.
+    pub dated: bool,
+    /// Articles in its story, itself included; None when it is not linked.
+    pub story: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SquareList {
+    /// Newest first, up to [`SQUARE_LIMIT`].
+    pub items: Vec<SquareArticle>,
+    pub total: u64,
+}
+
+/// `FROM … WHERE …` for the articles of `from..to` under the text and link filters. The label and
 /// feed are left out, so each list of choices can ignore its own filter.
-fn scope(f: &TimelineFilter, p: &Period) -> Result<(String, Vec<Value>)> {
-    let (from, to) = p.bounds();
+fn scope(f: &TimelineFilter, (from, to): (i64, i64)) -> Result<(String, Vec<Value>)> {
     let q = SearchQuery {
         text: f.text.trim().to_string(),
         from: Some(from),
@@ -99,6 +120,42 @@ fn label_condition(f: &TimelineFilter) -> String {
             "EXISTS (SELECT 1 FROM article_labels x WHERE x.article_id = a.id AND x.label_id = {id}
                      AND x.status <> 'rejected')"
         )
+    })
+}
+
+/// Whether article `a` (joined with its feed `f`) is in a row.
+fn row_condition(row: TimelineRow) -> String {
+    match row {
+        TimelineRow::All => "1".into(),
+        TimelineRow::Group(g) => format!(
+            "{} OR f.category_group_id = {g}",
+            category_membership(&format!("IN (SELECT id FROM categories WHERE group_id = {g})"))
+        ),
+        TimelineRow::Ungrouped => category_membership("IN (SELECT id FROM categories WHERE group_id IS NULL)"),
+        TimelineRow::Category(c) => category_membership(&format!("= {c}")),
+        TimelineRow::Uncategorized => format!("NOT ({})", category_membership("IS NOT NULL")),
+    }
+}
+
+/// `FROM … WHERE …` for the articles of one square.
+fn square_scope(f: &TimelineFilter, p: &Period, row: TimelineRow, slot: usize) -> Result<(String, Vec<Value>)> {
+    let (mut sql, params) = scope(f, (p.edges[slot], p.edges[slot + 1]))?;
+    for condition in [feed_condition(f), label_condition(f), row_condition(row)] {
+        sql.push_str(&format!(" AND ({condition})"));
+    }
+    Ok((sql, params))
+}
+
+const SQUARE_COLUMNS: &str = "a.id, f.title, a.title, a.effective_at, a.published_at IS NOT NULL";
+
+fn square_article(r: &rusqlite::Row) -> rusqlite::Result<SquareArticle> {
+    Ok(SquareArticle {
+        id: r.get(0)?,
+        feed_title: r.get(1)?,
+        title: r.get(2)?,
+        at: r.get(3)?,
+        dated: r.get(4)?,
+        story: None,
     })
 }
 
@@ -252,7 +309,7 @@ impl Store {
     /// News per category and square, with the labels, feeds and events that go with it.
     pub fn timeline_grid(&self, f: &TimelineFilter, p: &Period) -> Result<TimelineGrid> {
         let conn = self.conn();
-        let (from_where, params) = scope(f, p)?;
+        let (from_where, params) = scope(f, p.bounds())?;
         let mut slot = String::from("CASE");
         for (i, end) in p.edges[1..p.slots()].iter().enumerate() {
             slot.push_str(&format!(" WHEN a.effective_at < {end} THEN {i}"));
@@ -386,5 +443,78 @@ impl Store {
             }
         }
         Ok(events)
+    }
+
+    /// The newest articles of a square, and how many it has.
+    pub fn timeline_square(&self, f: &TimelineFilter, p: &Period, row: TimelineRow, slot: usize) -> Result<SquareList> {
+        let (from_where, params) = square_scope(f, p, row, slot)?;
+        let params = || params_from_iter(params.iter());
+        let total: i64 = self.conn().query_row(&format!("SELECT COUNT(*){from_where}"), params(), |r| r.get(0))?;
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {SQUARE_COLUMNS}{from_where} ORDER BY a.effective_at DESC, a.id DESC LIMIT {SQUARE_LIMIT}"
+        ))?;
+        let mut items: Vec<SquareArticle> =
+            stmt.query_map(params(), square_article)?.collect::<rusqlite::Result<_>>()?;
+        let mut sizes: HashMap<ArticleId, u32> = HashMap::new();
+        for a in &mut items {
+            if !sizes.contains_key(&a.id) {
+                let story = self.story_ids(a.id)?;
+                let size = story.len() as u32;
+                sizes.extend(story.into_iter().map(|id| (id, size)));
+            }
+            a.story = sizes.get(&a.id).copied().filter(|n| *n > 1);
+        }
+        Ok(SquareList { items, total: total as u64 })
+    }
+
+    /// Every article of a square, newest first.
+    pub fn timeline_square_ids(
+        &self,
+        f: &TimelineFilter,
+        p: &Period,
+        row: TimelineRow,
+        slot: usize,
+    ) -> Result<Vec<ArticleId>> {
+        let (from_where, params) = square_scope(f, p, row, slot)?;
+        let mut stmt =
+            self.conn().prepare(&format!("SELECT a.id{from_where} ORDER BY a.effective_at DESC, a.id DESC"))?;
+        let ids = stmt.query_map(params_from_iter(params.iter()), |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The whole story `article` belongs to, oldest first, whatever the period or filters.
+    pub fn timeline_story(&self, article: ArticleId) -> Result<Vec<SquareArticle>> {
+        let ids = self.story_ids(article)?;
+        let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {SQUARE_COLUMNS} FROM articles a JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id IN ({}) ORDER BY a.effective_at, a.id",
+            list.join(",")
+        ))?;
+        let mut items: Vec<SquareArticle> = stmt.query_map([], square_article)?.collect::<rusqlite::Result<_>>()?;
+        let story = (items.len() > 1).then_some(items.len() as u32);
+        items.iter_mut().for_each(|a| a.story = story);
+        Ok(items)
+    }
+
+    /// `article` and every article it is linked to, directly or through others.
+    fn story_ids(&self, article: ArticleId) -> Result<Vec<ArticleId>> {
+        let mut links = self.conn().prepare_cached(
+            "SELECT target_id FROM article_relationships WHERE source_id = ?1 AND status <> 'rejected'
+             UNION SELECT source_id FROM article_relationships WHERE target_id = ?1 AND status <> 'rejected'",
+        )?;
+        let mut seen = HashSet::from([article]);
+        let mut story = vec![article];
+        let mut next = 0;
+        while let Some(id) = story.get(next).copied() {
+            next += 1;
+            for linked in links.query_map([id], |r| r.get::<_, i64>(0))? {
+                let linked = linked?;
+                if seen.insert(linked) {
+                    story.push(linked);
+                }
+            }
+        }
+        Ok(story)
     }
 }

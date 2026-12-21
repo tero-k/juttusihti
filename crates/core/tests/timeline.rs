@@ -2,7 +2,7 @@ use jiff::civil::date;
 use jiff::tz::TimeZone;
 use juttusihti_core::categories::{CategoryId, GroupId};
 use juttusihti_core::store::Store;
-use juttusihti_core::timeline::{GridRow, TimelineFilter, TimelineGrid, TimelineRow};
+use juttusihti_core::timeline::{GridRow, SQUARE_LIMIT, TimelineFilter, TimelineGrid, TimelineRow};
 use juttusihti_core::timeline_period::{Period, PeriodKind};
 use juttusihti_core::*;
 
@@ -298,4 +298,83 @@ fn events_fill_the_squares_they_cover() {
     );
     assert!(g.events.iter().all(|e| e.articles == [(article, "Story a".to_string())]));
     assert!(f.grid(&TimelineFilter { feed: Some(f.sport_feed), ..Default::default() }).events.is_empty());
+}
+
+#[test]
+fn lists_match_the_grid() {
+    let f = fixture();
+    f.s.relate(f.ids[0], f.ids[4], RelationshipKind::Related, Origin::Ai, None, None, None).unwrap();
+    let label = f.label("X", &[0, 3, 4], Origin::Ai);
+    let filters = [
+        TimelineFilter::default(),
+        TimelineFilter { label: Some(label), ..Default::default() },
+        TimelineFilter { feed: Some(f.sport_feed), ..Default::default() },
+        TimelineFilter { linked: true, ..Default::default() },
+        TimelineFilter { text: "title:a OR title:e".into(), label: Some(label), ..Default::default() },
+    ];
+    for q in &filters {
+        let g = f.grid(q);
+        assert!(!g.rows.is_empty(), "{q:?}");
+        for r in flat(&g.rows) {
+            for (slot, n) in r.counts.iter().enumerate() {
+                let list = f.s.timeline_square(q, &f.p, r.row, slot).unwrap();
+                assert_eq!((list.total, list.items.len() as u64), (*n, *n), "{} {slot} {q:?}", r.name);
+                let ids = f.s.timeline_square_ids(q, &f.p, r.row, slot).unwrap();
+                assert_eq!(ids, list.items.iter().map(|a| a.id).collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hidden_categorys_articles_are_not_listed() {
+    let f = fixture();
+    f.s.set_category_hidden(f.crime, true).unwrap();
+    let ids = f.s.timeline_square_ids(&TimelineFilter::default(), &f.p, TimelineRow::Category(f.politics), 0).unwrap();
+    assert_eq!(ids, [f.ids[1]]);
+}
+
+#[test]
+fn a_square_lists_its_newest_articles() {
+    let mut f = fixture();
+    let many: Vec<NewArticle> =
+        (0..250).map(|i| entry(&format!("m{i}"), Some(f.p.edges[1] + i), &["Politics"])).collect();
+    f.s.ingest(f.yle, &many).unwrap();
+    let (q, politics) = (TimelineFilter::default(), TimelineRow::Category(f.politics));
+    let list = f.s.timeline_square(&q, &f.p, politics, 1).unwrap();
+    assert_eq!((list.items.len(), list.total), (SQUARE_LIMIT as usize, 250));
+    assert_eq!(list.items[0].at, f.p.edges[1] + 249);
+    assert!(list.items.windows(2).all(|w| w[0].at > w[1].at), "newest first");
+    assert_eq!(f.s.timeline_square_ids(&q, &f.p, politics, 1).unwrap().len(), 250);
+}
+
+#[test]
+fn a_story_reaches_outside_the_period() {
+    let mut f = fixture();
+    f.s.ingest(f.yle, &[entry("old", Some(f.p.edges[0] - 30 * DAY), &[])]).unwrap();
+    let old = id_of(&f.s, "old");
+    let (a, b, d) = (f.ids[0], f.ids[2], f.ids[3]);
+    let relate = |x, y| f.s.relate(x, y, RelationshipKind::Related, Origin::Ai, None, None, None).unwrap();
+    relate(a, b);
+    relate(b, old);
+    let rejected = relate(b, d);
+    f.s.decide_review(juttusihti_core::review::ReviewTarget::Relationship(rejected), Status::Rejected).unwrap();
+    let list = f.s.timeline_square(&TimelineFilter::default(), &f.p, TimelineRow::All, 0).unwrap();
+    let story = |id| list.items.iter().find(|x| x.id == id).unwrap().story;
+    assert_eq!((story(a), story(f.ids[1])), (Some(3), None));
+    let ids: Vec<ArticleId> = f.s.timeline_story(a).unwrap().iter().map(|x| x.id).collect();
+    assert_eq!(ids, [old, a, b], "oldest first");
+    assert!(f.s.timeline_story(a).unwrap().iter().all(|x| x.story == Some(3)));
+}
+
+#[test]
+fn undated_articles_are_flagged() {
+    let mut f = fixture();
+    f.s.ingest(f.yle, &[entry("undated", None, &[])]).unwrap();
+    let today = jiff::Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
+    let q = TimelineFilter { text: "undated".into(), ..Default::default() };
+    let list = f.s.timeline_square(&q, &week(today), TimelineRow::All, 6).unwrap();
+    assert_eq!(list.items.iter().map(|a| a.dated).collect::<Vec<_>>(), [false]);
+    let dated = f.s.timeline_square(&TimelineFilter::default(), &f.p, TimelineRow::All, 0).unwrap();
+    assert!(dated.items.iter().all(|a| a.dated && a.feed_title == "Yle"));
 }
