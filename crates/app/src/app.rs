@@ -1050,7 +1050,6 @@ impl App {
             Message::GoPlace(place) => {
                 self.close_overlays();
                 self.place = place;
-                self.place_filter = None;
                 self.show_list()
             }
             Message::SetScope(scope) => {
@@ -2979,7 +2978,6 @@ mod tests {
         let choices = [
             Message::ClearSearch,
             Message::SetScope(Scope::All),
-            Message::GoPlace(Place::Saved),
             Message::FilterLabel(LabelChoice(None, "Any label".into())),
         ];
         for message in choices {
@@ -2987,7 +2985,10 @@ mod tests {
             let _ = app.update(message);
             assert!(app.place_filter.is_none());
         }
+        // Like a label, the place stays when going to Saved and back.
         show_place(&mut app, "Oulu", &[a]);
+        let _ = app.update(Message::GoPlace(Place::News));
+        assert!(app.place_filter.is_some());
         select(&mut app, Selection::Uncategorized);
         assert!(app.place_filter.is_none());
     }
