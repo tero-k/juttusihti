@@ -463,3 +463,32 @@ fn ingest_lookups_use_exact_indexes() {
         );
     }
 }
+
+#[test]
+fn article_ids_limit_the_results() {
+    let (s, _, _) = seeded();
+    let all = matching_ids(s.conn(), &SearchQuery::default(), 10).unwrap();
+    let mut want = vec![all[0], all[2]];
+    let q = SearchQuery { article_ids: want.clone(), ..Default::default() };
+    let mut got = matching_ids(s.conn(), &q, 10).unwrap();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn article_ids_are_not_saved() {
+    let q = SearchQuery { article_ids: vec![1, 2], ..Default::default() };
+    let back: SearchQuery = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+    assert!(back.article_ids.is_empty());
+}
+
+#[test]
+fn many_article_ids_still_work() {
+    let (s, _, _) = seeded();
+    let all = matching_ids(s.conn(), &SearchQuery::default(), 10).unwrap();
+    let mut ids: Vec<i64> = (1_000_000..1_039_998).collect();
+    ids.extend([all[0], all[1]]);
+    let q = SearchQuery { article_ids: ids, ..Default::default() };
+    assert_eq!(matching_ids(s.conn(), &q, 10).unwrap().len(), 2);
+}

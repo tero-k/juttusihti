@@ -485,6 +485,9 @@ pub struct SearchQuery {
     /// Only articles with no mapped or unsorted publisher terms (none, or only ignored ones).
     #[serde(default)]
     pub without_terms: bool,
+    /// Only these articles, when not empty. A passing filter: saved searches leave it out.
+    #[serde(skip)]
+    pub article_ids: Vec<i64>,
     pub entity_ids: Vec<i64>,
     pub event_ids: Vec<i64>,
     /// Also match AI suggestions that the user has not yet confirmed.
@@ -579,6 +582,11 @@ pub(crate) fn build_where(q: &SearchQuery) -> Result<(String, Vec<Value>, Option
     };
     in_list(&mut sql, &mut params, "a.feed_id", &q.feed_ids);
     in_list(&mut sql, &mut params, "f.folder_id", &q.folder_ids);
+    if !q.article_ids.is_empty() {
+        // Written into the SQL, not bound: a long list would pass SQLite's parameter limit.
+        let ids: Vec<String> = q.article_ids.iter().map(i64::to_string).collect();
+        sql.push_str(&format!(" AND a.id IN ({})", ids.join(",")));
+    }
     if let Some(feed) = q.category_feed_id {
         sql.push_str(" AND a.feed_id = ?");
         params.push(Value::Integer(feed));
