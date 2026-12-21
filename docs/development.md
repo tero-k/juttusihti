@@ -231,9 +231,10 @@ tokenizer, or AI-assisted query expansion.
     yet.** The Gemini `responseJsonSchema` field in particular still needs live confirmation.
   - Linux builds of the secret store need `libdbus-1-dev` (Debian/Ubuntu) or `dbus-devel`
     (Fedora).
-- **Review of AI suggestions**: done. The Review screen covers entities, relationships (which
-  can be retyped), relevance and the summary, with cited articles. You can confirm or reject
-  items one at a time or in bulk. Relevance classifications live in their own table, so
+- **Review of AI suggestions**: done. The Check AI findings screen (`review.rs`) covers
+  relevance, names (grouped over their articles), relationships (which can be retyped) and the
+  summary, with cited articles. You can mark items correct or wrong one at a time, by name or in
+  bulk, and undo the latest decision (`Store::decide_review` returns what `undo_review` needs). Relevance classifications live in their own table, so
   hiding is reversible: the reader's "Hide dismissed" filter acts only on classes you have
   confirmed.
 - **M6 DuckDB**: done.

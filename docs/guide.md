@@ -59,7 +59,7 @@ small panel shows what is sent (their headlines and descriptions and your group 
 names), the estimate and the per-run limit before anything is sent. The AI gives each article one
 main category and may create new ones, filed under one of your groups (Ungrouped when none fits;
 it never creates groups, and never a category in a group that is full); the results are saved
-directly, without Review.
+directly, without asking you to check them.
 Articles it has checked are not sent again, and each press handles the next newest ones.
 
 On the Categories screen, **+ New group** and **+ New category** add them; drag a category onto
@@ -433,16 +433,31 @@ stopped and has a **Resume** button.
 
 ![Custom analysis](screenshots/analysis.png)
 
-## Review
+## Check AI findings
 
-Everything AI produces starts as a suggestion. On **Review** you confirm or reject entities,
-relationships, relevance and summaries, one by one or in bulk. AI never overrides a choice you
-have made. The one exception is the ✨ on Uncategorized, which saves the categories it
-finds directly.
+This screen is optional. When you run an analysis, the AI notes who and what your articles
+mention, which stories belong together, and which look like clickbait or repeats. The app uses
+these notes either way, marked as unconfirmed. Look here when something seems wrong.
+
+| Tab | What it holds | **Correct** | **Wrong** |
+| --- | --- | --- | --- |
+| **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin | The reading list can leave the article out with **Hide dismissed** | Takes it out of the reports |
+| **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles on the relationship map and in the reports, but not a pin on the Map |
+| **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Separates them on the timeline and the relationship map |
+| **Summary** | The AI's overview of the run | Nothing to decide | |
+
+- Click a name to see its articles and decide them one by one.
+- **Undo** at the bottom takes back your latest choice, also after **Mark all correct** or
+  **Mark all wrong**.
+- **Show checked items** lists what you have already decided, where you can change it.
+
+Labels are checked on **Labels** or on the article, categories on **Categories** and places on
+the **Map**. AI never overrides a choice you have made. The ✨ on Uncategorized saves the
+categories it finds directly.
 
 ## Reports
 
-Charts of your news: volume per source, topics, labels, entities that appear together,
+Charts of your news: volume per source, topics, labels, names that appear together,
 relevance and clickbait trends, and AI usage and cost. Choose 7, 30, 90 or 365 days and day,
 week or month buckets, and export any report as CSV.
 

@@ -35,6 +35,11 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ### Changed
 
+- Review is now called Check AI findings, says what it is for and what each choice changes, and
+  is optional. Names have one row each instead of one per article, clickbait and repeats come
+  first, and Undo takes back the latest choice.
+- The report on names that appear together also counts names nobody has checked, and shows how
+  many articles are confirmed.
 - AI setup is split into tabs: Default AI and limits, Sign-in and API keys, Your own servers,
   and Fact check settings. On Sign-in and API keys each service folds to one line with its
   status.
@@ -50,6 +55,7 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ### Fixed
 
+- AI findings marked wrong can be listed again and changed; they used to disappear for good.
 - A thin bright line no longer shows under the article picture at some window sizes.
 
 ## [0.8.2] - 2026-12-19
