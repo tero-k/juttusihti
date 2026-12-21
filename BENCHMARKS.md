@@ -32,7 +32,9 @@ Query rows are the median of 7 runs. Measured 2026-10-26.
 | Analysis scope: 30 days, max 1,000 (dedup, cache, candidates) | 4.2 ms | 30.0 ms | 32.0 ms | 32.9 ms |
 | matched / distinct / candidate pairs | 379 / 379 / 895 | 3963 / 1000 / 2470 | 40295 / 1000 / 2470 | 40295 / 1000 / 2470 |
 | Estimate for that scope | 0.8 ms | 2.2 ms | 2.4 ms | 2.4 ms |
-| Timeline: 30 days (≤2,000 articles) | 6.8 ms | 41.9 ms | 46.5 ms | 50.8 ms |
+| Timeline: month (measured 2026-12-21) | 0.8 ms | 9.4 ms | 118.4 ms | – |
+| Timeline: year (measured 2026-12-21) | 4.7 ms | 50.4 ms | 649.7 ms | – |
+| Timeline: one day's headlines (measured 2026-12-21) | 0.3 ms | 2.5 ms | 12.3 ms | – |
 | Graph: 2 hops around a linked article | 0.1 ms | 0.1 ms | 0.1 ms | 0.1 ms |
 | Graph layout (2 nodes) | 0.0 ms | 0.0 ms | 0.0 ms | 0.0 ms |
 | Graph layout (150 nodes, cap) | 5.7 ms | 5.7 ms | 5.7 ms | 5.7 ms |
