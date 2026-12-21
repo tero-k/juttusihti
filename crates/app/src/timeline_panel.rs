@@ -9,7 +9,7 @@ use juttusihti_core::timeline::{GridEvent, SQUARE_LIMIT, SquareArticle};
 use crate::format;
 use crate::style::{self, SEMIBOLD, SIZE_BODY, SIZE_SMALL, SPACE};
 use crate::timeline_grid::Mark;
-use crate::timeline_view::{Msg, Selected, Shown, State, article_count};
+use crate::timeline_view::{Msg, PANEL_ID, Selected, Shown, State, article_count};
 
 const WIDTH: f32 = 310.0;
 
@@ -63,7 +63,12 @@ impl State {
         };
         let error = self.list_error.as_ref().map(|e| text(e).size(SIZE_SMALL).style(style::danger));
         let col = column![].push(error).push(content).spacing(SPACE[1]).padding(SPACE[2]).width(Fill);
-        scrollable(col).width(WIDTH).height(Fill).into()
+        scrollable(col)
+            .id(PANEL_ID)
+            .on_scroll(|v| Msg::PanelScrolled(v.absolute_offset().y))
+            .width(WIDTH)
+            .height(Fill)
+            .into()
     }
 
     fn view_selected<'a>(&'a self, shown: &'a Shown, s: Selected) -> Element<'a, Msg> {

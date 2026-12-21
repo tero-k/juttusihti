@@ -1428,7 +1428,11 @@ impl App {
                     self.show_error(format!("{name}: {e}"));
                 }
                 if self.refreshing == 0 {
-                    return Task::batch([self.load_sidebar(), self.load_list()]);
+                    let timeline = match self.screen {
+                        Screen::Timeline => self.timeline.load().map(Message::Timeline),
+                        _ => Task::none(),
+                    };
+                    return Task::batch([self.load_sidebar(), self.load_list(), timeline]);
                 }
                 Task::none()
             }
@@ -1501,7 +1505,7 @@ impl App {
                     Screen::Organise => self.organise.load().map(Message::Organise),
                     Screen::Review => self.review.load().map(Message::Review),
                     Screen::Graph => self.graph.load().map(Message::Graph),
-                    Screen::Timeline => self.timeline.load().map(Message::Timeline),
+                    Screen::Timeline => self.timeline.show().map(Message::Timeline),
                     Screen::Map => self.map.load().map(Message::Map),
                     Screen::Providers => self.providers.open().map(Message::Providers),
                     Screen::Settings => self.settings.load().map(Message::Settings),
@@ -3072,6 +3076,21 @@ mod tests {
         assert_eq!(app.screen, Screen::Timeline);
         let _ = app.update(Message::Timeline(Msg::OpenOrganise));
         assert_eq!(app.screen, Screen::Organise);
+    }
+
+    #[test]
+    fn refreshed_feeds_show_on_the_open_timeline() {
+        let (mut app, _) = app_with_feed();
+        let mut loads = |screen, refreshing| {
+            app.screen = screen;
+            app.refreshing = refreshing;
+            let before = app.timeline.loads();
+            let _ = app.update(Message::Refreshed(1, Err("offline".into())));
+            app.timeline.loads() - before
+        };
+        assert_eq!(loads(Screen::Timeline, 2), 0, "a feed is still on its way");
+        assert_eq!(loads(Screen::Timeline, 1), 1);
+        assert_eq!(loads(Screen::Reader, 1), 0);
     }
 
     #[test]

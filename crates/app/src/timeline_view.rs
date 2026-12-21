@@ -5,7 +5,8 @@ use std::collections::HashSet;
 
 use iced::widget::canvas::Cache;
 use iced::widget::{
-    Space, canvas as canvas_widget, column, container, pick_list, row, rule, scrollable, text, text_input, tooltip,
+    Space, canvas as canvas_widget, column, container, operation, pick_list, row, rule, scrollable, text, text_input,
+    tooltip,
 };
 use iced::{Center, Element, Fill, Task as Cmd};
 use jiff::civil::Date;
@@ -23,6 +24,8 @@ use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 use crate::timeline_grid::{Grid, Header, Hover, Mark, height, lines};
 
 const HEADER_HEIGHT: f32 = 24.0;
+const GRID_ID: &str = "timeline-grid";
+pub(crate) const PANEL_ID: &str = "timeline-panel";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice(pub Option<i64>, pub String);
@@ -55,6 +58,9 @@ pub enum Msg {
     ClearFilters,
     ToggleGroup(TimelineRow),
     Hover(Option<Hover>),
+    /// How far down the grid is scrolled.
+    GridScrolled(f32),
+    PanelScrolled(f32),
     Select(Mark, usize),
     Deselect,
     OpenStory(ArticleId),
@@ -86,7 +92,7 @@ pub struct State {
     kind: PeriodKind,
     /// The last day shown; None is today, also after midnight.
     last: Option<Date>,
-    /// The text being typed; applied on Enter.
+    /// The text being typed; applied on Enter or with the next change of period or filter.
     query: String,
     filter: TimelineFilter,
     open: HashSet<TimelineRow>,
@@ -97,6 +103,11 @@ pub struct State {
     pub(crate) list_error: Option<String>,
     hover: Option<Hover>,
     error: Option<String>,
+    /// Where the grid and the panel are scrolled to, to return there after reading an article.
+    grid_at: f32,
+    panel_at: f32,
+    /// Where the panel was before a story took its place.
+    before_story: f32,
     cache: Cache,
     header_cache: Cache,
     grid_run: u64,
@@ -106,6 +117,10 @@ pub struct State {
 
 fn today() -> Date {
     jiff::ZonedDateTime::now().date()
+}
+
+fn scroll_to(id: &'static str, y: f32) -> Cmd<Msg> {
+    operation::scroll_to(id, operation::AbsoluteOffset { x: 0.0, y })
 }
 
 fn load_grid(
@@ -180,6 +195,9 @@ impl State {
             list_error: None,
             hover: None,
             error: None,
+            grid_at: 0.0,
+            panel_at: 0.0,
+            before_story: 0.0,
             cache: Cache::new(),
             header_cache: Cache::new(),
             grid_run: 0,
@@ -193,8 +211,31 @@ impl State {
         self.selected = Some(Selected { mark: Mark::Row(TimelineRow::All), slot: 0, dates: (0, 0) });
     }
 
+    #[cfg(test)]
+    pub fn loads(&self) -> u64 {
+        self.grid_run
+    }
+
     pub fn has_selection(&self) -> bool {
         self.selected.is_some()
+    }
+
+    /// Loads the timeline as its screen opens, back where it was scrolled to.
+    pub fn show(&mut self) -> Cmd<Msg> {
+        // Read now: the new widgets report that they are at the top before they are scrolled.
+        let (grid, panel) = (scroll_to(GRID_ID, self.grid_at), scroll_to(PANEL_ID, self.panel_at));
+        Cmd::batch([self.load(), grid, panel])
+    }
+
+    /// Loads with the text in the box, submitted or not: a filter on anything else would not show.
+    fn load_with_text(&mut self) -> Cmd<Msg> {
+        self.filter.text = self.query.trim().to_string();
+        self.load()
+    }
+
+    fn scroll_panel(&mut self, y: f32) -> Cmd<Msg> {
+        self.panel_at = y;
+        scroll_to(PANEL_ID, y)
     }
 
     pub fn load(&mut self) -> Cmd<Msg> {
@@ -273,33 +314,30 @@ impl State {
         match msg {
             Msg::Kind(kind) => {
                 self.kind = kind;
-                return self.load();
+                return self.load_with_text();
             }
             Msg::Shift(by) => {
                 let Ok(last) = shift(self.kind, self.last.unwrap_or_else(today), by) else { return Cmd::none() };
                 self.last = (last != today()).then_some(last);
-                return self.load();
+                return self.load_with_text();
             }
             Msg::Today => {
                 self.last = None;
-                return self.load();
+                return self.load_with_text();
             }
             Msg::Query(q) => self.query = q,
-            Msg::Submit => {
-                self.filter.text = self.query.trim().to_string();
-                return self.load();
-            }
+            Msg::Submit => return self.load_with_text(),
             Msg::Label(Choice(id, _)) => {
                 self.filter.label = id;
-                return self.load();
+                return self.load_with_text();
             }
             Msg::Source(Choice(id, _)) => {
                 self.filter.feed = id;
-                return self.load();
+                return self.load_with_text();
             }
             Msg::OnlyLinked(on) => {
                 self.filter.linked = on;
-                return self.load();
+                return self.load_with_text();
             }
             Msg::ClearFilters => {
                 self.query.clear();
@@ -313,6 +351,8 @@ impl State {
                 self.cache.clear();
             }
             Msg::Hover(h) => self.hover = h,
+            Msg::GridScrolled(y) => self.grid_at = y,
+            Msg::PanelScrolled(y) => self.panel_at = y,
             Msg::Select(mark, slot) => {
                 let same = self.selected.is_some_and(|s| (s.mark, s.slot) == (mark, slot));
                 self.deselect();
@@ -321,7 +361,7 @@ impl State {
                 };
                 let dates = (shown.period.edges[slot], shown.period.edges[slot + 1]);
                 self.selected = Some(Selected { mark, slot, dates });
-                return self.load_square();
+                return Cmd::batch([self.load_square(), self.scroll_panel(0.0)]);
             }
             Msg::Deselect => self.deselect(),
             Msg::OpenStory(id) => {
@@ -331,7 +371,10 @@ impl State {
                     Msg::StoryLoaded(run, r)
                 });
             }
-            Msg::CloseStory => self.close_story(),
+            Msg::CloseStory => {
+                self.close_story();
+                return self.scroll_panel(self.before_story);
+            }
             Msg::Loaded(run, r) if run == self.grid_run => match r {
                 Ok(shown) => return self.grid_loaded(*shown),
                 Err(e) => self.error = Some(e),
@@ -344,7 +387,11 @@ impl State {
                 Err(e) => self.list_error = Some(e),
             },
             Msg::StoryLoaded(run, r) if run == self.story_run => match r {
-                Ok(story) => self.story = Some(story),
+                Ok(story) => {
+                    self.before_story = self.panel_at;
+                    self.story = Some(story);
+                    return self.scroll_panel(0.0);
+                }
                 Err(e) => self.list_error = Some(e),
             },
             Msg::ShowInReader => {
@@ -431,7 +478,11 @@ impl State {
             selected: self.selected.map(|s| (s.mark, s.slot)),
             cache: &self.cache,
         };
-        let grid = scrollable(canvas_widget(grid).width(Fill).height(height(line_count))).width(Fill).height(Fill);
+        let grid = scrollable(canvas_widget(grid).width(Fill).height(height(line_count)))
+            .id(GRID_ID)
+            .on_scroll(|v| Msg::GridScrolled(v.absolute_offset().y))
+            .width(Fill)
+            .height(Fill);
         // The tooltip stays in place, empty, when nothing is hovered: taking it out would reset
         // the scroll position.
         let tip: Element<'_, Msg> = match self.hover {
@@ -617,6 +668,63 @@ mod tests {
         t.settle();
         assert!(!t.st.has_selection(), "the category is gone");
         assert_eq!((t.listed().len(), &t.st.error), (0, &None));
+    }
+
+    #[test]
+    fn typed_text_applies_with_the_next_choice() {
+        let mut t = test();
+        t.act(Msg::Query(" title:c ".into()));
+        assert_eq!(t.total(), 3, "not while typing");
+        t.act(Msg::Source(Choice(None, String::new())));
+        assert_eq!((t.st.filter.text.as_str(), t.total()), ("title:c", 1));
+        let choices = [
+            Msg::Kind(PeriodKind::Month),
+            Msg::Shift(0),
+            Msg::Today,
+            Msg::Label(Choice(None, String::new())),
+            Msg::Source(Choice(None, String::new())),
+            Msg::OnlyLinked(false),
+        ];
+        for msg in choices {
+            t.act(Msg::Query("title:c".into()));
+            t.act(Msg::Submit);
+            t.act(Msg::Query(String::new()));
+            t.act(msg.clone());
+            assert_eq!((t.st.filter.text.as_str(), t.total()), ("", 3), "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_list_starts_at_its_top() {
+        let mut t = test();
+        t.select_politics();
+        t.act(Msg::PanelScrolled(500.0));
+        let slot = t.st.shown.as_ref().unwrap().period.slots() - 1;
+        let to_top = t.st.update(Msg::Select(Mark::Row(TimelineRow::All), slot));
+        assert_eq!((t.st.panel_at, to_top.units()), (0.0, 2), "loads the list and scrolls up");
+    }
+
+    #[test]
+    fn back_from_a_story_returns_to_the_same_headline() {
+        let mut t = test();
+        t.select_politics();
+        t.act(Msg::PanelScrolled(500.0));
+        let _ = t.st.update(Msg::OpenStory(t.ids[0]));
+        assert_eq!(t.st.panel_at, 500.0, "the headlines still show");
+        let to_top = t.st.update(Msg::StoryLoaded(t.st.story_run, Ok(vec![])));
+        assert_eq!((t.st.panel_at, to_top.units()), (0.0, 1));
+        t.act(Msg::PanelScrolled(80.0));
+        let back = t.st.update(Msg::CloseStory);
+        assert_eq!((t.st.panel_at, back.units()), (500.0, 1));
+    }
+
+    #[test]
+    fn coming_back_to_the_timeline_keeps_its_place() {
+        let mut t = test();
+        t.act(Msg::GridScrolled(300.0));
+        t.act(Msg::PanelScrolled(500.0));
+        assert_eq!((t.st.grid_at, t.st.panel_at), (300.0, 500.0));
+        assert_eq!(t.st.show().units(), 3, "loads, and scrolls the grid and the panel");
     }
 
     #[test]
