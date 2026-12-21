@@ -183,8 +183,7 @@ impl Wikidata {
                 .as_ref()
                 .and_then(|v| v.get("error"))
                 .map(|e| e.get("code").and_then(Value::as_str).unwrap_or("unknown").to_string());
-            let retryable =
-                matches!(status, 429 | 503) || matches!(error_code.as_deref(), Some("maxlag" | "ratelimited"));
+            let retryable = matches!(status, 429 | 503) || error_code.as_deref().is_some_and(is_busy);
             if retryable {
                 let Some(&step) = self.backoff.get(attempt) else {
                     return Err(WikidataError::Unreachable("Wikidata is busy; giving up for now".into()));
@@ -234,13 +233,17 @@ impl Wikidata {
     }
 }
 
+/// API error codes for a passing overload: waiting and asking again is right.
+fn is_busy(code: &str) -> bool {
+    matches!(code, "maxlag" | "ratelimited") || code.contains("too-busy")
+}
+
 /// API error codes that say nothing about the place asked for: the next request would fail the
 /// same way, so they must not be recorded as "not found".
 fn refuses_everything(code: &str) -> bool {
     matches!(code, "blocked" | "autoblocked" | "permissiondenied" | "readapidenied" | "readonly")
         || code.starts_with("internal_api_error")
         || code.starts_with("globalblocking")
-        || code.contains("too-busy")
 }
 
 /// What one lookup pass did.

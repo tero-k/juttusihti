@@ -130,6 +130,23 @@ async fn backs_off_on_maxlag_and_ratelimited_then_gives_up() {
 }
 
 #[tokio::test]
+async fn a_busy_search_is_tried_again() {
+    const BUSY: &str = r#"{"error":{"code":"cirrussearch-too-busy-error"}}"#;
+    let (base, seen) = serve(vec![(200, BUSY), (200, BUSY), (200, r#"{"search":[{"id":"Q1"}]}"#)]).await;
+    let w = Wikidata::with_base(&base).unwrap();
+    assert_eq!(w.search("x", "en").await.unwrap(), vec!["Q1".to_string()]);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // Still busy after every retry: the pass stops, and says so in plain words.
+    let (base, seen) = serve(vec![(200, BUSY)]).await;
+    let db = store_with(&[place("Oulu", Some("FI"))], true);
+    let sum = run(&db, &base).await;
+    assert_eq!(sum.stopped.as_deref(), Some("Wikidata is busy; giving up for now"));
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    assert_eq!(db.lock().unwrap().count_places_to_look_up().unwrap(), 1);
+}
+
+#[tokio::test]
 async fn other_errors_are_not_retried_and_hide_the_address() {
     let (base, seen) = serve(vec![(200, r#"{"error":{"code":"badvalue"}}"#)]).await;
     let w = Wikidata::with_base(&base).unwrap();
@@ -452,7 +469,6 @@ async fn a_blanket_refusal_stops_the_pass_and_marks_nothing_not_found() {
         (200, r#"{"error":{"code":"blocked"}}"#),
         (200, r#"{"error":{"code":"readonly"}}"#),
         (200, r#"{"error":{"code":"internal_api_error_DBQueryError"}}"#),
-        (200, r#"{"error":{"code":"cirrussearch-too-busy-error"}}"#),
     ] {
         let (base, seen) = serve(vec![reply]).await;
         let db = store_with(&[place("Oulu", Some("FI")), place("Kemi", Some("FI"))], true);
