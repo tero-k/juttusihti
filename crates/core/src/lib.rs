@@ -32,6 +32,7 @@ pub mod search;
 pub mod servers;
 pub mod store;
 pub mod timeline;
+pub mod timeline_period;
 
 pub use model::*;
 
