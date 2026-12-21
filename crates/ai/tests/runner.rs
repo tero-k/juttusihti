@@ -349,7 +349,8 @@ async fn runner_stores_place_hints_on_the_location() {
     let run = runner(&db, Provider::Anthropic, &m.base, Control::default()).run(sid, YES).await.unwrap();
     assert_eq!(run.final_status, Some(SessionStatus::Completed));
     let s = db.lock().unwrap();
-    let rows: Vec<(Option<String>, Option<String>, Option<String>, Option<String>, Option<f64>)> = s
+    type Row = (Option<String>, Option<String>, Option<String>, Option<String>, Option<f64>);
+    let rows: Vec<Row> = s
         .conn()
         .prepare("SELECT lookup_name, town, country, language, latitude FROM article_locations")
         .unwrap()
