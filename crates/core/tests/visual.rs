@@ -30,13 +30,13 @@ fn seeded(n: i64) -> (Store, Vec<i64>) {
 
 #[test]
 fn graph_respects_hops_status_and_node_cap() {
-    let (s, ids) = seeded(6);
+    let (mut s, ids) = seeded(6);
     // Chain 0-1-2-3 and a rejected link 3-4.
     s.relate(ids[0], ids[1], RelationshipKind::FollowUp, Origin::User, None, None, None).unwrap();
     s.relate(ids[1], ids[2], RelationshipKind::SameEvent, Origin::Ai, None, Some(0.6), None).unwrap();
     s.relate(ids[2], ids[3], RelationshipKind::Related, Origin::User, None, None, None).unwrap();
     let rejected = s.relate(ids[3], ids[4], RelationshipKind::Duplicate, Origin::Ai, None, None, None).unwrap();
-    s.decide_relationship(rejected, Status::Rejected).unwrap();
+    s.decide_review(juttusihti_core::review::ReviewTarget::Relationship(rejected), Status::Rejected).unwrap();
     let hki = s.resolve_entity(EntityKind::Place, "Helsinki").unwrap();
     s.link_entity(ids[0], hki, "event_location", None, Origin::Ai, None).unwrap();
 

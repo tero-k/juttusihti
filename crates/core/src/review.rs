@@ -2,7 +2,7 @@
 //! entity mentions, relationships, relevance classifications and the
 //! research summary. Users confirm or reject; nothing is deleted.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::store::Store;
@@ -63,6 +63,119 @@ pub enum ReviewKind {
     Relevance,
 }
 
+/// What one review decision applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewTarget {
+    Mention(i64),
+    /// Every unchecked mention of a name in a session.
+    Name {
+        session: i64,
+        entity: i64,
+    },
+    Relationship(i64),
+    Relevance(i64),
+    /// Every unchecked item of a kind in a session.
+    All {
+        session: i64,
+        kind: ReviewKind,
+    },
+}
+
+/// What one decision changed, so that it can be taken back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewUndo {
+    changes: Vec<Change>,
+}
+
+impl ReviewUndo {
+    pub fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Change {
+    kind: ReviewKind,
+    id: i64,
+    before: RowState,
+    after: RowState,
+}
+
+/// The part of a row that a decision can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowState {
+    status: Status,
+    /// Type and origin, for relationships only.
+    link: Option<(RelationshipKind, Origin)>,
+}
+
+impl RowState {
+    fn read(c: &Connection, kind: ReviewKind, id: i64) -> Result<Option<Self>> {
+        let plain = |r: &rusqlite::Row| Ok(RowState { status: r.get(0)?, link: None });
+        let row = match kind {
+            ReviewKind::Entities => {
+                c.prepare_cached("SELECT status FROM article_entities WHERE id = ?1")?.query_row([id], plain)
+            }
+            ReviewKind::Relevance => {
+                c.prepare_cached("SELECT status FROM article_relevance WHERE id = ?1")?.query_row([id], plain)
+            }
+            ReviewKind::Relationships => c
+                .prepare_cached("SELECT status, kind, origin FROM article_relationships WHERE id = ?1")?
+                .query_row([id], |r| Ok(RowState { status: r.get(0)?, link: Some((r.get(1)?, r.get(2)?)) })),
+        };
+        Ok(row.optional()?)
+    }
+
+    fn write(self, c: &Connection, kind: ReviewKind, id: i64) -> Result<()> {
+        let done = match (kind, self.link) {
+            (ReviewKind::Relationships, Some((link, origin))) => c
+                .prepare_cached("UPDATE article_relationships SET status = ?2, kind = ?3, origin = ?4 WHERE id = ?1")?
+                .execute(params![id, self.status, link, origin]),
+            (ReviewKind::Relationships, None) => c
+                .prepare_cached("UPDATE article_relationships SET status = ?2 WHERE id = ?1")?
+                .execute(params![id, self.status]),
+            (ReviewKind::Entities, _) => c
+                .prepare_cached("UPDATE article_entities SET status = ?2 WHERE id = ?1")?
+                .execute(params![id, self.status]),
+            (ReviewKind::Relevance, _) => c
+                .prepare_cached("UPDATE article_relevance SET status = ?2 WHERE id = ?1")?
+                .execute(params![id, self.status]),
+        };
+        match done {
+            Ok(_) => Ok(()),
+            // The same pair may already carry this type.
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
+                Err(Error::Invalid("these articles already have a link of that type".into()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Ids of a session's items that nobody has checked, of one name if given.
+fn unchecked(c: &Connection, kind: ReviewKind, session: i64, entity: Option<i64>) -> Result<Vec<i64>> {
+    let sql = match kind {
+        ReviewKind::Entities => {
+            "SELECT id FROM article_entities WHERE status = 'suggested' AND (?2 IS NULL OR entity_id = ?2)
+               AND suggestion_id IN (SELECT id FROM ai_suggestions WHERE session_id = ?1)"
+        }
+        ReviewKind::Relationships => {
+            "SELECT id FROM article_relationships WHERE status = 'suggested' AND ?2 IS NULL
+               AND suggestion_id IN (SELECT id FROM ai_suggestions WHERE session_id = ?1)"
+        }
+        ReviewKind::Relevance => {
+            "SELECT id FROM article_relevance WHERE status = 'suggested' AND ?2 IS NULL AND session_id = ?1"
+        }
+    };
+    let mut stmt = c.prepare(sql)?;
+    let ids = stmt.query_map(params![session, entity], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
 const RELEVANCE_CLASSES: [&str; 6] =
     ["relevant", "possibly_relevant", "unrelated", "duplicate", "low_information", "clickbait"];
 
@@ -117,13 +230,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn decide_mention(&self, mention_id: i64, status: Status) -> Result<()> {
-        let n = self
-            .conn()
-            .execute("UPDATE article_entities SET status = ?2 WHERE id = ?1", params![mention_id, status])?;
-        if n == 0 { Err(Error::NotFound) } else { Ok(()) }
-    }
-
     pub fn session_relationships(&self, session: i64, only_pending: bool, limit: u32) -> Result<Vec<RelationshipRow>> {
         let sql = format!(
             "SELECT r.id, a.id, a.title, b.id, b.title, r.kind, r.evidence, r.confidence, r.status
@@ -152,21 +258,58 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Changes a relationship's type; the user's choice makes it confirmed.
-    pub fn retype_relationship(&self, id: i64, kind: RelationshipKind) -> Result<()> {
-        let n = self.conn().execute(
-            "UPDATE article_relationships SET kind = ?2, origin = 'user', status = 'confirmed' WHERE id = ?1",
-            params![id, kind],
-        );
-        match n {
-            Ok(0) => Err(Error::NotFound),
-            Ok(_) => Ok(()),
-            // The same pair may already carry this kind.
-            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
-                Err(Error::Invalid("these articles already have a link of that type".into()))
+    /// Applies one decision and reports what it changed, for [`Store::undo_review`].
+    pub fn decide_review(&mut self, target: ReviewTarget, status: Status) -> Result<ReviewUndo> {
+        let tx = self.conn_mut().transaction()?;
+        let (kind, ids, single) = match target {
+            ReviewTarget::Mention(id) => (ReviewKind::Entities, vec![id], true),
+            ReviewTarget::Relationship(id) => (ReviewKind::Relationships, vec![id], true),
+            ReviewTarget::Relevance(id) => (ReviewKind::Relevance, vec![id], true),
+            ReviewTarget::Name { session, entity } => {
+                (ReviewKind::Entities, unchecked(&tx, ReviewKind::Entities, session, Some(entity))?, false)
             }
-            Err(e) => Err(e.into()),
+            ReviewTarget::All { session, kind } => (kind, unchecked(&tx, kind, session, None)?, false),
+        };
+        let mut undo = ReviewUndo::default();
+        for id in ids {
+            let Some(before) = RowState::read(&tx, kind, id)? else {
+                if single {
+                    return Err(Error::NotFound);
+                }
+                continue;
+            };
+            let after = RowState { status, ..before };
+            after.write(&tx, kind, id)?;
+            undo.changes.push(Change { kind, id, before, after });
         }
+        tx.commit()?;
+        Ok(undo)
+    }
+
+    /// Changes a relationship's type; the user's choice makes it confirmed.
+    pub fn retype_relationship(&mut self, id: i64, link: RelationshipKind) -> Result<ReviewUndo> {
+        let tx = self.conn_mut().transaction()?;
+        let kind = ReviewKind::Relationships;
+        let before = RowState::read(&tx, kind, id)?.ok_or(Error::NotFound)?;
+        let after = RowState { status: Status::Confirmed, link: Some((link, Origin::User)) };
+        after.write(&tx, kind, id)?;
+        tx.commit()?;
+        Ok(ReviewUndo { changes: vec![Change { kind, id, before, after }] })
+    }
+
+    /// Takes a decision back. Rows changed again since then, or gone, are left
+    /// alone; returns how many were restored.
+    pub fn undo_review(&mut self, undo: &ReviewUndo) -> Result<usize> {
+        let tx = self.conn_mut().transaction()?;
+        let mut restored = 0;
+        for c in &undo.changes {
+            if RowState::read(&tx, c.kind, c.id)? == Some(c.after) {
+                c.before.write(&tx, c.kind, c.id)?;
+                restored += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(restored)
     }
 
     /// Records a relevance classification. A user decision on the same
@@ -218,29 +361,6 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn decide_relevance(&self, id: i64, status: Status) -> Result<()> {
-        let n = self.conn().execute("UPDATE article_relevance SET status = ?2 WHERE id = ?1", params![id, status])?;
-        if n == 0 { Err(Error::NotFound) } else { Ok(()) }
-    }
-
-    /// Applies one decision to every pending item of a kind in a session.
-    pub fn bulk_decide_session(&self, session: i64, kind: ReviewKind, status: Status) -> Result<usize> {
-        let sql = match kind {
-            ReviewKind::Entities => {
-                "UPDATE article_entities SET status = ?2
-                 WHERE status = 'suggested' AND suggestion_id IN (SELECT id FROM ai_suggestions WHERE session_id = ?1)"
-            }
-            ReviewKind::Relationships => {
-                "UPDATE article_relationships SET status = ?2
-                 WHERE status = 'suggested' AND suggestion_id IN (SELECT id FROM ai_suggestions WHERE session_id = ?1)"
-            }
-            ReviewKind::Relevance => {
-                "UPDATE article_relevance SET status = ?2 WHERE status = 'suggested' AND session_id = ?1"
-            }
-        };
-        Ok(self.conn().execute(sql, params![session, status])?)
     }
 
     /// The stored research summary of a session, if any (latest wins).

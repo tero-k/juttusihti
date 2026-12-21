@@ -1,5 +1,5 @@
 use juttusihti_core::research::NewSuggestion;
-use juttusihti_core::review::ReviewKind;
+use juttusihti_core::review::{ReviewKind, ReviewTarget};
 use juttusihti_core::search::{SearchQuery, matching_ids};
 use juttusihti_core::store::Store;
 use juttusihti_core::*;
@@ -43,7 +43,7 @@ fn suggestion(s: &Store, session: i64, kind: &str) -> i64 {
 
 #[test]
 fn queues_are_scoped_to_their_session() {
-    let (s, ids, s1, s2) = seeded();
+    let (mut s, ids, s1, s2) = seeded();
     let sg1 = suggestion(&s, s1, "extraction");
     let sg2 = suggestion(&s, s2, "extraction");
     let hki = s.resolve_entity(EntityKind::Place, "Helsinki").unwrap();
@@ -61,7 +61,7 @@ fn queues_are_scoped_to_their_session() {
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].entity_name, "Helsinki");
     assert_eq!(m[0].evidence.as_deref(), Some("Helsingistä"));
-    s.decide_mention(m[0].mention_id, Status::Confirmed).unwrap();
+    s.decide_review(ReviewTarget::Mention(m[0].mention_id), Status::Confirmed).unwrap();
     assert!(s.session_mentions(s1, true, 100).unwrap().is_empty());
     assert_eq!(s.session_mentions(s1, false, 100).unwrap().len(), 1, "decided items stay visible in the full list");
 
@@ -73,18 +73,26 @@ fn queues_are_scoped_to_their_session() {
 
     let rel = s.session_relevance(s1, true, 100).unwrap();
     assert_eq!(rel[0].class, "relevant", "relevant articles are listed first");
-    assert_eq!(s.bulk_decide_session(s1, ReviewKind::Relevance, Status::Confirmed).unwrap(), 2);
-    assert_eq!(s.bulk_decide_session(s2, ReviewKind::Entities, Status::Rejected).unwrap(), 1);
+    assert_eq!(
+        s.decide_review(ReviewTarget::All { session: s1, kind: ReviewKind::Relevance }, Status::Confirmed)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        s.decide_review(ReviewTarget::All { session: s2, kind: ReviewKind::Entities }, Status::Rejected).unwrap().len(),
+        1
+    );
 }
 
 #[test]
 fn hiding_dismissed_articles_is_reversible_and_needs_confirmation() {
-    let (s, ids, s1, _) = seeded();
+    let (mut s, ids, s1, _) = seeded();
     s.record_relevance(ids[0], Some(s1), "clickbait", None, Origin::Ai, None).unwrap();
     let hide = SearchQuery { hide_dismissed: true, ..Default::default() };
     assert_eq!(matching_ids(s.conn(), &hide, 10).unwrap().len(), 4, "AI suggestion alone hides nothing");
-    let row = &s.session_relevance(s1, true, 10).unwrap()[0];
-    s.decide_relevance(row.id, Status::Confirmed).unwrap();
+    let row = s.session_relevance(s1, true, 10).unwrap().remove(0);
+    s.decide_review(ReviewTarget::Relevance(row.id), Status::Confirmed).unwrap();
     assert_eq!(matching_ids(s.conn(), &hide, 10).unwrap().len(), 3);
     assert_eq!(matching_ids(s.conn(), &SearchQuery::default(), 10).unwrap().len(), 4, "nothing is deleted");
 }
@@ -149,4 +157,91 @@ fn locations_carry_provenance_and_user_placement() {
     s.set_location_coordinates(hki, None).unwrap();
     assert_eq!(s.locations(None, 100).unwrap()[0].coordinates, None);
     let _ = s2;
+}
+
+/// The status of every mention of `entity`, by article.
+fn mention_statuses(s: &Store, entity: i64) -> Vec<(i64, Status)> {
+    let mut q = s
+        .conn()
+        .prepare("SELECT article_id, status FROM article_entities WHERE entity_id = ?1 ORDER BY article_id, role")
+        .unwrap();
+    q.query_map([entity], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+#[test]
+fn a_name_decision_skips_decided_mentions_and_other_runs() {
+    let (mut s, mut ids, s1, s2) = seeded();
+    ids.sort_unstable();
+    let (sg1, sg2) = (suggestion(&s, s1, "extraction"), suggestion(&s, s2, "extraction"));
+    let hki = s.resolve_entity(EntityKind::Place, "Helsinki").unwrap();
+    for (article, sg) in [(ids[0], sg1), (ids[1], sg1), (ids[2], sg1), (ids[3], sg2)] {
+        s.link_entity(article, hki, "mentioned", None, Origin::Ai, Some(sg)).unwrap();
+    }
+    let first: i64 =
+        s.conn().query_row("SELECT id FROM article_entities WHERE article_id = ?1", [ids[0]], |r| r.get(0)).unwrap();
+    assert_eq!(s.decide_review(ReviewTarget::Mention(first), Status::Confirmed).unwrap().len(), 1);
+
+    let undo = s.decide_review(ReviewTarget::Name { session: s1, entity: hki }, Status::Rejected).unwrap();
+    assert_eq!(undo.len(), 2);
+    let after = |a, b| vec![(ids[0], Status::Confirmed), (ids[1], a), (ids[2], b), (ids[3], Status::Suggested)];
+    assert_eq!(mention_statuses(&s, hki), after(Status::Rejected, Status::Rejected));
+    assert_eq!(s.undo_review(&undo).unwrap(), 2);
+    assert_eq!(mention_statuses(&s, hki), after(Status::Suggested, Status::Suggested));
+}
+
+#[test]
+fn bulk_decisions_cover_more_than_a_page_and_undo() {
+    let (mut s, ids, s1, _) = seeded();
+    let sg = suggestion(&s, s1, "extraction");
+    for i in 0..301 {
+        let e = s.resolve_entity(EntityKind::Person, &format!("Nimi {i}")).unwrap();
+        s.link_entity(ids[0], e, "mentioned", None, Origin::Ai, Some(sg)).unwrap();
+    }
+    let count = |s: &Store, st: Status| -> i64 {
+        s.conn().query_row("SELECT count(*) FROM article_entities WHERE status = ?1", [st], |r| r.get(0)).unwrap()
+    };
+    let all = ReviewTarget::All { session: s1, kind: ReviewKind::Entities };
+    let undo = s.decide_review(all, Status::Rejected).unwrap();
+    assert_eq!((undo.len(), count(&s, Status::Rejected)), (301, 301));
+    assert!(s.decide_review(all, Status::Confirmed).unwrap().is_empty(), "nothing is left to decide");
+    assert_eq!(s.undo_review(&undo).unwrap(), 301);
+    assert_eq!(count(&s, Status::Suggested), 301);
+}
+
+#[test]
+fn undo_brings_back_a_links_type() {
+    let (mut s, ids, s1, _) = seeded();
+    let sg = suggestion(&s, s1, "relationship");
+    let id = s.relate(ids[0], ids[1], RelationshipKind::SameEvent, Origin::Ai, None, Some(0.9), Some(sg)).unwrap();
+    let undo = s.retype_relationship(id, RelationshipKind::FollowUp).unwrap();
+    assert_eq!(s.undo_review(&undo).unwrap(), 1);
+    let link: (RelationshipKind, Status, String) = s
+        .conn()
+        .query_row("SELECT kind, status, origin FROM article_relationships WHERE id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(link, (RelationshipKind::SameEvent, Status::Suggested, "ai".into()));
+}
+
+#[test]
+fn undo_leaves_a_newer_decision_alone() {
+    let (mut s, ids, s1, _) = seeded();
+    let sg = suggestion(&s, s1, "extraction");
+    let hki = s.resolve_entity(EntityKind::Place, "Helsinki").unwrap();
+    s.link_entity(ids[0], hki, "mentioned", None, Origin::Ai, Some(sg)).unwrap();
+    let id: i64 = s.conn().query_row("SELECT id FROM article_entities", [], |r| r.get(0)).unwrap();
+    let older = s.decide_review(ReviewTarget::Mention(id), Status::Rejected).unwrap();
+    s.decide_review(ReviewTarget::Mention(id), Status::Confirmed).unwrap();
+    assert_eq!(s.undo_review(&older).unwrap(), 0);
+    assert_eq!(mention_statuses(&s, hki), vec![(ids[0], Status::Confirmed)]);
+}
+
+#[test]
+fn deciding_a_missing_row_is_not_found() {
+    let (mut s, ..) = seeded();
+    for t in [ReviewTarget::Mention(999), ReviewTarget::Relationship(999), ReviewTarget::Relevance(999)] {
+        assert!(matches!(s.decide_review(t, Status::Confirmed), Err(Error::NotFound)), "{t:?}");
+    }
+    assert!(matches!(s.retype_relationship(999, RelationshipKind::Related), Err(Error::NotFound)));
 }

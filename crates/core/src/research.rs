@@ -498,12 +498,6 @@ impl Store {
         )?)
     }
 
-    pub fn decide_relationship(&self, id: i64, status: Status) -> Result<()> {
-        let n =
-            self.conn().execute("UPDATE article_relationships SET status = ?2 WHERE id = ?1", params![id, status])?;
-        if n == 0 { Err(Error::NotFound) } else { Ok(()) }
-    }
-
     pub fn remove_relationship(&self, id: i64) -> Result<()> {
         let n = self.conn().execute("DELETE FROM article_relationships WHERE id = ?1", [id])?;
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }

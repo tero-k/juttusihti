@@ -313,7 +313,7 @@ fn entities_resolve_conservatively_and_merge() {
 
 #[test]
 fn relationships_are_typed_symmetric_and_reviewable() {
-    let (s, _, _) = seeded();
+    let (mut s, _, _) = seeded();
     let ids = matching_ids(s.conn(), &SearchQuery::default(), 10).unwrap();
     let r1 = s
         .relate(ids[0], ids[1], RelationshipKind::SameEvent, Origin::Ai, Some("both mention snow"), Some(0.7), None)
@@ -329,7 +329,7 @@ fn relationships_are_typed_symmetric_and_reviewable() {
     let rels = s.relationships(ids[0]).unwrap();
     assert_eq!(rels.len(), 3);
     assert_eq!(rels[0].status, Status::Suggested);
-    s.decide_relationship(r1, Status::Rejected).unwrap();
+    s.decide_review(juttusihti_core::review::ReviewTarget::Relationship(r1), Status::Rejected).unwrap();
     assert_eq!(s.relationships(ids[0]).unwrap().len(), 2, "rejected links are hidden");
 }
 

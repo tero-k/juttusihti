@@ -3,7 +3,7 @@
 use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text};
 use iced::{Center, Element, Fill, Length, Task as Cmd};
 use juttusihti_core::analysis::SessionSummary;
-use juttusihti_core::review::{MentionRow, RelationshipRow, RelevanceRow, ReviewCounts, ReviewKind};
+use juttusihti_core::review::{MentionRow, RelationshipRow, RelevanceRow, ReviewCounts, ReviewKind, ReviewTarget};
 use juttusihti_core::{ArticleId, RelationshipKind, Status};
 
 use crate::db::Db;
@@ -220,13 +220,17 @@ impl State {
                 self.data = *d;
                 self.error = None;
             }
-            Msg::Mention(id, st) => return self.act(move |s| s.decide_mention(id, st)),
-            Msg::Relationship(id, st) => return self.act(move |s| s.decide_relationship(id, st)),
-            Msg::Retype(id, KindChoice(k)) => return self.act(move |s| s.retype_relationship(id, k)),
-            Msg::Relevance(id, st) => return self.act(move |s| s.decide_relevance(id, st)),
+            Msg::Mention(id, st) => return self.act(move |s| s.decide_review(ReviewTarget::Mention(id), st).map(drop)),
+            Msg::Relationship(id, st) => {
+                return self.act(move |s| s.decide_review(ReviewTarget::Relationship(id), st).map(drop));
+            }
+            Msg::Retype(id, KindChoice(k)) => return self.act(move |s| s.retype_relationship(id, k).map(drop)),
+            Msg::Relevance(id, st) => {
+                return self.act(move |s| s.decide_review(ReviewTarget::Relevance(id), st).map(drop));
+            }
             Msg::Bulk(kind, st) => {
                 let Some(session) = self.session else { return Cmd::none() };
-                return self.act(move |s| s.bulk_decide_session(session, kind, st).map(|_| ()));
+                return self.act(move |s| s.decide_review(ReviewTarget::All { session, kind }, st).map(drop));
             }
             Msg::Done(Ok(())) => return self.reload(),
             Msg::OpenArticle(_) => {}
