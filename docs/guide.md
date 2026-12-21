@@ -455,7 +455,13 @@ week or month buckets, and export any report as CSV.
 - **Map** shows places from articles. Map tiles stay off until you turn them on, because the
   area you view is then sent to the tile server; without them a coordinate grid is shown.
   Places named by AI have no coordinates of their own, so Juttusihti can look them up; see
-  below. Check the evidence and use **Confirm**, **Place on map** or **Clear** on each one.
+  below. Each place is one marker, with its number of stories ("Oulu · 5"). Click a marker, or a
+  place in the list, to see its stories beside the map, newest first, with why each one is
+  there and the quote it came from. Click a title to read the story; **Not this place** drops a
+  wrong match. **Confirm all**, **Place on map** and **Clear** act on the whole place.
+  **Show in reading list** opens the stories in the reading list with a "Place: Oulu ✕" chip.
+  Only stories the AI has analysed for people and places are listed. Esc, **‹ All places** or a
+  click on empty map goes back to all places.
 - **Relationship map** draws people, organisations and places and how they connect: solid
   lines are confirmed, dashed lines are AI suggestions.
 
@@ -471,7 +477,7 @@ week or month buckets, and export any report as CSV.
 
 With lookups on, places without coordinates are looked up after an AI run that finished and
 included People & places, and when you press **Look up places** on the Map. Right after you
-turn lookups on, that button reads **Look up the N places already found**, so places found
+turn lookups on, that button reads **Look up the places already found**, so places found
 earlier are placed too. The country list and places saved on this computer are tried first;
 Wikidata is asked only for the rest, one request at a time. What is sent is the place name and
 the language to search in, and in a second request the IDs of the Wikidata items that search

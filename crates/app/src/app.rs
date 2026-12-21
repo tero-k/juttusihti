@@ -442,6 +442,8 @@ pub enum Message {
     /// Removes one search term chip and searches with the rest.
     RemoveSearchTerm(usize),
     ClearSearch,
+    /// Removes the map place chip.
+    ClearPlace,
     FocusSearch,
     /// Shows only articles with this confirmed label, or any label.
     FilterLabel(LabelChoice),
@@ -551,6 +553,8 @@ pub struct App {
     search_terms: Vec<String>,
     /// The label the list is filtered by.
     label_filter: Option<LabelId>,
+    /// A place picked on the map and its stories, which the list is narrowed to.
+    place_filter: Option<(String, Vec<ArticleId>)>,
     /// The group or category the list is narrowed to (the categories sidebar).
     category: Selection,
     categories: category_sidebar::State,
@@ -635,6 +639,7 @@ impl App {
             search: String::new(),
             search_terms: Vec::new(),
             label_filter: None,
+            place_filter: None,
             category: Selection::All,
             page: Page::first(PAGE_SIZE),
             list_generation: 0,
@@ -804,6 +809,9 @@ impl App {
         if let Some(name) = self.label_filter_name() {
             scope = format!("{scope} labelled “{name}”");
         }
+        if let Some((name, _)) = &self.place_filter {
+            scope = format!("{scope} at “{name}”");
+        }
         let search = self.active_search();
         if search.is_empty() { scope } else { format!("{scope} matching “{search}”") }
     }
@@ -818,9 +826,12 @@ impl App {
         self.sidebar.labels.iter().find(|l| l.id == id).map(|l| l.name.as_str())
     }
 
-    /// Whether search text, a label or a category narrows the list.
+    /// Whether search text, a label, a map place or a category narrows the list.
     fn is_filtered(&self) -> bool {
-        !self.search_terms.is_empty() || self.label_filter.is_some() || self.category != Selection::All
+        !self.search_terms.is_empty()
+            || self.label_filter.is_some()
+            || self.place_filter.is_some()
+            || self.category != Selection::All
     }
 
     /// Replaces the status bar line.
@@ -858,9 +869,11 @@ impl App {
                 Selection::Feed(f) => Some(f),
                 _ => None,
             },
-            hide_dismissed: self.hide_dismissed,
+            // A map place lists every story its panel does.
+            article_ids: self.place_filter.as_ref().map(|(_, ids)| ids.clone()).unwrap_or_default(),
+            hide_dismissed: self.hide_dismissed && self.place_filter.is_none(),
             // A hidden category's articles show only when that category is viewed.
-            hide_hidden_categories: !matches!(self.category, Selection::Category(_)),
+            hide_hidden_categories: !matches!(self.category, Selection::Category(_)) && self.place_filter.is_none(),
             ..Default::default()
         }
     }
@@ -994,6 +1007,7 @@ impl App {
             None => Task::none(),
             Some(category_sidebar::Event::Select(s)) => {
                 self.category = s;
+                self.place_filter = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.screen = Screen::Reader;
                 self.load_list().chain(list_to_top())
@@ -1036,12 +1050,14 @@ impl App {
             Message::GoPlace(place) => {
                 self.close_overlays();
                 self.place = place;
+                self.place_filter = None;
                 self.show_list()
             }
             Message::SetScope(scope) => {
                 self.close_feeds_menu();
                 self.place = Place::News;
                 self.scope = scope;
+                self.place_filter = None;
                 self.show_list().chain(list_to_top())
             }
             Message::SetUnreadOnly(unread) => {
@@ -1206,11 +1222,18 @@ impl App {
                 self.search.clear();
                 self.search_terms.clear();
                 self.label_filter = None;
+                self.place_filter = None;
+                self.page = Page::first(PAGE_SIZE);
+                self.load_list()
+            }
+            Message::ClearPlace => {
+                self.place_filter = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.load_list()
             }
             Message::FilterLabel(LabelChoice(id, _)) => {
                 self.label_filter = id;
+                self.place_filter = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.screen = Screen::Reader;
                 self.load_list()
@@ -1463,6 +1486,18 @@ impl App {
             }
             Message::Graph(msg) => self.graph.update(msg).map(Message::Graph),
             Message::Timeline(msg) => self.timeline.update(msg).map(Message::Timeline),
+            Message::Map(crate::map_view::Msg::ShowInReader(name, ids)) => {
+                self.close_overlays();
+                self.search.clear();
+                self.search_terms.clear();
+                self.label_filter = None;
+                self.category = Selection::All;
+                self.unread_only = false;
+                self.place = Place::News;
+                self.scope = Scope::All;
+                self.place_filter = Some((name, ids));
+                self.show_list().chain(list_to_top())
+            }
             Message::Map(msg) => self.map.update(msg).map(Message::Map),
             Message::MapArticle => {
                 let Some(p) = &self.preview else { return Task::none() };
@@ -1854,7 +1889,13 @@ impl App {
             Key::Character("c") if self.screen == Screen::Reader => {
                 self.update(Message::Categories(category_sidebar::Msg::Toggle))
             }
-            Key::Named(keyboard::key::Named::Escape) => self.update(Message::CloseOverlays),
+            Key::Named(keyboard::key::Named::Escape) => {
+                let close = self.update(Message::CloseOverlays);
+                if self.screen == Screen::Map && self.map.has_selection() {
+                    return close.chain(self.update(Message::Map(crate::map_view::Msg::Deselect)));
+                }
+                close
+            }
             Key::Named(keyboard::key::Named::F1) => self.update(Message::ShowScreen(Screen::Help)),
             _ => Task::none(),
         }
@@ -2022,8 +2063,17 @@ impl App {
                 .padding(SPACE[1])
                 .width(LABEL_FILTER_WIDTH)
         });
-        // Clear clears the search and the label; the category stays picked in the sidebar.
-        let clear = (!self.search_terms.is_empty() || self.label_filter.is_some())
+        let place_filter = self.place_filter.as_ref().map(|(name, _)| {
+            let chip = row![
+                text(format!("Place: {}", feeds_menu::shorten(name, 30))).size(SIZE_SMALL),
+                style::icon_button(Icon::Close, "Remove", SIZE_SMALL, Some(Message::ClearPlace)),
+            ]
+            .spacing(SPACE[0])
+            .align_y(Center);
+            container(chip).padding([2.0, SPACE[1]]).style(style::chip)
+        });
+        // Clear clears the search, the label and the place; the category stays picked in the sidebar.
+        let clear = (!self.search_terms.is_empty() || self.label_filter.is_some() || self.place_filter.is_some())
             .then(|| style::quiet_button(None, "Clear", style::quiet, Some(Message::ClearSearch)));
         let refresh_tip =
             if self.refreshing > 0 { format!("Refreshing {}", self.refreshing) } else { "Refresh all feeds".into() };
@@ -2071,6 +2121,7 @@ impl App {
                 .push(search)
                 .push(help)
                 .push(label_filter)
+                .push(place_filter)
                 .push(clear)
                 .push(update)
                 .push(refresh)
@@ -2882,6 +2933,80 @@ mod tests {
         let _ = app.update(Message::ClearSearch);
         assert_eq!(app.label_filter, None);
         assert!(!app.is_filtered());
+    }
+
+    fn show_place(app: &mut App, name: &str, ids: &[ArticleId]) {
+        let _ = app.update(Message::Map(crate::map_view::Msg::ShowInReader(name.into(), ids.to_vec())));
+    }
+
+    #[test]
+    fn show_in_reader_filters_to_the_place_and_clears_other_filters() {
+        let (mut app, a, b) = app_with_articles();
+        let feed = app.sidebar.feeds.first().map_or(1, |f| f.id);
+        app.scope = Scope::Feed(feed);
+        app.place = Place::Saved;
+        app.search_terms = vec!["vaalit".into()];
+        app.label_filter = Some(1);
+        app.category = Selection::Uncategorized;
+        app.unread_only = true;
+        app.hide_dismissed = true;
+        app.screen = Screen::Map;
+        show_place(&mut app, "Oulu", &[a, b]);
+        assert_eq!(app.screen, Screen::Reader);
+        let q = app.list_query();
+        assert_eq!(q.article_ids, vec![a, b]);
+        assert!(q.text.is_empty() && q.label_ids.is_empty() && q.feed_ids.is_empty());
+        assert_eq!((app.category, app.unread_only, app.place), (Selection::All, false, Place::News));
+        assert!(!q.hide_dismissed && !q.hide_hidden_categories, "all of the place's stories are listed");
+        assert!(app.is_filtered());
+        assert_eq!(listed(&app).len(), 2);
+        let _ = app.view();
+    }
+
+    #[test]
+    fn clearing_the_place_chip_removes_the_filter() {
+        let (mut app, a, _) = app_with_articles();
+        show_place(&mut app, "Oulu", &[a]);
+        assert_eq!(listed(&app), vec![a]);
+        let _ = app.update(Message::ClearPlace);
+        assert!(!app.is_filtered());
+        assert_eq!(listed(&app).len(), 2);
+    }
+
+    #[test]
+    fn another_filter_choice_replaces_the_place() {
+        let (mut app, a, _) = app_with_articles();
+        let choices = [
+            Message::ClearSearch,
+            Message::SetScope(Scope::All),
+            Message::GoPlace(Place::Saved),
+            Message::FilterLabel(LabelChoice(None, "Any label".into())),
+        ];
+        for message in choices {
+            show_place(&mut app, "Oulu", &[a]);
+            let _ = app.update(message);
+            assert!(app.place_filter.is_none());
+        }
+        show_place(&mut app, "Oulu", &[a]);
+        select(&mut app, Selection::Uncategorized);
+        assert!(app.place_filter.is_none());
+    }
+
+    #[test]
+    fn quick_label_names_the_place() {
+        let (mut app, a, _) = app_with_articles();
+        show_place(&mut app, "Oulu", &[a]);
+        assert_eq!(app.quick_label(), "All feeds at “Oulu”");
+    }
+
+    #[test]
+    fn escape_on_the_map_returns_to_all_places() {
+        let (mut app, _) = app_with_feed();
+        app.screen = Screen::Map;
+        let _ = app.update(Message::Map(crate::map_view::Msg::SelectPlace(vec![1])));
+        assert!(app.map.has_selection());
+        let _ = app.update(Message::Key(Key::Named(keyboard::key::Named::Escape), Default::default()));
+        assert!(!app.map.has_selection());
     }
 
     #[test]

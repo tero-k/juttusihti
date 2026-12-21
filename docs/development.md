@@ -266,7 +266,7 @@ tokenizer, or AI-assisted query expansion.
       Map shows only a notice with "Turn on place lookups" and nothing is sent anywhere.
     - When on, places without coordinates are looked up after an AI run that finished and
       included People & places, and when "Look up places" is pressed (right after turning
-      lookups on it reads "Look up the N places already found"). Order: the built-in country list
+      lookups on it reads "Look up the places already found"). Order: the built-in country list
       (`crates/core/data/countries.json`, no request), saved places on this computer (no
       request), then Wikidata. At most 200 places per pass; Pause/Cancel stops the lookup
       after an AI run.

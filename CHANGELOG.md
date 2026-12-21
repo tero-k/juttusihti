@@ -21,12 +21,16 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - The usage report has a server column.
 - Fact check on Mistral, with Mistral's web search. Mistral publishes no search price, so the
   cost is an estimate and the panel says so.
-- Places on the map: places named by AI can be looked up on Wikidata, after an AI run and with
-  a Look up places button. Off until you turn it on (the Map says so, and nothing is sent
-  before). Only the place name and search language are sent. A built-in country list and
-  places saved on this computer avoid requests; saved places unused for 180 days are deleted.
-  Results stay suggestions you can confirm, place by hand or clear, and every place says where
-  its coordinates came from. The map credits Wikidata.
+- Places on the map: places named by AI can be looked up on Wikidata, after an AI run and
+  with a Look up places button. Off until you turn it on (the Map says so, and nothing is
+  sent before). Only the place name, the search language and the IDs of the Wikidata items
+  found are sent. A built-in country list and places saved on this computer avoid requests;
+  saved places unused for 180 days are deleted. Results stay suggestions you can confirm,
+  place by hand or clear, and every place says where its coordinates came from. The map
+  credits Wikidata.
+- News by place: each place is one marker on the map with its number of stories. Click it to see
+  the stories beside the map and why each one is there, or open them in the reading list with
+  Show in reading list.
 
 ### Changed
 

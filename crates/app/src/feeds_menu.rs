@@ -57,7 +57,7 @@ pub fn button<'a>(label: String, unread: u64, open: bool) -> Element<'a, Message
 }
 
 /// `label` cut to at most `max` characters, ending in "…" when cut.
-fn shorten(label: &str, max: usize) -> String {
+pub fn shorten(label: &str, max: usize) -> String {
     if label.chars().count() <= max {
         return label.to_string();
     }

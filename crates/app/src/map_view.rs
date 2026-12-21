@@ -175,6 +175,10 @@ impl State {
         select_matching(&self.places, &self.selected).map(|i| &self.places[i])
     }
 
+    pub fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
     fn deselect(&mut self) {
         self.selected.clear();
         self.placing = false;
