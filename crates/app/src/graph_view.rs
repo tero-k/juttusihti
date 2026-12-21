@@ -102,7 +102,14 @@ impl State {
         }
     }
 
-    pub fn load(&self) -> Cmd<Msg> {
+    /// Opens the screen. A map already drawn is drawn again, since findings may
+    /// have been marked correct or wrong in the meantime.
+    pub fn load(&mut self) -> Cmd<Msg> {
+        let list = self.load_sessions();
+        if self.graph.is_some() { Cmd::batch([list, self.rebuild_current()]) } else { list }
+    }
+
+    fn load_sessions(&self) -> Cmd<Msg> {
         let db = self.db.clone();
         Cmd::perform(async move { db.call(|s| s.recent_sessions(50)).await }, Msg::SessionsLoaded)
     }
@@ -112,7 +119,7 @@ impl State {
         self.seeds = vec![NodeRef::Article(id)];
         self.seed_label = format!("Article: {title}");
         self.session = None;
-        Cmd::batch([self.load(), self.build()])
+        Cmd::batch([self.load_sessions(), self.build()])
     }
 
     fn build(&mut self) -> Cmd<Msg> {
@@ -570,5 +577,21 @@ impl canvas::Program<Msg> for GraphCanvas<'_> {
             Some(_) => mouse::Interaction::Grab,
             None => mouse::Interaction::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use juttusihti_core::store::Store;
+
+    #[test]
+    fn opening_the_map_again_redraws_what_it_shows() {
+        let mut s = State::new(Db::new(Store::open_in_memory().unwrap()));
+        assert_eq!(s.load().units(), 1, "only the list of runs");
+        // A finding may have been marked wrong since this was drawn.
+        s.session = Some(1);
+        s.graph = Some(Graph::default());
+        assert_eq!(s.load().units(), 2);
     }
 }

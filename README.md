@@ -90,8 +90,8 @@ anywhere you can reach.
 - **Nothing is sent until you press the button.** Before every run you see what will be sent,
   to whom, and an estimate of the cost.
 - **Spending limits** stop a run before it goes over.
-- **AI suggests, you decide.** What AI produces waits for your review, and it never overrides
-  a choice you have made. The one exception is the ✨ on Uncategorized, which files articles
+- **AI suggests, you decide.** What AI produces stays a suggestion you can correct, and it never
+  overrides a choice you have made. The one exception is the ✨ on Uncategorized, which files articles
   into categories directly.
 - **The original is never changed.** Rewritten headlines and summaries sit beside the
   publisher's text, marked as AI.

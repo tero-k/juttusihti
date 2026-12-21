@@ -304,3 +304,22 @@ fn clickbait_and_repeats_come_first() {
     let classes: Vec<_> = rows.iter().map(|r| r.class.as_str()).collect();
     assert_eq!(classes, ["clickbait", "duplicate", "low_information", "relevant"]);
 }
+
+#[test]
+fn repeating_a_decision_changes_nothing() {
+    let (mut s, ids, s1, _) = seeded();
+    s.record_relevance(ids[0], Some(s1), "clickbait", None, Origin::Ai, None).unwrap();
+    let id = s.session_relevance(s1, true, 1).unwrap()[0].id;
+    assert_eq!(s.decide_review(ReviewTarget::Relevance(id), Status::Rejected).unwrap().len(), 1);
+    assert!(s.decide_review(ReviewTarget::Relevance(id), Status::Rejected).unwrap().is_empty());
+}
+
+#[test]
+fn only_what_can_be_hidden_counts_as_flagged() {
+    let (s, ids, s1, _) = seeded();
+    for (id, class) in ids.iter().zip(["relevant", "possibly_relevant", "clickbait", "unrelated"]) {
+        s.record_relevance(*id, Some(s1), class, None, Origin::Ai, None).unwrap();
+    }
+    let c = s.review_counts(s1).unwrap();
+    assert_eq!((c.flagged, c.relevance), (2, 4));
+}

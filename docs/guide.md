@@ -437,11 +437,11 @@ stopped and has a **Resume** button.
 
 This screen is optional. When you run an analysis, the AI notes who and what your articles
 mention, which stories belong together, and which look like clickbait or repeats. The app uses
-these notes either way, marked as unconfirmed. Look here when something seems wrong.
+these notes either way. Look here when something seems wrong.
 
 | Tab | What it holds | **Correct** | **Wrong** |
 | --- | --- | --- | --- |
-| **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin | The reading list can leave the article out with **Hide dismissed** | Takes it out of the reports |
+| **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin; articles judged relevant come last | The reading list can leave the article out with **Hide dismissed**, unless it was judged relevant | Takes the judgement out of the reports |
 | **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles on the relationship map and in the reports, but not a pin on the Map |
 | **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Separates them on the timeline and the relationship map |
 | **Summary** | The AI's overview of the run | Nothing to decide | |

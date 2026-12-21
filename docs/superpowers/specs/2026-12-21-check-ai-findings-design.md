@@ -65,7 +65,7 @@ they count: "Names (241)" counts names, not mentions.
 
 | Tab | Text at the top |
 |---|---|
-| Clickbait & repeats | Mark one Correct and the reading list can leave that article out with "Hide dismissed". Wrong takes it out of the reports. Articles are never deleted. |
+| Clickbait & repeats | Mark clickbait, a repeat, or an off-topic or thin article Correct and the reading list can leave it out with "Hide dismissed". Articles judged relevant come last and are never left out. Wrong takes the judgement out of the reports. Articles are never deleted. |
 | Names | People, organisations, places and topics the AI found. They are on the relationship map already. Wrong removes the name from those articles, there and in the reports. Pins on the Map are not affected. |
 | Linked stories | Articles the AI thinks belong together. They are already joined on the timeline and the relationship map. Wrong separates them; Correct turns the dashed line solid. |
 | Summary | Written by the AI from the articles in this run. Nothing to decide; check the cited articles before relying on a point. |

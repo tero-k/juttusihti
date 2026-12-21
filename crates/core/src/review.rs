@@ -67,7 +67,10 @@ pub struct ReviewCounts {
     /// Different names with an unchecked mention.
     pub entities: u64,
     pub relationships: u64,
+    /// Unchecked articles of every relevance class.
     pub relevance: u64,
+    /// Those of them that "Hide dismissed" can hide once confirmed.
+    pub flagged: u64,
     pub has_summary: bool,
 }
 
@@ -214,6 +217,10 @@ impl Store {
                  WHERE s.session_id = ?1 AND r.status = 'suggested'",
             )?,
             relevance: count("SELECT count(*) FROM article_relevance WHERE session_id = ?1 AND status = 'suggested'")?,
+            flagged: count(&format!(
+                "SELECT count(*) FROM article_relevance
+                 WHERE session_id = ?1 AND status = 'suggested' AND class IN {DISMISSED_CLASSES}"
+            ))?,
             has_summary: count("SELECT count(*) FROM ai_suggestions WHERE session_id = ?1 AND kind = 'summary'")? > 0,
         })
     }
@@ -319,6 +326,9 @@ impl Store {
                 continue;
             };
             let after = RowState { status, ..before };
+            if after == before {
+                continue;
+            }
             after.write(&tx, kind, id)?;
             undo.changes.push(Change { kind, id, before, after });
         }

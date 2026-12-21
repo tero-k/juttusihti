@@ -202,7 +202,7 @@ impl State {
             .wrap()
             .vertical_spacing(SPACE[1]),
             style::note(
-                "● published date   ○ no date in feed (fetch time)   lines join linked stories; the ringed dot \
+                "● published date   ○ no date in feed (fetch time)   lines join linked stories, checked or not; the ringed dot \
                  is the first mention   ◆ events with a known date"
             ),
         ]

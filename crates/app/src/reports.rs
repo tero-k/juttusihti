@@ -189,7 +189,7 @@ impl State {
                 style::intro(
                     "Computed by DuckDB on a read-only snapshot of the local database.",
                     "Computed by DuckDB on a read-only snapshot of the local database. Label charts count confirmed \
-                     labels only. Names the AI found are counted unless you marked them wrong, with the confirmed \
+                     labels only; the Labels list shows unchecked ones separately. Names the AI found are counted unless you marked them wrong, with the confirmed \
                      number shown.",
                 ),
             ]
@@ -338,13 +338,13 @@ fn volume_view(rows: &[VolumeRow]) -> Element<'_, Msg> {
     col.into()
 }
 
-/// Compact trend table: one line per key, counts per bucket in order.
 /// "Venäjä + Ukraina: 5 articles (2 confirmed)".
 fn pair_text(c: &CooccurrenceRow) -> String {
     let noun = if c.articles == 1 { "article" } else { "articles" };
     format!("{} + {}: {} {noun} ({} confirmed)", c.a, c.b, c.articles, c.confirmed)
 }
 
+/// Compact trend table: one line per key, counts per bucket in order.
 fn trend_view(rows: &[TrendRow], bucket: &str, show_confirmed: bool) -> Element<'static, Msg> {
     let mut keys: Vec<String> = Vec::new();
     for r in rows {

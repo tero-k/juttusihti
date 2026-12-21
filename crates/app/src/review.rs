@@ -25,8 +25,9 @@ const TEXT_WIDTH: f32 = 820.0;
 const INTRO: &str = "Optional. When you run an analysis, the AI notes who and what your articles mention, which \
     stories belong together, and which look like clickbait or repeats. The app uses these notes either way. Look \
     here when something seems wrong.";
-const ABOUT_CLICKBAIT: &str = "Mark one Correct and the reading list can leave that article out with \u{201c}Hide \
-    dismissed\u{201d}. Wrong takes it out of the reports. Articles are never deleted.";
+const ABOUT_CLICKBAIT: &str = "Mark clickbait, a repeat, or an off-topic or thin article Correct and the reading list \
+    can leave it out with \u{201c}Hide dismissed\u{201d}. Articles judged relevant come last and are never left out. \
+    Wrong takes the judgement out of the reports. Articles are never deleted.";
 const ABOUT_NAMES: &str = "People, organisations, places and topics the AI found. They are on the relationship map \
     already. Wrong removes the name from those articles, there and in the reports. Pins on the Map are not affected.";
 const ABOUT_LINKS: &str = "Articles the AI thinks belong together. They are already joined on the timeline and the \
@@ -98,18 +99,23 @@ pub struct SummaryView {
     open_questions: Vec<String>,
 }
 
+/// What a load was for: the run, and whether checked items were asked for too.
+type LoadKey = (i64, bool);
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     SessionsLoaded(Result<Vec<SessionSummary>, String>),
     Select(SessionChoice),
     Tab(Tab),
     ShowAll(bool),
-    Loaded(Result<Box<Data>, String>),
+    Loaded(LoadKey, Result<Box<Data>, String>),
     Decide(ReviewTarget, Status),
     Retype(i64, KindChoice),
-    /// A decision was saved: what to say about it and how to take it back.
-    Decided(Result<(String, ReviewUndo), String>),
+    /// A decision in this run was saved: what to say about it and how to take it back.
+    Decided(i64, Result<(String, ReviewUndo), String>),
     Undo,
+    /// How many items the undo restored.
+    Undone(Result<usize, String>),
     /// Open or close a name's articles.
     Expand(i64),
     /// Handled by the app: labels, categories and places are checked there.
@@ -127,6 +133,8 @@ pub struct State {
     pick_tab: bool,
     show_all: bool,
     data: Data,
+    /// `data` belongs to the chosen run; false until its first load arrives.
+    loaded: bool,
     expanded: HashSet<i64>,
     /// The latest decision; an empty undo means it cannot be taken back.
     done: Option<(String, ReviewUndo)>,
@@ -143,6 +151,7 @@ impl State {
             pick_tab: true,
             show_all: false,
             data: Data::default(),
+            loaded: false,
             expanded: HashSet::new(),
             done: None,
             error: None,
@@ -164,13 +173,17 @@ impl State {
     fn show_run(&mut self, session: i64) {
         self.session = Some(session);
         self.pick_tab = true;
+        // The old run's rows must not be clickable under the new one.
+        self.data = Data::default();
+        self.loaded = false;
         self.expanded.clear();
         self.done = None;
     }
 
     fn reload(&self) -> Cmd<Msg> {
         let Some(id) = self.session else { return Cmd::none() };
-        let (db, pending) = (self.db.clone(), !self.show_all);
+        let (db, key) = (self.db.clone(), (id, self.show_all));
+        let pending = !self.show_all;
         Cmd::perform(
             async move {
                 db.call(move |s| -> juttusihti_core::Result<Box<Data>> {
@@ -223,7 +236,7 @@ impl State {
                 })
                 .await
             },
-            Msg::Loaded,
+            move |r| Msg::Loaded(key, r),
         )
     }
 
@@ -233,8 +246,8 @@ impl State {
         text: String,
         f: impl FnOnce(&mut juttusihti_core::store::Store) -> juttusihti_core::Result<ReviewUndo> + Send + 'static,
     ) -> Cmd<Msg> {
-        let db = self.db.clone();
-        Cmd::perform(async move { db.call(f).await.map(|undo| (text, undo)) }, Msg::Decided)
+        let (db, session) = (self.db.clone(), self.session.unwrap_or_default());
+        Cmd::perform(async move { db.call(f).await.map(|undo| (text, undo)) }, move |r| Msg::Decided(session, r))
     }
 
     /// The line shown after a decision on `target`.
@@ -279,7 +292,11 @@ impl State {
                     return self.reload();
                 }
             }
-            Msg::SessionsLoaded(Err(e)) | Msg::Loaded(Err(e)) | Msg::Decided(Err(e)) => self.error = Some(e),
+            Msg::Loaded(key, _) if Some(key) != self.session.map(|id| (id, self.show_all)) => {}
+            Msg::Decided(session, Ok(_)) if Some(session) != self.session => {}
+            Msg::SessionsLoaded(Err(e)) | Msg::Loaded(_, Err(e)) | Msg::Decided(_, Err(e)) | Msg::Undone(Err(e)) => {
+                self.error = Some(e)
+            }
             Msg::Select(SessionChoice(id, _)) => {
                 self.show_run(id);
                 return self.reload();
@@ -292,8 +309,9 @@ impl State {
                 self.show_all = on;
                 return self.reload();
             }
-            Msg::Loaded(Ok(d)) => {
+            Msg::Loaded(_, Ok(d)) => {
                 self.data = *d;
+                self.loaded = true;
                 if std::mem::take(&mut self.pick_tab) {
                     self.tab = first_tab(self.data.counts);
                 }
@@ -305,22 +323,22 @@ impl State {
             Msg::Retype(id, KindChoice(k)) => {
                 return self.act("Link type changed.".into(), move |s| s.retype_relationship(id, k));
             }
-            Msg::Decided(Ok(done)) => {
-                self.done = Some(done);
+            Msg::Decided(_, Ok(done)) => {
+                // A second click on the same button changes nothing; the first one can still be undone.
+                if !done.1.is_empty() {
+                    self.done = Some(done);
+                }
+                return self.reload();
+            }
+            Msg::Undone(Ok(restored)) => {
+                let text = if restored == 0 { "Nothing to undo: it was changed again since." } else { "Undone." };
+                self.done = Some((text.into(), ReviewUndo::default()));
                 return self.reload();
             }
             Msg::Undo => {
                 let Some((_, undo)) = self.done.take() else { return Cmd::none() };
                 let db = self.db.clone();
-                return Cmd::perform(
-                    async move {
-                        let restored = db.call(move |s| s.undo_review(&undo)).await?;
-                        let text =
-                            if restored == 0 { "Nothing to undo: it was changed again since." } else { "Undone." };
-                        Ok((text.to_string(), ReviewUndo::default()))
-                    },
-                    Msg::Decided,
-                );
+                return Cmd::perform(async move { db.call(move |s| s.undo_review(&undo)).await }, Msg::Undone);
             }
             Msg::Expand(id) => {
                 if !self.expanded.remove(&id) {
@@ -343,7 +361,7 @@ impl State {
         let selected = choices.iter().find(|c| Some(c.0) == self.session).cloned();
         let c = self.data.counts;
         let tabs = [
-            (Tab::Clickbait, format!("Clickbait & repeats ({})", c.relevance)),
+            (Tab::Clickbait, format!("Clickbait & repeats ({})", c.flagged)),
             (Tab::Names, format!("Names ({})", c.entities)),
             (Tab::Links, format!("Linked stories ({})", c.relationships)),
             (Tab::Summary, "Summary".into()),
@@ -382,6 +400,8 @@ impl State {
 
         let body: Element<'_, Msg> = if self.session.is_none() {
             style::note("Nothing here yet. Run an analysis and its findings appear here.").into()
+        } else if !self.loaded {
+            style::note("Loading…").into()
         } else {
             match self.tab {
                 Tab::Clickbait => self.view_clickbait(),
@@ -566,7 +586,7 @@ impl State {
 
 /// The tab a run opens on: the first with something unchecked.
 fn first_tab(c: ReviewCounts) -> Tab {
-    if c.relevance > 0 {
+    if c.flagged > 0 {
         Tab::Clickbait
     } else if c.entities > 0 {
         Tab::Names
@@ -693,7 +713,7 @@ mod tests {
     /// Venäjä in articles 1 (two roles) and 2 unchecked, and in 3 already wrong.
     fn data() -> Data {
         Data {
-            counts: ReviewCounts { entities: 1, relationships: 1, relevance: 0, has_summary: true },
+            counts: ReviewCounts { entities: 1, relationships: 1, has_summary: true, ..Default::default() },
             names: vec![NameRow {
                 entity_id: 1,
                 name: "Venäjä".into(),
@@ -733,7 +753,7 @@ mod tests {
     fn loaded() -> State {
         let mut s = state();
         let _ = s.open(1);
-        let _ = s.update(Msg::Loaded(Ok(Box::new(data()))));
+        let _ = s.update(Msg::Loaded((1, false), Ok(Box::new(data()))));
         s
     }
 
@@ -766,8 +786,10 @@ mod tests {
 
     #[test]
     fn the_first_tab_with_something_unchecked_opens() {
-        let c = |relevance, entities, relationships, has_summary| ReviewCounts {
-            relevance,
+        // Articles judged relevant do not make a run open on the clickbait tab.
+        let c = |flagged, entities, relationships, has_summary| ReviewCounts {
+            flagged,
+            relevance: 100,
             entities,
             relationships,
             has_summary,
@@ -785,11 +807,38 @@ mod tests {
         assert_eq!(s.tab, Tab::Names);
         // The last name was just decided: the reload must not move the user away.
         let left = ReviewCounts { entities: 0, ..data().counts };
-        let _ = s.update(Msg::Loaded(Ok(Box::new(Data { counts: left, ..data() }))));
+        let _ = s.update(Msg::Loaded((1, false), Ok(Box::new(Data { counts: left, ..data() }))));
         assert_eq!(s.tab, Tab::Names);
         let _ = s.update(Msg::Select(SessionChoice(2, "#2".into())));
-        let _ = s.update(Msg::Loaded(Ok(Box::new(Data { counts: left, ..data() }))));
+        let _ = s.update(Msg::Loaded((2, false), Ok(Box::new(Data { counts: left, ..data() }))));
         assert_eq!(s.tab, Tab::Links);
+    }
+
+    #[test]
+    fn another_runs_rows_never_show_under_the_chosen_run() {
+        let mut s = loaded();
+        let _ = s.update(Msg::Select(SessionChoice(2, "#2".into())));
+        assert!(!s.loaded && s.data.names.is_empty(), "the old rows go at once, so nothing can be clicked");
+        let _ = s.view();
+        let _ = s.update(Msg::Loaded((1, false), Ok(Box::new(data()))));
+        assert!(!s.loaded && s.data.names.is_empty(), "a late load of the old run is dropped");
+        let _ = s.update(Msg::Decided(1, Ok(("Venäjä marked wrong in 2 articles.".into(), undo()))));
+        assert!(s.done.is_none(), "so is the old run's result line");
+        let _ = s.update(Msg::Loaded((2, false), Ok(Box::new(data()))));
+        assert!(s.loaded && s.tab == Tab::Names);
+        // The same for a load from before "Show checked items" was switched on.
+        let _ = s.update(Msg::ShowAll(true));
+        let _ = s.update(Msg::Loaded((2, false), Ok(Box::default())));
+        assert!(!s.data.names.is_empty());
+    }
+
+    #[test]
+    fn a_double_click_keeps_the_undo() {
+        let mut s = loaded();
+        let _ = s.update(Msg::Decided(1, Ok(("241 names marked wrong.".into(), undo()))));
+        // The second click found nothing left to change.
+        let _ = s.update(Msg::Decided(1, Ok(("241 names marked wrong.".into(), ReviewUndo::default()))));
+        assert!(s.can_undo());
     }
 
     #[test]
@@ -814,18 +863,19 @@ mod tests {
     #[test]
     fn undo_is_offered_for_the_latest_decision_only() {
         let mut s = loaded();
-        let _ = s.update(Msg::Decided(Ok(("Venäjä marked wrong in 2 articles.".into(), undo()))));
+        let _ = s.update(Msg::Decided(1, Ok(("Venäjä marked wrong in 2 articles.".into(), undo()))));
         assert_eq!(s.done.as_ref().unwrap().0, "Venäjä marked wrong in 2 articles.");
         assert!(s.can_undo());
         // A failed decision changed nothing, so the previous one can still be undone.
-        let _ = s.update(Msg::Decided(Err("boom".into())));
+        let _ = s.update(Msg::Decided(1, Err("boom".into())));
         assert!(s.can_undo() && s.error.as_deref() == Some("boom"));
         let _ = s.update(Msg::Undo);
         assert!(s.done.is_none());
-        let _ = s.update(Msg::Decided(Ok(("Undone.".into(), ReviewUndo::default()))));
-        assert!(s.done.is_some() && !s.can_undo(), "an undo cannot be undone");
+        let _ = s.update(Msg::Undone(Ok(2)));
+        assert_eq!(s.done.as_ref().unwrap().0, "Undone.");
+        assert!(!s.can_undo(), "an undo cannot be undone");
 
-        let _ = s.update(Msg::Decided(Ok(("x".into(), undo()))));
+        let _ = s.update(Msg::Decided(1, Ok(("x".into(), undo()))));
         let _ = s.update(Msg::Select(SessionChoice(2, "#2".into())));
         assert!(s.done.is_none(), "another run has other rows");
     }
