@@ -48,6 +48,10 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   Tailscale); the address is checked again before each run. Server keys are kept per server in
   the system's secret store.
 
+### Fixed
+
+- A thin bright line no longer shows under the article picture at some window sizes.
+
 ## [0.8.2] - 2026-12-19
 
 Juttusihti now shows its version and tells you, quietly, when a newer one is out. Search words

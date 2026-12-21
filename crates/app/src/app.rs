@@ -326,10 +326,20 @@ async fn load_preview(db: Db, data_dir: PathBuf, id: ArticleId, mark_read: bool)
 /// The article picture strip across the top of the reading pane.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HeroLayout {
-    /// Height of the strip, which the picture fills edge to edge.
+    /// Height of the strip, which the fade covers and the picture fills to
+    /// [`HeroLayout::picture_height`].
     strip: f32,
     /// The part of the picture (in its pixels) that shows; `None` for all of it.
     crop: Option<iced::Rectangle<u32>>,
+}
+
+impl HeroLayout {
+    /// The picture stops a pixel above the bottom of its fade. The strip's height
+    /// is rarely a whole number of pixels, and the renderer then fades the last
+    /// row only partly, while the picture fills it: a bright line under the buttons.
+    fn picture_height(&self) -> f32 {
+        self.strip - 1.0
+    }
 }
 
 /// Lays out the article picture for the pane's size. The strip is the
@@ -2571,7 +2581,9 @@ impl App {
                     iced::widget::image::Handle::Rgba { width, height, .. } => (*width, *height),
                     _ => (0, 0),
                 };
-                let HeroLayout { strip, crop } = hero_layout(pane, pic_w, pic_h);
+                let layout = hero_layout(pane, pic_w, pic_h);
+                let HeroLayout { strip, crop } = layout;
+                let pic_height = layout.picture_height();
                 // The text sets the hero's height (at least the picture's), and the
                 // picture and its fade sit under it.
                 let text_over = row![
@@ -2586,7 +2598,7 @@ impl App {
                         .max_width(width),
                 ];
                 let mut picture =
-                    iced::widget::image(handle.clone()).content_fit(ContentFit::Cover).width(Fill).height(strip);
+                    iced::widget::image(handle.clone()).content_fit(ContentFit::Cover).width(Fill).height(pic_height);
                 if let Some(crop) = crop {
                     picture = picture.crop(crop);
                 }
@@ -2596,7 +2608,9 @@ impl App {
                     // The CPU renderer (tiny-skia) ignores an image's own clip
                     // bounds, so the cropped picture would spill below the hero.
                     // A clipping stack draws it in a layer cut to the hero instead.
-                    .push_under(stack![Space::new().width(Fill).height(strip), picture].height(strip).clip(true))
+                    .push_under(
+                        stack![Space::new().width(Fill).height(pic_height), picture].height(pic_height).clip(true),
+                    )
                     .width(Fill);
                 column![hero, container(rest).padding(SPACE[4]).max_width(width)].spacing(0).into()
             }
@@ -3952,6 +3966,16 @@ mod tests {
         // Empty sizes keep the least height and crop nothing.
         for (w, pw, ph) in [(0.0, 1600, 900), (800.0, 0, 900), (800.0, 1600, 0)] {
             assert_eq!(lay(w, 1000.0, pw, ph), HeroLayout { strip: 300.0, crop: None });
+        }
+    }
+
+    #[test]
+    fn hero_picture_ends_above_the_bottom_of_its_fade() {
+        // Window sizes give the strip a fractional height, so its last pixel row
+        // is only partly faded; picture in that row shows as a bright line.
+        for height in 400..1200 {
+            let l = hero_layout(Size::new(1306.0, height as f32), 1600, 900);
+            assert!(l.picture_height() <= l.strip - 1.0, "pane height {height}: {l:?}");
         }
     }
 
