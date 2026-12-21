@@ -93,7 +93,10 @@ pub struct LabelRow {
 pub struct CooccurrenceRow {
     pub a: String,
     pub b: String,
+    /// Articles naming both, whether or not anyone has checked it.
     pub articles: i64,
+    /// Of those, articles where both names are confirmed.
+    pub confirmed: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -310,21 +313,24 @@ impl Analytics {
         Ok(rows.collect::<duckdb::Result<_>>()?)
     }
 
-    /// Pairs of confirmed entities that appear in the same articles.
+    /// Pairs of names that appear in the same articles, except where one was
+    /// marked wrong.
     pub fn entity_cooccurrence(&self, window: Window, min_articles: i64, limit: i64) -> Result<Vec<CooccurrenceRow>> {
         let mut stmt = self.conn.prepare(
             "WITH m AS (
-                SELECT DISTINCT ae.article_id, e.id, e.name FROM article_entities ae
+                SELECT ae.article_id, e.id, e.name, bool_or(ae.status = 'confirmed') AS confirmed
+                FROM article_entities ae
                 JOIN entities e ON e.id = ae.entity_id
                 JOIN articles a ON a.id = ae.article_id
-                WHERE ae.status = 'confirmed' AND a.effective_at >= ?1 AND a.effective_at < ?2)
-             SELECT x.name, y.name, count(*) AS n
+                WHERE ae.status <> 'rejected' AND a.effective_at >= ?1 AND a.effective_at < ?2
+                GROUP BY ae.article_id, e.id, e.name)
+             SELECT x.name, y.name, count(*) AS n, count(*) FILTER (WHERE x.confirmed AND y.confirmed)
              FROM m x JOIN m y ON x.article_id = y.article_id AND x.id < y.id
              GROUP BY x.name, y.name HAVING count(*) >= ?3
              ORDER BY n DESC, x.name, y.name LIMIT ?4",
         )?;
         let rows = stmt.query_map(params![window.from, window.to, min_articles, limit], |r| {
-            Ok(CooccurrenceRow { a: r.get(0)?, b: r.get(1)?, articles: r.get(2)? })
+            Ok(CooccurrenceRow { a: r.get(0)?, b: r.get(1)?, articles: r.get(2)?, confirmed: r.get(3)? })
         })?;
         Ok(rows.collect::<duckdb::Result<_>>()?)
     }

@@ -235,3 +235,36 @@ fn usage_report_shows_server_name() {
         ]
     );
 }
+
+#[test]
+fn names_together_count_unchecked_but_never_wrong_ones() {
+    let mut s = Store::open_in_memory().unwrap();
+    let f =
+        s.add_feed(&NewFeed { url: "https://a.example/rss".into(), title: "A".into(), ..Default::default() }).unwrap();
+    s.ingest(f, &[article("1", "one", OCT1), article("2", "two", OCT1 + 1), article("3", "three", OCT1 + 2)]).unwrap();
+    let ids: Vec<i64> = (1..=3)
+        .map(|i| s.conn().query_row("SELECT id FROM articles WHERE guid = ?1", [i.to_string()], |r| r.get(0)).unwrap())
+        .collect();
+    let ru = s.resolve_entity(EntityKind::Place, "Venäjä").unwrap();
+    let ua = s.resolve_entity(EntityKind::Place, "Ukraina").unwrap();
+    // One: both confirmed, and one of them also has an unchecked second role.
+    s.link_entity(ids[0], ru, "mentioned", None, Origin::User, None).unwrap();
+    s.link_entity(ids[0], ua, "mentioned", None, Origin::User, None).unwrap();
+    s.link_entity(ids[0], ru, "event_location", None, Origin::Ai, None).unwrap();
+    // Two: nobody has checked them. Three: one was marked wrong.
+    for id in &ids[1..] {
+        s.link_entity(*id, ru, "mentioned", None, Origin::Ai, None).unwrap();
+        s.link_entity(*id, ua, "mentioned", None, Origin::Ai, None).unwrap();
+    }
+    s.conn()
+        .execute(
+            "UPDATE article_entities SET status = 'rejected' WHERE article_id = ?1 AND entity_id = ?2",
+            [ids[2], ua],
+        )
+        .unwrap();
+
+    let a = Analytics::snapshot(s.conn(), &Limits::default()).unwrap();
+    let co = a.entity_cooccurrence(window(0), 1, 10).unwrap();
+    assert_eq!(co.len(), 1);
+    assert_eq!((co[0].articles, co[0].confirmed), (2, 1));
+}

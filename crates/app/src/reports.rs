@@ -188,8 +188,9 @@ impl State {
                 header,
                 style::intro(
                     "Computed by DuckDB on a read-only snapshot of the local database.",
-                    "Computed by DuckDB on a read-only snapshot of the local database. Only confirmed labels and \
-                     entities are counted unless noted.",
+                    "Computed by DuckDB on a read-only snapshot of the local database. Label charts count confirmed \
+                     labels only. Names the AI found are counted unless you marked them wrong, with the confirmed \
+                     number shown.",
                 ),
             ]
             .spacing(SPACE[1]),
@@ -224,9 +225,9 @@ impl State {
             lines(d.labels_by_source.iter().map(|c| format!("{} · {}: {}", c.label, c.source, c.articles))),
         ));
         col = col.push(section(
-            "Entities appearing together",
+            "Names appearing together",
             Report::Cooccurrence,
-            lines(d.cooccurrence.iter().map(|c| format!("{} + {}: {} articles", c.a, c.b, c.articles))),
+            lines(d.cooccurrence.iter().map(pair_text)),
         ));
         col = col.push(section(
             "Relevance and clickbait",
@@ -338,6 +339,12 @@ fn volume_view(rows: &[VolumeRow]) -> Element<'_, Msg> {
 }
 
 /// Compact trend table: one line per key, counts per bucket in order.
+/// "Venäjä + Ukraina: 5 articles (2 confirmed)".
+fn pair_text(c: &CooccurrenceRow) -> String {
+    let noun = if c.articles == 1 { "article" } else { "articles" };
+    format!("{} + {}: {} {noun} ({} confirmed)", c.a, c.b, c.articles, c.confirmed)
+}
+
 fn trend_view(rows: &[TrendRow], bucket: &str, show_confirmed: bool) -> Element<'static, Msg> {
     let mut keys: Vec<String> = Vec::new();
     for r in rows {
@@ -417,8 +424,10 @@ fn export(d: &Data, report: Report) -> (&'static str, String) {
         Report::Cooccurrence => (
             "entity-cooccurrence",
             to_csv(
-                &["entity_a", "entity_b", "articles"],
-                d.cooccurrence.iter().map(|c| vec![c.a.clone().into(), c.b.clone().into(), c.articles.into()]),
+                &["entity_a", "entity_b", "articles", "confirmed"],
+                d.cooccurrence
+                    .iter()
+                    .map(|c| vec![c.a.clone().into(), c.b.clone().into(), c.articles.into(), c.confirmed.into()]),
             ),
         ),
         Report::Relevance => (
@@ -475,5 +484,18 @@ fn export(d: &Data, report: Report) -> (&'static str, String) {
                 }),
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pair_says_how_much_is_confirmed() {
+        let c =
+            |articles, confirmed| CooccurrenceRow { a: "Venäjä".into(), b: "Ukraina".into(), articles, confirmed };
+        assert_eq!(pair_text(&c(5, 2)), "Venäjä + Ukraina: 5 articles (2 confirmed)");
+        assert_eq!(pair_text(&c(1, 0)), "Venäjä + Ukraina: 1 article (0 confirmed)");
     }
 }
