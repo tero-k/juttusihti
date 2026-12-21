@@ -57,13 +57,13 @@ fn queues_are_scoped_to_their_session() {
     assert_eq!((c.entities, c.relationships, c.relevance, c.has_summary), (1, 1, 2, false));
     assert_eq!(s.review_counts(s2).unwrap().entities, 1);
 
-    let m = s.session_mentions(s1, true, 100).unwrap();
+    let m = s.session_names(s1, true, 100).unwrap().remove(0).mentions;
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].entity_name, "Helsinki");
     assert_eq!(m[0].evidence.as_deref(), Some("Helsingistä"));
     s.decide_review(ReviewTarget::Mention(m[0].mention_id), Status::Confirmed).unwrap();
-    assert!(s.session_mentions(s1, true, 100).unwrap().is_empty());
-    assert_eq!(s.session_mentions(s1, false, 100).unwrap().len(), 1, "decided items stay visible in the full list");
+    assert!(s.session_names(s1, true, 100).unwrap().is_empty());
+    assert_eq!(s.session_names(s1, false, 100).unwrap().len(), 1, "decided items stay visible in the full list");
 
     let r = s.session_relationships(s1, true, 100).unwrap();
     assert_eq!(r[0].kind, RelationshipKind::SameEvent);
@@ -72,7 +72,7 @@ fn queues_are_scoped_to_their_session() {
     assert_eq!((all[0].kind, all[0].status), (RelationshipKind::FollowUp, Status::Confirmed));
 
     let rel = s.session_relevance(s1, true, 100).unwrap();
-    assert_eq!(rel[0].class, "relevant", "relevant articles are listed first");
+    assert_eq!(rel[0].class, "clickbait", "decisions that change something are listed first");
     assert_eq!(
         s.decide_review(ReviewTarget::All { session: s1, kind: ReviewKind::Relevance }, Status::Confirmed)
             .unwrap()
@@ -244,4 +244,63 @@ fn deciding_a_missing_row_is_not_found() {
         assert!(matches!(s.decide_review(t, Status::Confirmed), Err(Error::NotFound)), "{t:?}");
     }
     assert!(matches!(s.retype_relationship(999, RelationshipKind::Related), Err(Error::NotFound)));
+}
+
+#[test]
+fn names_are_grouped_with_the_most_mentioned_first() {
+    let (mut s, ids, s1, _) = seeded();
+    let sg = suggestion(&s, s1, "extraction");
+    let oulu = s.resolve_entity(EntityKind::Place, "Oulu").unwrap();
+    let hki = s.resolve_entity(EntityKind::Place, "Helsinki").unwrap();
+    let akaa = s.resolve_entity(EntityKind::Place, "akaa").unwrap();
+    for (article, entity, role) in [
+        (ids[0], oulu, "mentioned"),
+        (ids[0], hki, "event_location"),
+        (ids[0], hki, "mentioned"),
+        (ids[1], hki, "mentioned"),
+        (ids[2], akaa, "mentioned"),
+    ] {
+        s.link_entity(article, entity, role, None, Origin::Ai, Some(sg)).unwrap();
+    }
+    let names = s.session_names(s1, true, 100).unwrap();
+    assert_eq!(names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Helsinki", "akaa", "Oulu"]);
+    assert_eq!((names[0].articles, names[0].unchecked, names[0].mentions.len()), (2, 3, 3));
+    assert_eq!(s.review_counts(s1).unwrap().entities, 3, "names, not mentions");
+
+    let first = s.session_names(s1, true, 1).unwrap();
+    assert_eq!((first.len(), first[0].mentions.len()), (1, 3), "the limit never cuts a name in half");
+    let undo = s.decide_review(ReviewTarget::Name { session: s1, entity: hki }, Status::Confirmed).unwrap();
+    assert_eq!(undo.len(), 3, "both roles in one article are decided");
+    let all = s.session_names(s1, false, 100).unwrap();
+    assert_eq!((all[0].name.as_str(), all[0].unchecked), ("Helsinki", 0));
+}
+
+#[test]
+fn checked_items_include_the_wrong_ones() {
+    let (mut s, ids, s1, _) = seeded();
+    let sg = suggestion(&s, s1, "extraction");
+    let hki = s.resolve_entity(EntityKind::Place, "Helsinki").unwrap();
+    s.link_entity(ids[0], hki, "mentioned", None, Origin::Ai, Some(sg)).unwrap();
+    s.relate(ids[0], ids[1], RelationshipKind::Related, Origin::Ai, None, None, Some(sg)).unwrap();
+    s.record_relevance(ids[0], Some(s1), "clickbait", None, Origin::Ai, Some(sg)).unwrap();
+    for kind in [ReviewKind::Entities, ReviewKind::Relationships, ReviewKind::Relevance] {
+        assert_eq!(s.decide_review(ReviewTarget::All { session: s1, kind }, Status::Rejected).unwrap().len(), 1);
+    }
+    assert!(s.session_names(s1, true, 10).unwrap().is_empty());
+    assert!(s.session_relationships(s1, true, 10).unwrap().is_empty());
+    assert!(s.session_relevance(s1, true, 10).unwrap().is_empty());
+    assert_eq!(s.session_names(s1, false, 10).unwrap()[0].mentions[0].status, Status::Rejected);
+    assert_eq!(s.session_relationships(s1, false, 10).unwrap()[0].status, Status::Rejected);
+    assert_eq!(s.session_relevance(s1, false, 10).unwrap()[0].status, Status::Rejected);
+}
+
+#[test]
+fn clickbait_and_repeats_come_first() {
+    let (s, ids, s1, _) = seeded();
+    for (id, class) in ids.iter().zip(["relevant", "low_information", "clickbait", "duplicate"]) {
+        s.record_relevance(*id, Some(s1), class, None, Origin::Ai, None).unwrap();
+    }
+    let rows = s.session_relevance(s1, true, 10).unwrap();
+    let classes: Vec<_> = rows.iter().map(|r| r.class.as_str()).collect();
+    assert_eq!(classes, ["clickbait", "duplicate", "low_information", "relevant"]);
 }

@@ -25,6 +25,20 @@ pub struct MentionRow {
     pub status: Status,
 }
 
+/// A name and its mentions in one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRow {
+    pub entity_id: i64,
+    pub name: String,
+    pub kind: EntityKind,
+    /// Different articles among `mentions`.
+    pub articles: u64,
+    /// Mentions nobody has checked.
+    pub unchecked: u64,
+    /// Newest article first.
+    pub mentions: Vec<MentionRow>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelationshipRow {
     pub id: i64,
@@ -50,6 +64,7 @@ pub struct RelevanceRow {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReviewCounts {
+    /// Different names with an unchecked mention.
     pub entities: u64,
     pub relationships: u64,
     pub relevance: u64,
@@ -179,8 +194,9 @@ fn unchecked(c: &Connection, kind: ReviewKind, session: i64, entity: Option<i64>
 const RELEVANCE_CLASSES: [&str; 6] =
     ["relevant", "possibly_relevant", "unrelated", "duplicate", "low_information", "clickbait"];
 
+/// Unchecked items only, or all of them with the ones marked wrong.
 fn status_filter(only_pending: bool) -> &'static str {
-    if only_pending { "= 'suggested'" } else { "<> 'rejected'" }
+    if only_pending { "= 'suggested'" } else { "IS NOT NULL" }
 }
 
 impl Store {
@@ -190,7 +206,7 @@ impl Store {
         let count = |sql: &str| -> Result<u64> { Ok(c.query_row(sql, [session], |r| r.get::<_, i64>(0))? as u64) };
         Ok(ReviewCounts {
             entities: count(
-                "SELECT count(*) FROM article_entities ae JOIN ai_suggestions s ON s.id = ae.suggestion_id
+                "SELECT count(DISTINCT ae.entity_id) FROM article_entities ae JOIN ai_suggestions s ON s.id = ae.suggestion_id
                  WHERE s.session_id = ?1 AND ae.status = 'suggested'",
             )?,
             relationships: count(
@@ -202,32 +218,56 @@ impl Store {
         })
     }
 
-    pub fn session_mentions(&self, session: i64, only_pending: bool, limit: u32) -> Result<Vec<MentionRow>> {
-        let sql = format!(
+    /// A session's names with their mentions, most articles first. `limit`
+    /// counts names; a listed name always has all its mentions.
+    pub fn session_names(&self, session: i64, only_pending: bool, limit: u32) -> Result<Vec<NameRow>> {
+        let filter = status_filter(only_pending);
+        let mut names = self.conn().prepare(&format!(
+            "SELECT e.id, e.name, e.kind, count(DISTINCT ae.article_id) AS articles,
+                    count(*) FILTER (WHERE ae.status = 'suggested')
+             FROM article_entities ae
+             JOIN ai_suggestions s ON s.id = ae.suggestion_id
+             JOIN entities e ON e.id = ae.entity_id
+             WHERE s.session_id = ?1 AND ae.status {filter}
+             GROUP BY e.id ORDER BY articles DESC, e.name COLLATE NOCASE, e.id LIMIT ?2"
+        ))?;
+        let mut mentions = self.conn().prepare(&format!(
             "SELECT ae.id, a.id, a.title, e.id, e.name, e.kind, ae.role, ae.evidence, ae.status
              FROM article_entities ae
              JOIN ai_suggestions s ON s.id = ae.suggestion_id
              JOIN articles a ON a.id = ae.article_id
              JOIN entities e ON e.id = ae.entity_id
-             WHERE s.session_id = ?1 AND ae.status {}
-             ORDER BY e.name COLLATE NOCASE, a.effective_at DESC LIMIT ?2",
-            status_filter(only_pending)
-        );
-        let mut stmt = self.conn().prepare(&sql)?;
-        let rows = stmt.query_map(params![session, limit], |r| {
-            Ok(MentionRow {
-                mention_id: r.get(0)?,
-                article_id: r.get(1)?,
-                article_title: r.get(2)?,
-                entity_id: r.get(3)?,
-                entity_name: r.get(4)?,
-                kind: r.get(5)?,
-                role: r.get(6)?,
-                evidence: r.get(7)?,
-                status: r.get(8)?,
+             WHERE s.session_id = ?1 AND ae.entity_id = ?2 AND ae.status {filter}
+             ORDER BY a.effective_at DESC, ae.id"
+        ))?;
+        let rows = names.query_map(params![session, limit], |r| {
+            Ok(NameRow {
+                entity_id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                articles: r.get::<_, i64>(3)? as u64,
+                unchecked: r.get::<_, i64>(4)? as u64,
+                mentions: Vec::new(),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for name in &mut out {
+            let rows = mentions.query_map([session, name.entity_id], |r| {
+                Ok(MentionRow {
+                    mention_id: r.get(0)?,
+                    article_id: r.get(1)?,
+                    article_title: r.get(2)?,
+                    entity_id: r.get(3)?,
+                    entity_name: r.get(4)?,
+                    kind: r.get(5)?,
+                    role: r.get(6)?,
+                    evidence: r.get(7)?,
+                    status: r.get(8)?,
+                })
+            })?;
+            name.mentions = rows.collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(out)
     }
 
     pub fn session_relationships(&self, session: i64, only_pending: bool, limit: u32) -> Result<Vec<RelationshipRow>> {
@@ -345,7 +385,8 @@ impl Store {
             "SELECT r.id, a.id, a.title, r.class, r.reason, r.status
              FROM article_relevance r JOIN articles a ON a.id = r.article_id
              WHERE r.session_id = ?1 AND r.status {}
-             ORDER BY CASE r.class WHEN 'relevant' THEN 0 WHEN 'possibly_relevant' THEN 1 ELSE 2 END,
+             ORDER BY CASE r.class WHEN 'clickbait' THEN 0 WHEN 'duplicate' THEN 1 WHEN 'unrelated' THEN 2
+                      WHEN 'low_information' THEN 3 WHEN 'possibly_relevant' THEN 4 ELSE 5 END,
                       a.effective_at DESC LIMIT ?2",
             status_filter(only_pending)
         );

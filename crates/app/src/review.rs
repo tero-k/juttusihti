@@ -175,7 +175,7 @@ impl State {
                     };
                     Ok(Box::new(Data {
                         counts: s.review_counts(id)?,
-                        mentions: s.session_mentions(id, pending, LIMIT)?,
+                        mentions: s.session_names(id, pending, LIMIT)?.into_iter().flat_map(|n| n.mentions).collect(),
                         relationships: s.session_relationships(id, pending, LIMIT)?,
                         relevance: s.session_relevance(id, pending, LIMIT)?,
                         summary,
