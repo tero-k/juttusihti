@@ -275,6 +275,9 @@ pub struct LocationRow {
     pub id: i64,
     pub article_id: ArticleId,
     pub article_title: String,
+    pub feed_name: String,
+    /// Publication time of the article (or fetch time), UTC unix seconds.
+    pub effective_at: i64,
     pub place_name: String,
     pub country: Option<String>,
     /// `(latitude, longitude)` when known.
@@ -294,8 +297,8 @@ impl Store {
     pub fn locations(&self, session: Option<i64>, limit: u32) -> Result<Vec<LocationRow>> {
         let mut stmt = self.conn().prepare(
             "SELECT l.id, a.id, a.title, l.place_name, l.country, l.latitude, l.longitude, l.role, l.evidence,
-                    l.coordinate_source, l.ambiguous, l.origin, l.status, l.lookup_note
-             FROM article_locations l JOIN articles a ON a.id = l.article_id
+                    l.coordinate_source, l.ambiguous, l.origin, l.status, l.lookup_note, f.title, a.effective_at
+             FROM article_locations l JOIN articles a ON a.id = l.article_id JOIN feeds f ON f.id = a.feed_id
              WHERE l.status <> 'rejected'
                AND (?1 IS NULL OR l.article_id IN (SELECT article_id FROM analysis_session_articles WHERE session_id = ?1))
              ORDER BY l.latitude IS NULL, l.place_name COLLATE NOCASE, a.effective_at DESC LIMIT ?2",
@@ -316,6 +319,8 @@ impl Store {
                 origin: r.get(11)?,
                 status: r.get(12)?,
                 lookup_note: r.get(13)?,
+                feed_name: r.get(14)?,
+                effective_at: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -328,9 +333,7 @@ impl Store {
     pub fn set_location_coordinates(&self, id: i64, coordinates: Option<(f64, f64)>) -> Result<()> {
         let n = match coordinates {
             Some((lat, lon)) => {
-                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) || !lat.is_finite() || !lon.is_finite() {
-                    return Err(Error::Invalid("coordinates out of range".into()));
-                }
+                check_coordinates(lat, lon)?;
                 self.conn().execute(
                     "UPDATE article_locations SET latitude = ?2, longitude = ?3, coordinate_source = 'user',
                             status = 'confirmed', ambiguous = 0, lookup_note = NULL WHERE id = ?1",
@@ -346,8 +349,80 @@ impl Store {
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
     }
 
+    /// Confirms the suggested ones among `ids`; returns how many changed.
+    pub fn confirm_locations(&mut self, ids: &[i64]) -> Result<usize> {
+        self.each_location(ids, |tx, id| {
+            Ok(tx
+                .prepare_cached(
+                    "UPDATE article_locations SET status = 'confirmed' WHERE id = ?1 AND status = 'suggested'",
+                )?
+                .execute([id])?)
+        })
+    }
+
+    /// Rejects `ids`; returns how many changed.
+    pub fn reject_locations(&mut self, ids: &[i64]) -> Result<usize> {
+        self.each_location(ids, |tx, id| {
+            Ok(tx
+                .prepare_cached(
+                    "UPDATE article_locations SET status = 'rejected' WHERE id = ?1 AND status <> 'rejected'",
+                )?
+                .execute([id])?)
+        })
+    }
+
+    /// Places (or clears) all of `ids` like [`Self::set_location_coordinates`],
+    /// leaving rejected ones alone; returns how many changed.
+    pub fn set_locations_coordinates(&mut self, ids: &[i64], coordinates: Option<(f64, f64)>) -> Result<usize> {
+        if let Some((lat, lon)) = coordinates {
+            check_coordinates(lat, lon)?;
+        }
+        self.each_location(ids, |tx, id| {
+            Ok(match coordinates {
+                Some((lat, lon)) => tx
+                    .prepare_cached(
+                        "UPDATE article_locations SET latitude = ?2, longitude = ?3, coordinate_source = 'user',
+                                status = 'confirmed', ambiguous = 0, lookup_note = NULL
+                         WHERE id = ?1 AND status <> 'rejected'",
+                    )?
+                    .execute(params![id, lat, lon])?,
+                None => tx
+                    .prepare_cached(
+                        "UPDATE article_locations SET latitude = NULL, longitude = NULL, coordinate_source = 'cleared',
+                                ambiguous = 0, lookup_note = NULL
+                         WHERE id = ?1 AND status <> 'rejected'",
+                    )?
+                    .execute([id])?,
+            })
+        })
+    }
+
+    /// Runs `f` for every id in one transaction and adds up the changed rows.
+    fn each_location(
+        &mut self,
+        ids: &[i64],
+        f: impl Fn(&rusqlite::Transaction<'_>, i64) -> Result<usize>,
+    ) -> Result<usize> {
+        let tx = self.conn_mut().transaction()?;
+        let mut changed = 0;
+        for id in ids {
+            changed += f(&tx, *id)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn decide_location(&self, id: i64, status: Status) -> Result<()> {
         let n = self.conn().execute("UPDATE article_locations SET status = ?2 WHERE id = ?1", params![id, status])?;
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+    }
+}
+
+fn check_coordinates(lat: f64, lon: f64) -> Result<()> {
+    // The ranges also turn away NaN and infinities.
+    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+        Ok(())
+    } else {
+        Err(Error::Invalid("coordinates out of range".into()))
     }
 }

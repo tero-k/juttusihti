@@ -20,6 +20,7 @@ pub mod feed;
 pub mod fulltext;
 pub mod graph;
 pub mod headlines;
+pub mod map_places;
 pub mod model;
 pub mod normalize;
 pub mod opml_io;
