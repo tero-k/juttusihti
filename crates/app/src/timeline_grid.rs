@@ -155,25 +155,28 @@ fn polygon(points: &[(f32, f32)], origin: Point) -> Path {
 /// The dates above the grid, which stay while it scrolls.
 pub struct Header<'a> {
     pub period: &'a Period,
+    /// The CPU renderer cuts text that is redrawn without a cache.
+    pub cache: &'a Cache,
 }
 
 impl canvas::Program<Msg> for Header<'_> {
     type State = ();
 
     fn draw(&self, _: &(), renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
         let slots = self.period.slots();
         let w = slot_width(bounds.width, slots);
         let format = if self.period.kind == PeriodKind::Year { "%-m/%Y" } else { "%-d.%-m." };
-        for i in (0..slots).step_by(label_step(w)) {
-            frame.fill_text(label(
-                self.period.days[i].strftime(format).to_string(),
-                Point::new(NAME_WIDTH + (i as f32 + 0.5) * w - GAP / 2.0, bounds.height / 2.0),
-                tokens(theme).muted,
-                Alignment::Center,
-            ));
-        }
-        vec![frame.into_geometry()]
+        let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
+            for i in (0..slots).step_by(label_step(w)) {
+                frame.fill_text(label(
+                    self.period.days[i].strftime(format).to_string(),
+                    Point::new(NAME_WIDTH + (i as f32 + 0.5) * w - GAP / 2.0, bounds.height / 2.0),
+                    tokens(theme).muted,
+                    Alignment::Center,
+                ));
+            }
+        });
+        vec![geometry]
     }
 }
 

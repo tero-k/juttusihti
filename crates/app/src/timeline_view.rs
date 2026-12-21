@@ -94,6 +94,7 @@ pub struct State {
     hover: Option<Hover>,
     error: Option<String>,
     cache: Cache,
+    header_cache: Cache,
     grid_run: u64,
     list_run: u64,
     story_run: u64,
@@ -176,6 +177,7 @@ impl State {
             hover: None,
             error: None,
             cache: Cache::new(),
+            header_cache: Cache::new(),
             grid_run: 0,
             list_run: 0,
             story_run: 0,
@@ -230,6 +232,7 @@ impl State {
         self.error = None;
         self.hover = None;
         self.cache.clear();
+        self.header_cache.clear();
         // A label or feed deleted elsewhere would leave an empty grid with no filter in sight.
         let gone = |id: Option<i64>, found: &[(i64, String, u64)]| id.is_some_and(|id| found.iter().all(|c| c.0 != id));
         let (label_gone, feed_gone) =
@@ -415,7 +418,9 @@ impl State {
             None => Space::new().into(),
         };
         column![
-            canvas_widget(Header { period: &shown.period }).width(Fill).height(HEADER_HEIGHT),
+            canvas_widget(Header { period: &shown.period, cache: &self.header_cache })
+                .width(Fill)
+                .height(HEADER_HEIGHT),
             tooltip(grid, tip, tooltip::Position::FollowCursor).gap(SPACE[1]),
         ]
         .width(Fill)
