@@ -35,6 +35,10 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ### Changed
 
+- The timeline shows your news by category: groups and their categories as rows, darker squares
+  for more news, and the headlines of a clicked square beside the grid. It stays readable with
+  many feeds and no longer stops at 2,000 articles. Its label and source lists hold only what has
+  news in the period, with counts.
 - Review is now called Check AI findings, says what it is for and what each choice changes, and
   is optional. Names have one row each instead of one per article, clickbait and repeats come
   first, and Undo takes back the latest choice.
@@ -55,6 +59,8 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ### Fixed
 
+- Hiding a category no longer hides all uncategorized news from the article list as well.
+- Picking a label that only AI had suggested no longer empties the timeline.
 - AI findings marked wrong can be listed again and changed; they used to disappear for good.
 - A thin bright line no longer shows under the article picture at some window sizes.
 

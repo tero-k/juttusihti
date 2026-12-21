@@ -247,8 +247,10 @@ tokenizer, or AI-assisted query expansion.
 - **M7 Visual research**: done (relationship map, timeline, geographic map).
   - Relationship map: Canvas graph capped at 150 nodes, with a hop limit, filters,
     zoom/pan, selection and links drawn solid when confirmed and dashed for AI suggestions.
-  - Timeline: source lanes, story threads, events with known dates only, a volume histogram,
-    zoom, pan and filters.
+  - Timeline: news per category and day, week or month, with no article limit; a square's
+    headlines, whole stories, events with known dates, and label and source filters with counts.
+    The counts apply the category rule in Rust (`timeline.rs`) and the lists in SQL
+    (`category_membership`); a test keeps the two in step.
   - Geographic map: OpenStreetMap raster tiles, following the
     [tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
     - Tiles stay off until the user enables them, with a notice that the viewing area is

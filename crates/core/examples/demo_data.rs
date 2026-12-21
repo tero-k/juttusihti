@@ -20,7 +20,7 @@ use juttusihti_core::category_limits::Detail;
 use juttusihti_core::category_simplify::{DraftGroup, DraftTarget, SimplifyDraft};
 use juttusihti_core::pricing::Provider;
 use juttusihti_core::store::Store;
-use juttusihti_core::{NewArticle, NewFeed, NewTerm, Origin, now};
+use juttusihti_core::{NewArticle, NewFeed, NewTerm, Origin, RelationshipKind, now};
 
 /// A feed: title, host, folder, and its stories.
 struct Feed {
@@ -32,6 +32,29 @@ struct Feed {
 
 /// A story: headline, publisher categories, hours ago, read, and its text.
 struct Story(&'static str, &'static [&'static str], i64, bool, &'static str);
+
+/// Older, already read stories, so that the timeline has some history: feed, days ago, headline
+/// and publisher categories.
+const OLDER: &[(&str, i64, &str, &[&str])] = &[
+    ("Harbour Herald", 2, "Tram line vote moves to this week", &["Politics", "Transport"]),
+    ("Harbour Herald", 2, "Council debates parking fees until midnight", &["Politics"]),
+    ("Harbour Herald", 3, "Old crane in the harbour gets a new coat of paint", &["City"]),
+    ("Harbour Herald", 4, "Mayor answers questions on the budget", &["Politics"]),
+    ("Harbour Herald", 5, "Residents see the first plans for the tram line", &["Politics", "Transport"]),
+    ("Harbour Herald", 6, "Choir festival fills the market square", &["Culture"]),
+    ("Harbour Herald", 8, "Committee asks for a cheaper swimming hall", &["Politics"]),
+    ("Harbour Herald", 11, "Ferry timetable changes for the winter", &["Transport"]),
+    ("Harbour Herald", 13, "Two parties agree on the school network", &["Politics"]),
+    ("The Northern Ledger", 2, "Harbour traffic grew in the autumn", &["Economy"]),
+    ("The Northern Ledger", 4, "Sawmill hires forty people", &["Economy"]),
+    ("The Northern Ledger", 6, "Fewer empty shops on Main Street", &["Economy"]),
+    ("The Northern Ledger", 9, "Electricity costs less than a year ago", &["Energy"]),
+    ("Pitchside", 3, "United win away for the first time since spring", &[]),
+    ("Pitchside", 6, "Late goal settles the local derby", &[]),
+    ("Pitchside", 10, "Goalkeeper returns after a long injury", &[]),
+    ("Science Lantern", 4, "Old lake mud tells of a warmer century", &[]),
+    ("Science Lantern", 12, "Bats found wintering under the railway bridge", &[]),
+];
 
 const FEEDS: &[Feed] = &[
     Feed {
@@ -354,6 +377,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         s.ingest(feed, &entries)?;
     }
+    for (i, (feed, days, title, terms)) in OLDER.iter().enumerate() {
+        let guid = format!("older-{i}");
+        let entry = NewArticle {
+            url: Some(format!("https://archive.example/stories/{i}")),
+            guid: guid.clone(),
+            title: (*title).into(),
+            summary: Some((*title).into()),
+            content: None,
+            author: None,
+            published_at: Some(t - days * 86_400 - 1_800),
+            terms: terms.iter().map(|n| NewTerm { name: (*n).into(), scheme: String::new() }).collect(),
+        };
+        s.ingest(feed_ids[feed], &[entry])?;
+        read.push(guid);
+    }
     for guid in read {
         let id = s.conn().query_row("SELECT id FROM articles WHERE guid = ?1", [guid], |r| r.get(0))?;
         s.set_read(id, true)?;
@@ -415,6 +453,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let label = s.create_label(name)?;
         s.tag_article(tram, label, Origin::User, None)?;
     }
+
+    // The tram line's story, and the date of the vote.
+    let older = |title: &str| s.conn().query_row("SELECT id FROM articles WHERE title = ?1", [title], |r| r.get(0));
+    let (plans, vote): (i64, i64) =
+        (older("Residents see the first plans for the tram line")?, older("Tram line vote moves to this week")?);
+    s.relate(plans, vote, RelationshipKind::FollowUp, Origin::User, None, None, None)?;
+    s.relate(vote, tram, RelationshipKind::FollowUp, Origin::User, None, None, None)?;
+    let event = s.create_event("Council vote on the tram line", None, Some(t - 3 * 3_600), None, Origin::User)?;
+    s.link_event(tram, event, Origin::User, None)?;
 
     println!("{}", path.display());
     Ok(())

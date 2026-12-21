@@ -3061,6 +3061,20 @@ mod tests {
     }
 
     #[test]
+    fn the_timeline_answers_esc_and_organise() {
+        use crate::timeline_view::Msg;
+        let (mut app, _, _) = app_with_articles();
+        app.screen = Screen::Timeline;
+        app.timeline.select_something();
+        assert!(app.timeline.has_selection());
+        let _ = app.update(Message::Key(Key::Named(keyboard::key::Named::Escape), Default::default()));
+        assert!(!app.timeline.has_selection());
+        assert_eq!(app.screen, Screen::Timeline);
+        let _ = app.update(Message::Timeline(Msg::OpenOrganise));
+        assert_eq!(app.screen, Screen::Organise);
+    }
+
+    #[test]
     fn a_timeline_square_opens_in_the_reading_list() {
         let (mut app, a, b) = app_with_articles();
         app.scope = Scope::Feed(1);

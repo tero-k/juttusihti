@@ -188,6 +188,11 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub fn select_something(&mut self) {
+        self.selected = Some(Selected { mark: Mark::Row(TimelineRow::All), slot: 0, dates: (0, 0) });
+    }
+
     pub fn has_selection(&self) -> bool {
         self.selected.is_some()
     }

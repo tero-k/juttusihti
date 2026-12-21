@@ -443,7 +443,7 @@ these notes either way. Look here when something seems wrong.
 | --- | --- | --- | --- |
 | **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin; articles judged relevant come last | The reading list can leave the article out with **Hide dismissed**, unless it was judged relevant | Takes the judgement out of the reports |
 | **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles on the relationship map and in the reports, but not a pin on the Map |
-| **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Separates them on the timeline and the relationship map |
+| **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Takes them out of the story on the timeline and separates them on the relationship map |
 | **Summary** | The AI's overview of the run | Nothing to decide | |
 
 - Click a name to see its articles and decide them one by one.
@@ -465,8 +465,25 @@ week or month buckets, and export any report as CSV.
 
 ## Timeline, map and relationship map
 
-- **Timeline** shows articles per source, story threads and dated events. Drag to pan, scroll
-  to zoom.
+- **Timeline** shows how much news each category got, and when. Darker squares have more news.
+  - Rows are your groups, in the sidebar's order; click a group to open its categories. Only rows
+    with news in the period are shown. An article in several categories counts in each of them,
+    but once in its group and once in **All news**.
+  - A square is a day in **Week** and **Month**, a week in **Quarter** and a month in **Year**.
+    **‹** and **›** move one period, **Today** returns.
+  - Click a square to list its headlines beside the grid, the newest 200, and click a headline to
+    read it. **Show in reading list** opens all of the square's articles, with a chip such as
+    "Politics · 19.12."; its ✕ shows everything again. Click the square again or press Esc to
+    clear it.
+  - "part of a story, 3 articles" marks linked articles; click it to see the whole story from its
+    first mention. **Only linked stories** counts only those.
+  - The label and source lists hold only those with news in the period, with the number of
+    articles. Labels suggested by AI count too, unless you marked them wrong.
+  - Events with a known date get their own row (◆). Events without a date in the period are listed
+    beside the grid when no square is selected.
+  - Articles are placed by publication time, or by the time they were fetched when the feed gives
+    no date. Articles in a hidden category are left out, also when they are in another category
+    too, so a category can show fewer articles here than in the reading list.
 - **Map** shows places from articles. Map tiles stay off until you turn them on, because the
   area you view is then sent to the tile server; without them a coordinate grid is shown.
   Places named by AI have no coordinates of their own, so Juttusihti can look them up; see

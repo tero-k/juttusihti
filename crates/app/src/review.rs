@@ -30,8 +30,8 @@ const ABOUT_CLICKBAIT: &str = "Mark clickbait, a repeat, or an off-topic or thin
     Wrong takes the judgement out of the reports. Articles are never deleted.";
 const ABOUT_NAMES: &str = "People, organisations, places and topics the AI found. They are on the relationship map \
     already. Wrong removes the name from those articles, there and in the reports. Pins on the Map are not affected.";
-const ABOUT_LINKS: &str = "Articles the AI thinks belong together. They are already joined on the timeline and the \
-    relationship map. Wrong separates them; Correct turns the dashed line solid.";
+const ABOUT_LINKS: &str = "Articles the AI thinks belong together. The timeline already shows them as one story, and \
+    the relationship map joins them. Wrong separates them; Correct turns the dashed line solid.";
 const ABOUT_SUMMARY: &str = "Written by the AI from the articles in this run. Nothing to decide; check the cited \
     articles before relying on a point.";
 

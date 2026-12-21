@@ -51,7 +51,7 @@ The name is Finnish: *juttu* is a story, *sihti* a sieve.
 - **Check a claim.** One button has an AI check an article's factual claims against web
   sources, Wikipedia and published fact checks, and shows its sources.
   ([How it works](docs/fact-check.md))
-- **Step back and see the picture.** Labels, people and places, story threads, a timeline, a
+- **Step back and see the picture.** Labels, people and places, linked stories, a timeline by category, a
   map and reports of what your sources write about.
 
 | | |
