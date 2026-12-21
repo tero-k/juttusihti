@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::params_from_iter;
 use rusqlite::types::Value;
 
-use crate::categories::{CategoryId, CategoryNode, GroupId, membership};
+use crate::categories::{CategoryId, CategoryNode, GroupId};
 use crate::search::{SearchQuery, build_where, category_membership};
 use crate::store::Store;
 use crate::timeline_period::Period;
@@ -89,15 +89,10 @@ pub struct SquareList {
 }
 
 /// `FROM … WHERE …` for the articles of `from..to` under the text and link filters. The label and
-/// feed are left out, so each list of choices can ignore its own filter.
+/// feed are left out, so each list of choices can ignore its own filter, and so are hidden
+/// categories, which the grid and a square check in their own ways.
 fn scope(f: &TimelineFilter, (from, to): (i64, i64)) -> Result<(String, Vec<Value>)> {
-    let q = SearchQuery {
-        text: f.text.trim().to_string(),
-        from: Some(from),
-        to: Some(to),
-        hide_hidden_categories: true,
-        ..Default::default()
-    };
+    let q = SearchQuery { text: f.text.trim().to_string(), from: Some(from), to: Some(to), ..Default::default() };
     let (mut sql, params, _) = build_where(&q)?;
     if f.linked {
         sql.push_str(
@@ -137,10 +132,11 @@ fn row_condition(row: TimelineRow) -> String {
     }
 }
 
-/// `FROM … WHERE …` for the articles of one square.
+/// `FROM … WHERE …` for the articles of one square, without those in a hidden category.
 fn square_scope(f: &TimelineFilter, p: &Period, row: TimelineRow, slot: usize) -> Result<(String, Vec<Value>)> {
     let (mut sql, params) = scope(f, (p.edges[slot], p.edges[slot + 1]))?;
-    for condition in [feed_condition(f), label_condition(f), row_condition(row)] {
+    let hidden = category_membership("IN (SELECT id FROM categories WHERE hidden = 1)");
+    for condition in [feed_condition(f), label_condition(f), row_condition(row), format!("NOT ({hidden})")] {
         sql.push_str(&format!(" AND ({condition})"));
     }
     Ok((sql, params))
@@ -167,12 +163,16 @@ fn event_slots(p: &Period, starts_at: Option<i64>, ends_at: Option<i64>) -> Vec<
     (0..p.slots()).filter(|i| start < p.edges[i + 1] && end >= p.edges[*i]).collect()
 }
 
-/// Row kinds of the counting statement.
-const CATEGORY: i64 = 0;
-const GROUP: i64 = 1;
-const UNGROUPED: i64 = 2;
-const UNCATEGORIZED: i64 = 3;
-const ALL: i64 = 4;
+/// An article of the period, with what decides its categories.
+struct Match {
+    id: ArticleId,
+    slot: usize,
+    /// It passes the feed and label filters, so the rows count it.
+    counts: bool,
+    feed: FeedId,
+    manual: Option<CategoryId>,
+    ai: Option<CategoryId>,
+}
 
 impl Store {
     /// News per category and square, with the labels, feeds and events that go with it.
@@ -197,8 +197,10 @@ impl Store {
             ),
             params_from_iter(params.iter()),
         )?;
+        // First: this also takes the articles in hidden categories out of the table.
+        let rows = self.grid_rows(p.slots())?;
         let grid = TimelineGrid {
-            rows: self.grid_rows(p.slots())?,
+            rows,
             labels: self.grid_choices(&format!(
                 "SELECT l.id, l.name, COALESCE(n.n, 0) FROM labels l LEFT JOIN (
                    SELECT x.label_id AS id, COUNT(*) AS n FROM temp.timeline_match m
@@ -227,55 +229,96 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The rows with news, in the sidebar's order.
+    /// The rows with news, in the sidebar's order. Reads the period's articles and their mapped
+    /// terms side by side, both by article id: grouping them in SQL took several times longer.
+    /// The rule for an article's categories is the one of [`category_membership`].
     fn grid_rows(&self, slots: usize) -> Result<Vec<GridRow>> {
-        let sql = format!(
-            "WITH {members},
-             hit(id, feed_id, slot) AS MATERIALIZED (
-               SELECT id, feed_id, slot FROM temp.timeline_match WHERE feed_ok AND label_ok
-             ),
-             scoped(id, slot, category_id, group_id) AS MATERIALIZED (
-               SELECT h.id, h.slot, x.category_id, c.group_id FROM member x
-               JOIN hit h ON h.id = x.article_id JOIN categories c ON c.id = x.category_id
-             ),
-             in_group(id, slot, group_id) AS (
-               SELECT id, slot, group_id FROM scoped WHERE group_id IS NOT NULL
-               UNION
-               SELECT h.id, h.slot, f.category_group_id FROM hit h JOIN feeds f ON f.id = h.feed_id
-               WHERE f.category_group_id IS NOT NULL
-             )
-             SELECT {CATEGORY}, category_id, slot, COUNT(*) FROM scoped GROUP BY category_id, slot
-             UNION ALL
-             SELECT {GROUP}, group_id, slot, COUNT(*) FROM in_group GROUP BY group_id, slot
-             UNION ALL
-             SELECT {UNGROUPED}, 0, slot, COUNT(DISTINCT id) FROM scoped WHERE group_id IS NULL GROUP BY slot
-             UNION ALL
-             SELECT {UNCATEGORIZED}, 0, slot, COUNT(*) FROM hit WHERE id NOT IN (SELECT id FROM scoped) GROUP BY slot
-             UNION ALL
-             SELECT {ALL}, 0, slot, COUNT(*) FROM hit GROUP BY slot",
-            members = membership("", ""),
-        );
-        let mut counts: HashMap<TimelineRow, Vec<u64>> = HashMap::new();
-        let mut stmt = self.conn().prepare(&sql)?;
-        let found = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as u64))
-        })?;
-        for r in found {
-            let (kind, id, slot, n) = r?;
-            let row = match kind {
-                CATEGORY => TimelineRow::Category(id),
-                GROUP => TimelineRow::Group(id),
-                UNGROUPED => TimelineRow::Ungrouped,
-                UNCATEGORIZED => TimelineRow::Uncategorized,
-                _ => TimelineRow::All,
-            };
-            counts.entry(row).or_insert_with(|| vec![0; slots])[slot] = n;
+        let conn = self.conn();
+        let tree = self.category_tree()?;
+        let mut group_of: HashMap<CategoryId, Option<GroupId>> = HashMap::new();
+        let mut hidden: HashSet<CategoryId> = HashSet::new();
+        for n in tree.groups.iter().flat_map(|g| &g.categories).chain(&tree.ungrouped) {
+            group_of.insert(n.category.id, n.group_id);
+            if n.hidden {
+                hidden.insert(n.category.id);
+            }
         }
+        // Per feed: its default category and the group it is in.
+        let feeds: HashMap<FeedId, (Option<CategoryId>, Option<GroupId>)> = conn
+            .prepare("SELECT id, default_category_id, category_group_id FROM feeds")?
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut articles = conn.prepare(
+            "SELECT m.id, m.slot, m.feed_ok AND m.label_ok, m.feed_id, ac.user_category_id, ac.ai_category_id
+             FROM temp.timeline_match m LEFT JOIN article_categories ac ON ac.article_id = m.id ORDER BY m.id",
+        )?;
+        let articles = articles.query_map([], |r| {
+            Ok(Match {
+                id: r.get(0)?,
+                slot: r.get::<_, i64>(1)? as usize,
+                counts: r.get(2)?,
+                feed: r.get(3)?,
+                manual: r.get(4)?,
+                ai: r.get(5)?,
+            })
+        })?;
+        let mut terms = conn.prepare(
+            "SELECT m.id, ft.category_id FROM temp.timeline_match m
+             CROSS JOIN article_terms t ON t.article_id = m.id CROSS JOIN feed_terms ft ON ft.id = t.term_id
+             WHERE ft.category_id IS NOT NULL ORDER BY m.id",
+        )?;
+        let mut terms =
+            terms.query_map([], |r| Ok((r.get::<_, ArticleId>(0)?, r.get::<_, CategoryId>(1)?)))?.peekable();
+
+        let mut counts: HashMap<TimelineRow, Vec<u64>> = HashMap::new();
+        let mut left_out: Vec<ArticleId> = Vec::new();
+        let (mut categories, mut rows) = (Vec::new(), Vec::new());
+        for a in articles {
+            let a = a?;
+            categories.clear();
+            // An error counts as this article's, so that it is reported and not skipped.
+            while let Some(term) = terms.next_if(|t| t.as_ref().map_or(true, |t| t.0 <= a.id)) {
+                categories.push(term?.1);
+            }
+            let (default, feed_group) = feeds.get(&a.feed).copied().unwrap_or_default();
+            if a.manual.is_some() {
+                categories.clear();
+                categories.extend(a.manual);
+            } else if categories.is_empty() {
+                categories.extend(default.or(a.ai));
+            }
+            if categories.iter().any(|c| hidden.contains(c)) {
+                left_out.push(a.id);
+                continue;
+            }
+            if !a.counts {
+                continue;
+            }
+            rows.clear();
+            rows.push(TimelineRow::All);
+            rows.extend(feed_group.map(TimelineRow::Group));
+            if categories.is_empty() {
+                rows.push(TimelineRow::Uncategorized);
+            }
+            for c in &categories {
+                rows.push(TimelineRow::Category(*c));
+                rows.push(group_of.get(c).copied().flatten().map_or(TimelineRow::Ungrouped, TimelineRow::Group));
+            }
+            for (i, row) in rows.iter().enumerate() {
+                if !rows[..i].contains(row) {
+                    counts.entry(*row).or_insert_with(|| vec![0; slots])[a.slot] += 1;
+                }
+            }
+        }
+        let mut leave_out = conn.prepare("DELETE FROM temp.timeline_match WHERE id = ?1")?;
+        for id in left_out {
+            leave_out.execute([id])?;
+        }
+
         let mut take = |row: TimelineRow, name: &str, children: Vec<GridRow>| {
             let counts = counts.remove(&row)?;
             Some(GridRow { row, name: name.to_string(), total: counts.iter().sum(), counts, children })
         };
-        let tree = self.category_tree()?;
         let mut rows = Vec::new();
         rows.extend(take(TimelineRow::All, "All news", vec![]));
         let groups = tree.groups.iter().map(|g| (TimelineRow::Group(g.group.id), g.group.name.as_str(), &g.categories));

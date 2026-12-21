@@ -326,6 +326,49 @@ fn lists_match_the_grid() {
     }
 }
 
+/// The grid works out categories its own way, for speed; it must agree with the reading list's rule.
+#[test]
+fn every_way_into_a_category_counts_as_it_lists() {
+    let mut f = fixture();
+    let quiet = feed(&f.s, "Quiet");
+    f.s.set_feed_default_category(quiet, Some(f.misc)).unwrap();
+    let at = Some(f.p.edges[5] + HOUR);
+    f.s.ingest(quiet, &[entry("default", at, &[])]).unwrap();
+    f.s.ingest(f.yle, &[entry("term", at, &["Hockey"])]).unwrap();
+    f.s.ingest(f.yle, &[entry("manual", at, &["Politics"]), entry("ai", at, &[]), entry("manual-and-ai", at, &[])])
+        .unwrap();
+    let id = |g: &str| id_of(&f.s, g);
+    f.s.set_article_category(id("manual"), Some(f.crime)).unwrap();
+    for g in ["term", "default", "ai", "manual-and-ai"] {
+        // An AI category that counts only where nothing else decides.
+        f.s.conn()
+            .execute(
+                "INSERT INTO article_categories(article_id, ai_category_id, updated_at) VALUES (?1, ?2, 0)",
+                [id(g), f.politics],
+            )
+            .unwrap();
+    }
+    f.s.set_article_category(id("manual-and-ai"), Some(f.hockey)).unwrap();
+    let expected = |g: &TimelineGrid| {
+        [f.crime, f.hockey, f.misc, f.politics].map(|c| counts(g, TimelineRow::Category(c)).get(5).copied())
+    };
+    let q = TimelineFilter::default();
+    assert_eq!(expected(&f.all()), [Some(1), Some(2), Some(1), Some(1)]);
+    for hidden in [None, Some(f.misc), Some(f.politics)] {
+        if let Some(c) = hidden {
+            f.s.set_category_hidden(c, true).unwrap();
+        }
+        let g = f.all();
+        for r in flat(&g.rows) {
+            for (slot, n) in r.counts.iter().enumerate() {
+                assert_eq!(f.s.timeline_square(&q, &f.p, r.row, slot).unwrap().total, *n, "{} {slot}", r.name);
+            }
+        }
+        let feeds: u64 = g.feeds.iter().map(|f| f.2).sum();
+        assert_eq!(feeds, g.rows[0].total, "hidden news is not in the choices either");
+    }
+}
+
 #[test]
 fn a_hidden_categorys_articles_are_not_listed() {
     let f = fixture();
