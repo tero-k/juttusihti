@@ -526,7 +526,7 @@ pub struct SearchResults {
 /// publisher terms; with none mapped, its feed's default category; with
 /// neither, its AI category. `target` is a condition on a category id (`= ?`,
 /// `IN (...)`, `IS NOT NULL`); it appears [`MEMBERSHIP_TARGETS`] times, so a
-/// parameter is bound that many times.
+/// parameter is bound that many times. It is true or false, never NULL, so `NOT` works on it.
 pub(crate) fn category_membership(target: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM article_categories ac WHERE ac.article_id = a.id AND ac.user_category_id {target})
@@ -535,7 +535,7 @@ pub(crate) fn category_membership(target: &str) -> String {
                           WHERE t.article_id = a.id AND ft.category_id {target})
                   OR (NOT EXISTS (SELECT 1 FROM article_terms t JOIN feed_terms ft ON ft.id = t.term_id
                                   WHERE t.article_id = a.id AND ft.category_id IS NOT NULL)
-                      AND (f.default_category_id {target}
+                      AND ((f.default_category_id IS NOT NULL AND f.default_category_id {target})
                            OR (f.default_category_id IS NULL
                                AND EXISTS (SELECT 1 FROM article_categories ac
                                            WHERE ac.article_id = a.id AND ac.ai_category_id {target}))))))"

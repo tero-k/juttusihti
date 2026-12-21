@@ -1341,3 +1341,15 @@ fn a_hidden_feed_default_category_hides_the_feeds_articles() {
     s.set_category_hidden(c, true).unwrap();
     assert!(matching(&s, &SearchQuery { hide_hidden_categories: true, ..Default::default() }).is_empty());
 }
+
+#[test]
+fn hiding_a_category_keeps_uncategorized_news_in_the_list() {
+    let mut s = Store::open_in_memory().unwrap();
+    let feed = feed(&mut s, "https://f.example/rss");
+    let crime = s.create_category("Crime").unwrap();
+    s.ingest(feed, &[entry("in crime", &["Crime"]), entry("in none", &[])]).unwrap();
+    s.set_category_hidden(crime, true).unwrap();
+    let q = SearchQuery { hide_hidden_categories: true, ..Default::default() };
+    let found = juttusihti_core::search::search(s.conn(), &q, Page::first(10)).unwrap();
+    assert_eq!(found.items.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["Title in none"]);
+}
