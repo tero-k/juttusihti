@@ -452,8 +452,8 @@ pub enum Message {
     /// Removes one search term chip and searches with the rest.
     RemoveSearchTerm(usize),
     ClearSearch,
-    /// Removes the map place chip.
-    ClearPlace,
+    /// Removes the chip of a map place or timeline square.
+    ClearFixedList,
     FocusSearch,
     /// Shows only articles with this confirmed label, or any label.
     FilterLabel(LabelChoice),
@@ -544,6 +544,36 @@ pub enum Message {
     OpenLink(&'static str),
 }
 
+/// Where a fixed list came from.
+enum ListName {
+    /// A place on the map.
+    Place(String),
+    /// A square of the timeline: "Politics · 19.12."
+    Square(String),
+}
+
+/// A set of articles the reading list is narrowed to.
+struct FixedList {
+    name: ListName,
+    ids: Vec<ArticleId>,
+}
+
+impl FixedList {
+    fn chip(&self) -> String {
+        match &self.name {
+            ListName::Place(name) => format!("Place: {name}"),
+            ListName::Square(name) => name.clone(),
+        }
+    }
+
+    fn scope(&self) -> String {
+        match &self.name {
+            ListName::Place(name) => format!("at “{name}”"),
+            ListName::Square(name) => format!("from “{name}”"),
+        }
+    }
+}
+
 pub struct App {
     db: Db,
     /// Where the database, tiles and full article pictures live.
@@ -563,8 +593,8 @@ pub struct App {
     search_terms: Vec<String>,
     /// The label the list is filtered by.
     label_filter: Option<LabelId>,
-    /// A place picked on the map and its stories, which the list is narrowed to.
-    place_filter: Option<(String, Vec<ArticleId>)>,
+    /// A map place's or timeline square's articles, which the list is narrowed to.
+    fixed_list: Option<FixedList>,
     /// The group or category the list is narrowed to (the categories sidebar).
     category: Selection,
     categories: category_sidebar::State,
@@ -649,7 +679,7 @@ impl App {
             search: String::new(),
             search_terms: Vec::new(),
             label_filter: None,
-            place_filter: None,
+            fixed_list: None,
             category: Selection::All,
             page: Page::first(PAGE_SIZE),
             list_generation: 0,
@@ -819,8 +849,8 @@ impl App {
         if let Some(name) = self.label_filter_name() {
             scope = format!("{scope} labelled “{name}”");
         }
-        if let Some((name, _)) = &self.place_filter {
-            scope = format!("{scope} at “{name}”");
+        if let Some(list) = &self.fixed_list {
+            scope = format!("{scope} {}", list.scope());
         }
         let search = self.active_search();
         if search.is_empty() { scope } else { format!("{scope} matching “{search}”") }
@@ -836,11 +866,11 @@ impl App {
         self.sidebar.labels.iter().find(|l| l.id == id).map(|l| l.name.as_str())
     }
 
-    /// Whether search text, a label, a map place or a category narrows the list.
+    /// Whether search text, a label, a map place, a timeline square or a category narrows the list.
     fn is_filtered(&self) -> bool {
         !self.search_terms.is_empty()
             || self.label_filter.is_some()
-            || self.place_filter.is_some()
+            || self.fixed_list.is_some()
             || self.category != Selection::All
     }
 
@@ -879,11 +909,11 @@ impl App {
                 Selection::Feed(f) => Some(f),
                 _ => None,
             },
-            // A map place lists every story its panel does.
-            article_ids: self.place_filter.as_ref().map(|(_, ids)| ids.clone()).unwrap_or_default(),
-            hide_dismissed: self.hide_dismissed && self.place_filter.is_none(),
+            // A map place or timeline square lists every story its panel does.
+            article_ids: self.fixed_list.as_ref().map(|l| l.ids.clone()).unwrap_or_default(),
+            hide_dismissed: self.hide_dismissed && self.fixed_list.is_none(),
             // A hidden category's articles show only when that category is viewed.
-            hide_hidden_categories: !matches!(self.category, Selection::Category(_)) && self.place_filter.is_none(),
+            hide_hidden_categories: !matches!(self.category, Selection::Category(_)) && self.fixed_list.is_none(),
             ..Default::default()
         }
     }
@@ -1009,6 +1039,20 @@ impl App {
         Task::batch([self.load_list(), self.load_categories()])
     }
 
+    /// Narrows the reading list to these articles, read or not, and nothing else.
+    fn show_fixed_list(&mut self, list: FixedList) -> Task<Message> {
+        self.close_overlays();
+        self.search.clear();
+        self.search_terms.clear();
+        self.label_filter = None;
+        self.category = Selection::All;
+        self.unread_only = false;
+        self.place = Place::News;
+        self.scope = Scope::All;
+        self.fixed_list = Some(list);
+        self.show_list().chain(list_to_top())
+    }
+
     /// Handles the categories sidebar and what it asks of the app.
     fn on_categories(&mut self, msg: category_sidebar::Msg) -> Task<Message> {
         let (task, event) = self.categories.update(msg);
@@ -1017,7 +1061,7 @@ impl App {
             None => Task::none(),
             Some(category_sidebar::Event::Select(s)) => {
                 self.category = s;
-                self.place_filter = None;
+                self.fixed_list = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.screen = Screen::Reader;
                 self.load_list().chain(list_to_top())
@@ -1066,7 +1110,7 @@ impl App {
                 self.close_feeds_menu();
                 self.place = Place::News;
                 self.scope = scope;
-                self.place_filter = None;
+                self.fixed_list = None;
                 self.show_list().chain(list_to_top())
             }
             Message::SetUnreadOnly(unread) => {
@@ -1231,18 +1275,18 @@ impl App {
                 self.search.clear();
                 self.search_terms.clear();
                 self.label_filter = None;
-                self.place_filter = None;
+                self.fixed_list = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.load_list()
             }
-            Message::ClearPlace => {
-                self.place_filter = None;
+            Message::ClearFixedList => {
+                self.fixed_list = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.load_list()
             }
             Message::FilterLabel(LabelChoice(id, _)) => {
                 self.label_filter = id;
-                self.place_filter = None;
+                self.fixed_list = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.screen = Screen::Reader;
                 self.load_list()
@@ -1498,18 +1542,12 @@ impl App {
             Message::Timeline(crate::timeline_view::Msg::OpenOrganise) => {
                 self.update(Message::ShowScreen(Screen::Organise))
             }
+            Message::Timeline(crate::timeline_view::Msg::ShowList(name, ids)) => {
+                self.show_fixed_list(FixedList { name: ListName::Square(name), ids })
+            }
             Message::Timeline(msg) => self.timeline.update(msg).map(Message::Timeline),
             Message::Map(crate::map_view::Msg::ShowInReader(name, ids)) => {
-                self.close_overlays();
-                self.search.clear();
-                self.search_terms.clear();
-                self.label_filter = None;
-                self.category = Selection::All;
-                self.unread_only = false;
-                self.place = Place::News;
-                self.scope = Scope::All;
-                self.place_filter = Some((name, ids));
-                self.show_list().chain(list_to_top())
+                self.show_fixed_list(FixedList { name: ListName::Place(name), ids })
             }
             Message::Map(msg) => self.map.update(msg).map(Message::Map),
             Message::MapArticle => {
@@ -2079,17 +2117,17 @@ impl App {
                 .padding(SPACE[1])
                 .width(LABEL_FILTER_WIDTH)
         });
-        let place_filter = self.place_filter.as_ref().map(|(name, _)| {
+        let fixed_list = self.fixed_list.as_ref().map(|list| {
             let chip = row![
-                text(format!("Place: {}", feeds_menu::shorten(name, 30))).size(SIZE_SMALL),
-                style::icon_button(Icon::Close, "Remove", SIZE_SMALL, Some(Message::ClearPlace)),
+                text(feeds_menu::shorten(&list.chip(), 40)).size(SIZE_SMALL),
+                style::icon_button(Icon::Close, "Remove", SIZE_SMALL, Some(Message::ClearFixedList)),
             ]
             .spacing(SPACE[0])
             .align_y(Center);
             container(chip).padding([2.0, SPACE[1]]).style(style::chip)
         });
-        // Clear clears the search, the label and the place; the category stays picked in the sidebar.
-        let clear = (!self.search_terms.is_empty() || self.label_filter.is_some() || self.place_filter.is_some())
+        // Clear clears the search, the label and the fixed list; the category stays picked in the sidebar.
+        let clear = (!self.search_terms.is_empty() || self.label_filter.is_some() || self.fixed_list.is_some())
             .then(|| style::quiet_button(None, "Clear", style::quiet, Some(Message::ClearSearch)));
         let refresh_tip =
             if self.refreshing > 0 { format!("Refreshing {}", self.refreshing) } else { "Refresh all feeds".into() };
@@ -2137,7 +2175,7 @@ impl App {
                 .push(search)
                 .push(help)
                 .push(label_filter)
-                .push(place_filter)
+                .push(fixed_list)
                 .push(clear)
                 .push(update)
                 .push(refresh)
@@ -2988,7 +3026,7 @@ mod tests {
         let (mut app, a, _) = app_with_articles();
         show_place(&mut app, "Oulu", &[a]);
         assert_eq!(listed(&app), vec![a]);
-        let _ = app.update(Message::ClearPlace);
+        let _ = app.update(Message::ClearFixedList);
         assert!(!app.is_filtered());
         assert_eq!(listed(&app).len(), 2);
     }
@@ -3004,14 +3042,14 @@ mod tests {
         for message in choices {
             show_place(&mut app, "Oulu", &[a]);
             let _ = app.update(message);
-            assert!(app.place_filter.is_none());
+            assert!(app.fixed_list.is_none());
         }
         // Like a label, the place stays when going to Saved and back.
         show_place(&mut app, "Oulu", &[a]);
         let _ = app.update(Message::GoPlace(Place::News));
-        assert!(app.place_filter.is_some());
+        assert!(app.fixed_list.is_some());
         select(&mut app, Selection::Uncategorized);
-        assert!(app.place_filter.is_none());
+        assert!(app.fixed_list.is_none());
     }
 
     #[test]
@@ -3019,6 +3057,29 @@ mod tests {
         let (mut app, a, _) = app_with_articles();
         show_place(&mut app, "Oulu", &[a]);
         assert_eq!(app.quick_label(), "All feeds at “Oulu”");
+        assert_eq!(app.fixed_list.as_ref().unwrap().chip(), "Place: Oulu");
+    }
+
+    #[test]
+    fn a_timeline_square_opens_in_the_reading_list() {
+        let (mut app, a, b) = app_with_articles();
+        app.scope = Scope::Feed(1);
+        app.place = Place::Saved;
+        app.search_terms = vec!["vaalit".into()];
+        app.label_filter = Some(1);
+        app.category = Selection::Uncategorized;
+        app.unread_only = true;
+        app.screen = Screen::Timeline;
+        let square = crate::timeline_view::Msg::ShowList("Politics · 19.12.".into(), vec![a, b]);
+        let _ = app.update(Message::Timeline(square));
+        assert_eq!(app.screen, Screen::Reader);
+        let q = app.list_query();
+        assert_eq!(q.article_ids, vec![a, b]);
+        assert!(q.text.is_empty() && q.label_ids.is_empty() && q.feed_ids.is_empty());
+        assert_eq!((app.category, app.unread_only, app.place), (Selection::All, false, Place::News));
+        assert_eq!(app.fixed_list.as_ref().unwrap().chip(), "Politics · 19.12.");
+        assert_eq!(app.quick_label(), "All feeds from “Politics · 19.12.”");
+        let _ = app.view();
     }
 
     #[test]

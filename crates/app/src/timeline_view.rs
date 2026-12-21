@@ -63,8 +63,12 @@ pub enum Msg {
     Loaded(u64, Result<Box<Shown>, String>),
     SquareLoaded(u64, Result<SquareList, String>),
     StoryLoaded(u64, Result<Vec<SquareArticle>, String>),
+    ShowInReader,
+    ListFound(u64, String, Result<Vec<ArticleId>, String>),
     /// Handled by the app.
     OpenArticle(ArticleId),
+    /// Handled by the app: what the reading list's chip says, and its articles.
+    ShowList(String, Vec<ArticleId>),
     /// Handled by the app.
     OpenOrganise,
 }
@@ -338,8 +342,24 @@ impl State {
                 Ok(story) => self.story = Some(story),
                 Err(e) => self.list_error = Some(e),
             },
-            Msg::Loaded(..) | Msg::SquareLoaded(..) | Msg::StoryLoaded(..) => {}
-            Msg::OpenArticle(_) | Msg::OpenOrganise => {}
+            Msg::ShowInReader => {
+                let (Some(shown), Some(selected)) = (&self.shown, self.selected) else { return Cmd::none() };
+                let Some((filter, period, row, slot)) = self.square_query() else { return Cmd::none() };
+                let name = shown.square_name(selected.mark, slot);
+                let (db, run) = (self.db.clone(), self.list_run);
+                return Cmd::perform(
+                    async move { db.call(move |s| s.timeline_square_ids(&filter, &period, row, slot)).await },
+                    move |r| Msg::ListFound(run, name.clone(), r),
+                );
+            }
+            Msg::ListFound(run, name, r) if run == self.list_run => match r {
+                // To the reading list, no articles would mean no filter: show what is there now.
+                Ok(ids) if ids.is_empty() => return self.load(),
+                Ok(ids) => return Cmd::done(Msg::ShowList(name, ids)),
+                Err(e) => self.list_error = Some(e),
+            },
+            Msg::Loaded(..) | Msg::SquareLoaded(..) | Msg::StoryLoaded(..) | Msg::ListFound(..) => {}
+            Msg::OpenArticle(_) | Msg::ShowList(..) | Msg::OpenOrganise => {}
         }
         Cmd::none()
     }
@@ -671,6 +691,21 @@ mod tests {
         t.act(Msg::CloseStory);
         assert!(t.st.story.is_none());
         assert_eq!(t.listed(), [t.ids[0]]);
+    }
+
+    #[test]
+    fn an_empty_square_stays_on_the_timeline() {
+        let mut t = test();
+        t.select_politics();
+        let _ = t.st.update(Msg::ShowInReader);
+        let (grid_run, list_run) = (t.st.grid_run, t.st.list_run);
+        let _ = t.st.update(Msg::ListFound(list_run, "Politics".into(), Ok(vec![1])));
+        assert_eq!(t.st.grid_run, grid_run);
+        // An empty list would open every article.
+        let _ = t.st.update(Msg::ListFound(list_run, "Politics".into(), Ok(vec![])));
+        assert_eq!(t.st.grid_run, grid_run + 1, "the grid is loaded again");
+        let _ = t.st.update(Msg::ListFound(list_run, "Politics".into(), Err("broken".into())));
+        assert_eq!(t.st.list_error.as_deref(), Some("broken"));
     }
 
     #[test]

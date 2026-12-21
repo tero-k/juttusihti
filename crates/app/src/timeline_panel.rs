@@ -72,6 +72,7 @@ impl State {
         if s.mark == Mark::Events {
             return col.push(entries(shown.grid.events.iter().filter(|e| e.slots.contains(&s.slot)).map(event))).into();
         }
+        col = col.push(style::quiet_button(None, "Show in reading list", style::quiet, Some(Msg::ShowInReader)));
         let Some(list) = &self.list else { return col.push(style::note("Loading…")).into() };
         if list.total > u64::from(SQUARE_LIMIT) {
             col = col.push(style::note(format!("Showing the newest {SQUARE_LIMIT} of {}", list.total)));
