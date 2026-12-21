@@ -142,7 +142,7 @@ async fn other_errors_are_not_retried_and_hide_the_address() {
     assert!(matches!(err, WikidataError::Unreachable(_)));
     assert!(!err.to_string().contains("127.0.0.1"));
 
-    let (base, _) = serve(vec![(404, "")]).await;
+    let (base, _) = serve(vec![(400, "")]).await;
     let w = Wikidata::with_base(&base).unwrap();
     assert!(matches!(w.search("x", "en").await.unwrap_err(), WikidataError::Request(_)));
     let (base, _) = serve(vec![(500, "")]).await;
@@ -419,10 +419,7 @@ async fn turning_lookups_off_mid_pass_sends_nothing_more() {
 #[tokio::test]
 async fn old_not_found_places_do_not_crowd_out_new_ones() {
     let (base, seen) = serve(vec![(200, ONE_HIT), (200, OULU)]).await;
-    let db = store_with(
-        &[place("Aaa", None), place("Bbb", None), place("Ccc", None), place("Oulu", Some("FI"))],
-        true,
-    );
+    let db = store_with(&[place("Aaa", None), place("Bbb", None), place("Ccc", None), place("Oulu", Some("FI"))], true);
     {
         let s = db.lock().unwrap();
         for (id, q) in [(1, "aaa"), (2, "bbb"), (3, "ccc")] {
@@ -447,19 +444,32 @@ async fn old_not_found_places_do_not_crowd_out_new_ones() {
 }
 
 #[tokio::test]
+async fn a_blanket_refusal_stops_the_pass_and_marks_nothing_not_found() {
+    for reply in [
+        (403, ""),
+        (401, ""),
+        (404, ""),
+        (200, r#"{"error":{"code":"blocked"}}"#),
+        (200, r#"{"error":{"code":"readonly"}}"#),
+        (200, r#"{"error":{"code":"internal_api_error_DBQueryError"}}"#),
+        (200, r#"{"error":{"code":"cirrussearch-too-busy-error"}}"#),
+    ] {
+        let (base, seen) = serve(vec![reply]).await;
+        let db = store_with(&[place("Oulu", Some("FI")), place("Kemi", Some("FI"))], true);
+        let sum = run(&db, &base).await;
+        assert!(sum.stopped.is_some(), "{reply:?}");
+        assert_eq!((sum.placed, sum.not_found), (0, 0), "{reply:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "{reply:?}");
+        assert_eq!(db.lock().unwrap().count_places_to_look_up().unwrap(), 2, "{reply:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_request_the_api_refuses_means_no_result_and_the_pass_goes_on() {
-    let (base, seen) = serve(vec![
-        (200, NO_HITS),
-        (200, r#"{"error":{"code":"badvalue"}}"#),
-        (200, ONE_HIT),
-        (200, OULU),
-    ])
-    .await;
+    let (base, seen) =
+        serve(vec![(200, NO_HITS), (200, r#"{"error":{"code":"badvalue"}}"#), (200, ONE_HIT), (200, OULU)]).await;
     let db = store_with(
-        &[
-            Place { name: "Nowhere", town: None, country: None, language: Some("xx") },
-            place("Oulu", Some("FI")),
-        ],
+        &[Place { name: "Nowhere", town: None, country: None, language: Some("xx") }, place("Oulu", Some("FI"))],
         true,
     );
     let sum = run(&db, &base).await;
@@ -506,8 +516,7 @@ async fn two_passes_never_overlap() {
     });
     let (a, b) = (store_with(&[place("Aaa", None)], true), store_with(&[place("Bbb", None)], true));
     let (wa, wb) = (Wikidata::with_base(&base).unwrap(), Wikidata::with_base(&base).unwrap());
-    let (sa, sb) =
-        tokio::join!(lookup_places(&a, &wa, 200, |_, _| {}), lookup_places(&b, &wb, 200, |_, _| {}));
+    let (sa, sb) = tokio::join!(lookup_places(&a, &wa, 200, |_, _| {}), lookup_places(&b, &wb, 200, |_, _| {}));
     assert_eq!((sa.not_found, sb.not_found), (1, 1));
     assert_eq!(max.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

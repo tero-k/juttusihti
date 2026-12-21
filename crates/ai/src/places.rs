@@ -25,9 +25,10 @@ static PASS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Why a Wikidata call failed. Neither variant ever carries the address.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WikidataError {
-    /// This request was refused (an API error object, HTTP 4xx): other requests may still work.
+    /// Wikidata found fault with this one request: other requests may still work.
     Request(String),
-    /// Wikidata cannot be reached or is not answering (network, 5xx, still busy after back-off).
+    /// Wikidata cannot be reached, is not answering (network, 5xx, still busy after back-off) or
+    /// refuses this computer altogether (blocked, 401, 403).
     Unreachable(String),
 }
 
@@ -193,11 +194,16 @@ impl Wikidata {
                 continue;
             }
             if let Some(code) = error_code {
-                return Err(WikidataError::Request(format!("Wikidata error: {code}")));
+                let message = format!("Wikidata error: {code}");
+                return Err(if refuses_everything(&code) {
+                    WikidataError::Unreachable(message)
+                } else {
+                    WikidataError::Request(message)
+                });
             }
             if !(200..300).contains(&status) {
                 let message = format!("request failed with HTTP {status}");
-                return Err(if (400..500).contains(&status) {
+                return Err(if matches!(status, 400 | 413 | 414 | 431) {
                     WikidataError::Request(message)
                 } else {
                     WikidataError::Unreachable(message)
@@ -226,6 +232,15 @@ impl Wikidata {
         }
         Ok((status, retry_after, bytes))
     }
+}
+
+/// API error codes that say nothing about the place asked for: the next request would fail the
+/// same way, so they must not be recorded as "not found".
+fn refuses_everything(code: &str) -> bool {
+    matches!(code, "blocked" | "autoblocked" | "permissiondenied" | "readapidenied" | "readonly")
+        || code.starts_with("internal_api_error")
+        || code.starts_with("globalblocking")
+        || code.contains("too-busy")
 }
 
 /// What one lookup pass did.
