@@ -1285,7 +1285,7 @@ pub(crate) fn place_lookups_on(store: &Store) -> bool {
 /// What to tell the user before a run about places going to Wikidata; nothing when lookups are off.
 pub(crate) fn places_note(lookups_on: bool) -> Option<&'static str> {
     lookups_on.then_some(
-        "Place names found are then looked up on Wikidata to put them on the map; only the names and a language code are sent.",
+        "Place names found are then looked up on Wikidata to put them on the map; only the names, a language code and the IDs of the items found are sent.",
     )
 }
 
@@ -1550,7 +1550,7 @@ mod tests {
         assert_eq!(
             places_note(true),
             Some(
-                "Place names found are then looked up on Wikidata to put them on the map; only the names and a language code are sent."
+                "Place names found are then looked up on Wikidata to put them on the map; only the names, a language code and the IDs of the items found are sent."
             )
         );
     }

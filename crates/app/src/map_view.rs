@@ -3,6 +3,7 @@
 //! Wikidata, but only once the user turns place lookups on; until then the
 //! screen only explains what lookups send. The list shows where each
 //! coordinate came from. The user can also place or clear a place by hand.
+//! Each place is one marker; selecting it lists its stories beside the map.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use iced::widget::{Space, button, canvas as canvas_widget, column, container, pi
 use iced::{Center, Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Task as Cmd, Theme, Vector};
 use juttusihti_ai::places::{LookupSummary, Wikidata, lookup_places};
 use juttusihti_core::analysis::SessionSummary;
+use juttusihti_core::map_places::{MapPlace, PlaceStory, group_places};
 use juttusihti_core::places::KEY_PLACE_LOOKUPS;
 use juttusihti_core::review::LocationRow;
 use juttusihti_core::{ArticleId, LocationRole, Status};
@@ -48,16 +50,22 @@ pub enum Msg {
     PanEnd,
     Zoom(i8, Point),
     TileLoaded(TileId, Result<Vec<u8>, String>),
-    Select(i64),
-    PlaceMode(i64),
+    /// Selects the place holding these location rows.
+    SelectPlace(Vec<i64>),
+    Deselect,
+    PlacePlaceMode,
     MapClicked(f64, f64),
-    Decide(i64, Status),
-    ClearCoordinates(i64),
-    CenterOn(i64),
+    ConfirmPlace,
+    ClearPlace,
+    /// Rejects one story's location rows.
+    NotThisPlace(Vec<i64>),
+    CenterOnPlace,
     Done(Result<(), String>),
     OpenUrl(&'static str),
     /// Handled by the app.
     OpenArticle(ArticleId),
+    /// Handled by the app: a place name and the stories to list.
+    ShowInReader(String, Vec<ArticleId>),
 }
 
 /// Sessions, tiles on, tile URL template, lookups on, places still without coordinates.
@@ -65,6 +73,9 @@ type Loaded = (Vec<SessionSummary>, bool, String, bool, usize);
 
 /// Places offered for lookup in one pass.
 const LOOKUP_LIMIT: u32 = 200;
+
+/// Location rows read for the map.
+const LOCATION_LIMIT: u32 = 50_000;
 
 pub struct State {
     db: Db,
@@ -87,9 +98,13 @@ pub struct State {
     failed: usize,
     sessions: Vec<SessionSummary>,
     session: Option<i64>,
-    locations: Vec<LocationRow>,
-    selected: Option<i64>,
-    placing: Option<i64>,
+    places: Vec<MapPlace>,
+    /// More location rows exist than were read.
+    at_limit: bool,
+    /// The location rows of the selected place; empty when none is.
+    selected: Vec<i64>,
+    /// The next map click places the selected place.
+    placing: bool,
     cache: Cache,
     error: Option<String>,
 }
@@ -116,9 +131,10 @@ impl State {
             failed: 0,
             sessions: Vec::new(),
             session: None,
-            locations: Vec::new(),
-            selected: None,
-            placing: None,
+            places: Vec::new(),
+            at_limit: false,
+            selected: Vec::new(),
+            placing: false,
             cache: Cache::new(),
             error: None,
         }
@@ -144,7 +160,7 @@ impl State {
 
     fn load_locations(&self) -> Cmd<Msg> {
         let (db, session) = (self.db.clone(), self.session);
-        Cmd::perform(async move { db.call(move |s| s.locations(session, 2_000)).await }, Msg::LocationsLoaded)
+        Cmd::perform(async move { db.call(move |s| s.locations(session, LOCATION_LIMIT)).await }, Msg::LocationsLoaded)
     }
 
     fn act(
@@ -153,6 +169,16 @@ impl State {
     ) -> Cmd<Msg> {
         let db = self.db.clone();
         Cmd::perform(async move { db.call(f).await }, Msg::Done)
+    }
+
+    fn selected_place(&self) -> Option<&MapPlace> {
+        select_matching(&self.places, &self.selected).map(|i| &self.places[i])
+    }
+
+    fn deselect(&mut self) {
+        self.selected.clear();
+        self.placing = false;
+        self.cache.clear();
     }
 
     fn world_px(&self) -> f64 {
@@ -217,7 +243,13 @@ impl State {
             }
             Msg::Loaded(Err(e)) | Msg::LocationsLoaded(Err(e)) | Msg::Done(Err(e)) => self.error = Some(e),
             Msg::LocationsLoaded(Ok(l)) => {
-                self.locations = l;
+                self.at_limit = l.len() >= LOCATION_LIMIT as usize;
+                self.places = group_places(&l);
+                // Places may have moved, or left with a session change or a rejection.
+                match self.selected_place().map(|p| p.row_ids.clone()) {
+                    Some(rows) => self.selected = rows,
+                    None => self.deselect(),
+                }
                 self.cache.clear();
             }
             Msg::Session(SessionChoice(id, _)) => {
@@ -316,24 +348,34 @@ impl State {
                     }
                 }
             }
-            Msg::Select(id) => {
-                self.selected = Some(id);
+            Msg::SelectPlace(rows) => {
+                self.selected = rows;
+                self.placing = false;
                 self.cache.clear();
             }
-            Msg::PlaceMode(id) => {
-                self.placing = Some(id);
-                self.selected = Some(id);
+            Msg::Deselect => {
+                self.deselect();
+                return self.request_tiles();
             }
+            Msg::PlacePlaceMode => self.placing = !self.selected.is_empty(),
             Msg::MapClicked(lat, lon) => {
-                if let Some(id) = self.placing.take() {
-                    return self.act(move |s| s.set_location_coordinates(id, Some((lat, lon))));
+                if std::mem::take(&mut self.placing) {
+                    let rows = self.selected.clone();
+                    return self.act(move |s| s.set_locations_coordinates(&rows, Some((lat, lon))).map(|_| ()));
                 }
             }
-            Msg::Decide(id, st) => return self.act(move |s| s.decide_location(id, st)),
-            Msg::ClearCoordinates(id) => return self.act(move |s| s.set_location_coordinates(id, None)),
-            Msg::CenterOn(id) => {
-                if let Some((lat, lon)) = self.locations.iter().find(|l| l.id == id).and_then(|l| l.coordinates) {
-                    self.selected = Some(id);
+            Msg::ConfirmPlace => {
+                let rows = self.selected.clone();
+                return self.act(move |s| s.confirm_locations(&rows).map(|_| ()));
+            }
+            Msg::ClearPlace => {
+                let rows = std::mem::take(&mut self.selected);
+                self.deselect();
+                return self.act(move |s| s.set_locations_coordinates(&rows, None).map(|_| ()));
+            }
+            Msg::NotThisPlace(rows) => return self.act(move |s| s.reject_locations(&rows).map(|_| ())),
+            Msg::CenterOnPlace => {
+                if let Some((lat, lon)) = self.selected_place().and_then(|p| p.coordinates) {
                     return self.center_on(lat, lon);
                 }
             }
@@ -341,7 +383,7 @@ impl State {
             Msg::OpenUrl(url) => {
                 let _ = open::that_detached(url);
             }
-            Msg::OpenArticle(_) => {}
+            Msg::OpenArticle(_) | Msg::ShowInReader(..) => {}
         }
         Cmd::none()
     }
@@ -351,9 +393,10 @@ impl State {
             column![
                 text(
                     "The map needs place lookups. To put places on the map, Juttusihti looks up the names of \
-                     places found by AI on Wikidata, run by the Wikimedia Foundation. Only place names and the \
-                     language to search in are sent, never article text, titles or links. Found coordinates are \
-                     saved on this computer and deleted after 180 days unused."
+                     places found by AI on Wikidata, run by the Wikimedia Foundation. Only place names, the \
+                     language to search in and the IDs of the items Wikidata found are sent, never article \
+                     text, titles or links. Found coordinates are saved on this computer and deleted after \
+                     180 days unused."
                 )
                 .size(SIZE_BODY)
                 .style(style::body),
@@ -409,8 +452,8 @@ impl State {
         ]
         .spacing(SPACE[1])
         .padding([SPACE[2], SPACE[3]]);
-        if let Some(id) = self.placing {
-            let name = self.locations.iter().find(|l| l.id == id).map_or("", |l| l.place_name.as_str());
+        if self.placing {
+            let name = self.selected_place().map_or("", |p| p.name.as_str());
             top = top.push(
                 container(text(format!("Click the map where “{name}” is.")).size(SIZE_SMALL).style(style::body))
                     .padding([SPACE[0], SPACE[1]])
@@ -449,25 +492,21 @@ impl State {
         map = map.push(credits.push(link("Places: Wikidata", WIKIDATA_URL)));
         column![
             top,
-            row![container(map).width(Length::FillPortion(3)), rule::vertical(1), self.view_places()].height(Fill)
+            row![container(map).width(Length::FillPortion(3)), rule::vertical(1), self.view_side()].height(Fill)
         ]
         .into()
     }
 
     /// Counts, the look-up button or its progress, and the result of the last pass.
     fn view_lookup_line(&self) -> Element<'_, Msg> {
-        let placed = self.locations.iter().filter(|l| l.coordinates.is_some()).count();
-        let mut line = row![style::note(format!("{} places found, {placed} on the map", self.locations.len()))]
+        let placed = self.places.iter().filter(|p| p.coordinates.is_some()).count();
+        let mut line = row![style::note(format!("{} places found, {placed} on the map", self.places.len()))]
             .spacing(SPACE[2])
             .align_y(Center);
         if self.looking_up {
             line = line.push(style::note("Looking up places on Wikidata…"));
         } else if self.unplaced > 0 {
-            let label = if self.offer_existing {
-                format!("Look up the {} places already found", self.unplaced)
-            } else {
-                "Look up places".to_string()
-            };
+            let label = if self.offer_existing { "Look up the places already found" } else { "Look up places" };
             line = line.push(style::quiet_button(None, label, style::quiet, Some(Msg::LookUp)));
         }
         if let Some(r) = &self.lookup_result {
@@ -476,91 +515,139 @@ impl State {
         line.into()
     }
 
-    fn view_places(&self) -> Element<'_, Msg> {
+    fn view_side(&self) -> Element<'_, Msg> {
+        let content = match self.selected_place() {
+            Some(place) => self.view_place(place),
+            None => self.view_all_places(),
+        };
+        scrollable(content).width(Length::FillPortion(1)).into()
+    }
+
+    /// Every place, one entry each.
+    fn view_all_places(&self) -> Element<'_, Msg> {
         let mut col = column![style::note(
-            "Places looked up automatically are AI suggestions: check them, then Confirm, Place on map or Clear."
+            "Places looked up automatically are AI suggestions: click one to see its stories and check it."
         )]
         .spacing(SPACE[1])
         .padding(SPACE[2]);
-        for l in &self.locations {
-            let selected = self.selected == Some(l.id);
-            let status = match l.status {
-                Status::Confirmed => "confirmed",
-                Status::Suggested => "AI suggestion",
-                Status::Rejected => "rejected",
-            };
-            let mut item = column![
-                button(
-                    text(format!("{}{}", if l.ambiguous { "⚠ " } else { "" }, l.place_name))
-                        .size(SIZE_BODY)
-                        .font(SEMIBOLD)
-                )
-                .style(style::row)
-                .padding(0)
-                .on_press(Msg::Select(l.id)),
-                style::note(format!("{} · {status}", role_label(l.role))),
+        if self.at_limit {
+            col = col.push(style::note("Showing the first 50,000 places."));
+        }
+        for p in &self.places {
+            let name = format!("{}{}", if p.ambiguous { "⚠ " } else { "" }, p.name);
+            let label = source_label(p.coordinate_source.as_deref(), p.coordinates.is_some());
+            let item = column![
+                text(name).size(SIZE_BODY).font(SEMIBOLD),
+                style::note(format!("{} · {label}", story_count(p.stories.len()))),
             ]
             .spacing(2);
-            let label = source_label(l.coordinate_source.as_deref(), l.coordinates.is_some());
-            let wikidata = l.coordinate_source.as_deref().and_then(wikidata_url);
-            let position = match l.coordinates {
-                Some((lat, lon)) => format!("{lat:.4}, {lon:.4} · "),
-                None => String::new(),
-            };
-            item = item.push(match wikidata {
-                Some(url) => row![
-                    style::note(position),
-                    button(text(label).size(SIZE_SMALL).style(style::muted))
-                        .style(style::row)
-                        .padding(0)
-                        .on_press(Msg::OpenLink(url))
-                ]
-                .into(),
-                None => Element::from(style::note(format!("{position}{label}"))),
-            });
-            if l.ambiguous {
-                item = item.push(style::note("⚠ Several places have this name"));
-            }
-            // A user may have placed or cleared a place that still carries an old lookup note.
-            if l.coordinate_source.as_deref().is_some_and(|s| s.starts_with("wikidata:"))
-                && let Some(n) = &l.lookup_note
-            {
-                item = item.push(style::note(n.clone()));
-            }
-            if selected {
-                if let Some(e) = &l.evidence {
-                    item = item.push(text(format!("“{e}”")).size(SIZE_SMALL).style(style::faint));
-                }
-                item = item.push(
-                    button(text(l.article_title.clone()).size(SIZE_SMALL).style(style::muted))
-                        .style(style::row)
-                        .padding(0)
-                        .on_press(Msg::OpenArticle(l.article_id)),
-                );
-                let mut actions = row![].spacing(SPACE[0]);
-                if l.status == Status::Suggested {
-                    actions = actions.push(style::quiet_button(
-                        Some(Icon::Check),
-                        "Confirm",
-                        style::quiet,
-                        Some(Msg::Decide(l.id, Status::Confirmed)),
-                    ));
-                }
-                actions = actions
-                    .push(style::quiet_button(None, "Reject", style::quiet, Some(Msg::Decide(l.id, Status::Rejected))))
-                    .push(style::quiet_button(None, "Place on map", style::quiet, Some(Msg::PlaceMode(l.id))));
-                if l.coordinates.is_some() {
-                    actions = actions
-                        .push(style::quiet_button(None, "Go to", style::quiet, Some(Msg::CenterOn(l.id))))
-                        .push(style::quiet_button(None, "Clear", style::quiet, Some(Msg::ClearCoordinates(l.id))));
-                }
-                item = item.push(actions);
-            }
-            let card = container(item).padding(SPACE[1]).width(Fill);
-            col = col.push(if selected { card.style(style::card) } else { card });
+            col = col.push(
+                button(item)
+                    .style(style::row)
+                    .padding(SPACE[1])
+                    .width(Fill)
+                    .on_press(Msg::SelectPlace(p.row_ids.clone())),
+            );
         }
-        scrollable(col).width(Length::FillPortion(1)).into()
+        col.into()
     }
+
+    /// One place: where it came from, what to do with it, and its stories.
+    fn view_place<'a>(&'a self, p: &'a MapPlace) -> Element<'a, Msg> {
+        let link = |label: String, msg: Msg| {
+            button(text(label).size(SIZE_SMALL).style(style::muted)).style(style::row).padding(0).on_press(msg)
+        };
+        let source = p.coordinate_source.as_deref();
+        let label = source_label(source, p.coordinates.is_some());
+        let mut facts = row![style::note(format!("{} · ", story_count(p.stories.len())))].align_y(Center);
+        facts = match source.and_then(wikidata_url) {
+            Some(url) => facts.push(link(format!("{label} ↗"), Msg::OpenLink(url))),
+            None => facts.push(style::note(label)),
+        };
+        let mut col =
+            column![link("‹ All places".into(), Msg::Deselect), text(&p.name).size(SIZE_BODY).font(SEMIBOLD), facts]
+                .spacing(SPACE[1])
+                .padding(SPACE[2]);
+        // A user may have placed or cleared a place that still carries an old lookup note.
+        if p.ambiguous && source.is_some_and(|s| s.starts_with("wikidata:")) {
+            let note = p.lookup_note.as_deref().map(|n| format!(" {n}")).unwrap_or_default();
+            col = col.push(style::note(format!("⚠ Several places have this name.{note}")));
+        }
+        let articles = p.stories.iter().map(|s| s.article_id).collect();
+        col = col.push(style::quiet_button(
+            None,
+            "Show in reading list",
+            style::quiet,
+            Some(Msg::ShowInReader(p.name.clone(), articles)),
+        ));
+        let mut actions = row![].spacing(SPACE[0]);
+        if !p.confirmed {
+            actions = actions.push(style::quiet_button(
+                Some(Icon::Check),
+                "Confirm all",
+                style::quiet,
+                Some(Msg::ConfirmPlace),
+            ));
+        }
+        actions = actions.push(style::quiet_button(None, "Place on map", style::quiet, Some(Msg::PlacePlaceMode)));
+        if p.coordinates.is_some() {
+            actions = actions
+                .push(style::quiet_button(None, "Go to", style::quiet, Some(Msg::CenterOnPlace)))
+                .push(style::quiet_button(None, "Clear", style::quiet, Some(Msg::ClearPlace)));
+        }
+        col = col.push(actions.wrap());
+        for story in &p.stories {
+            col = col.push(rule::horizontal(1)).push(view_story(story));
+        }
+        col.push(rule::horizontal(1))
+            .push(style::note("Only stories the AI has analysed for people and places are listed."))
+            .into()
+    }
+}
+
+/// One story of a place: why it is there, and a way to read or drop it.
+fn view_story(s: &PlaceStory) -> Element<'_, Msg> {
+    let roles = s.roles.iter().map(|r| role_label(*r)).collect::<Vec<_>>().join(", ");
+    let status = if s.status == Status::Confirmed { "confirmed" } else { "AI suggestion" };
+    let date = crate::format::list_date(s.effective_at);
+    let mut item = column![
+        style::note(format!("{} · {date} · {roles} · {status}", s.feed_name)),
+        button(text(&s.title).size(SIZE_BODY))
+            .style(style::row)
+            .padding(0)
+            .width(Fill)
+            .on_press(Msg::OpenArticle(s.article_id)),
+    ]
+    .spacing(2);
+    if let Some(e) = &s.evidence {
+        item = item.push(text(format!("“{e}”")).size(SIZE_SMALL).style(style::faint));
+    }
+    item.push(style::quiet_button(None, "Not this place", style::quiet, Some(Msg::NotThisPlace(s.row_ids.clone()))))
+        .into()
+}
+
+fn story_count(n: usize) -> String {
+    if n == 1 { "1 story".into() } else { format!("{n} stories") }
+}
+
+/// The place that shares the most location rows with `selected`, if any does.
+pub fn select_matching(places: &[MapPlace], selected: &[i64]) -> Option<usize> {
+    let selected: HashSet<i64> = selected.iter().copied().collect();
+    if selected.is_empty() {
+        return None;
+    }
+    let shared = |p: &MapPlace| p.row_ids.iter().filter(|id| selected.contains(id)).count();
+    places
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (shared(p), std::cmp::Reverse(i)))
+        .max()
+        .filter(|(n, _)| *n > 0)
+        .map(|(_, i)| i.0)
+}
+
+fn marker_label(name: &str, stories: usize) -> String {
+    if stories > 1 { format!("{name} · {stories}") } else { name.to_string() }
 }
 
 const WIKIDATA_URL: &str = "https://www.wikidata.org/";
@@ -614,10 +701,15 @@ struct MapCanvas<'a> {
     state: &'a State,
 }
 
+/// Pointer travel, in pixels, that still counts as a click.
+const CLICK_SLOP: f32 = 3.0;
+
 #[derive(Default)]
 pub struct Interaction {
     drag: Option<Point>,
     last_size: Option<Size>,
+    /// Where the button went down, until the pointer moves far enough to be a pan.
+    pressed: Option<Point>,
 }
 
 impl MapCanvas<'_> {
@@ -648,14 +740,17 @@ impl MapCanvas<'_> {
         world_to_lonlat((left + f64::from(p.x)) / px, (top + f64::from(p.y)) / px)
     }
 
-    fn hit(&self, size: Size, p: Point) -> Option<i64> {
-        self.state
-            .locations
-            .iter()
-            .filter_map(|l| l.coordinates.map(|(la, lo)| (l.id, self.to_screen(size, la, lo).distance(p))))
-            .filter(|(_, d)| *d <= 9.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id)
+    /// Placed places in drawing order: the selected one last, so it is on top.
+    fn drawn(&self) -> impl DoubleEndedIterator<Item = (&MapPlace, (f64, f64))> {
+        let selected = self.state.selected_place().map(|p| p as *const MapPlace);
+        let is_selected = move |p: &MapPlace| Some(p as *const MapPlace) == selected;
+        let placed = move || self.state.places.iter().filter_map(|p| Some((p, p.coordinates?)));
+        placed().filter(move |(p, _)| !is_selected(p)).chain(placed().filter(move |(p, _)| is_selected(p)))
+    }
+
+    /// The topmost marker under the pointer.
+    fn hit(&self, size: Size, p: Point) -> Option<&MapPlace> {
+        self.drawn().rev().find(|(_, (la, lo))| self.to_screen(size, *la, *lo).distance(p) <= 9.0).map(|(m, _)| m)
     }
 }
 
@@ -666,21 +761,21 @@ impl MapCanvas<'_> {
         &self,
         frame: &mut Frame,
         size: Size,
-        l: &LocationRow,
+        place: &MapPlace,
+        selected: bool,
         data: &crate::style::DataColors,
         label_color: Color,
     ) {
-        let Some((lat, lon)) = l.coordinates else { return };
+        let Some((lat, lon)) = place.coordinates else { return };
         let p = self.to_screen(size, lat, lon);
-        let color = match l.role {
+        let color = match place.role {
             LocationRole::Event => data.clay,
             LocationRole::Publisher => data.amber,
             LocationRole::EntityAssociated => data.sage,
             LocationRole::Mentioned => data.slate,
         };
-        let selected = self.state.selected == Some(l.id);
         let dot = Path::circle(p, if selected { 8.0 } else { 6.0 });
-        if l.status == Status::Confirmed {
+        if place.confirmed {
             frame.fill(&dot, color);
             frame.stroke(&dot, Stroke::default().with_width(1.5).with_color(Color::WHITE));
         } else {
@@ -689,12 +784,19 @@ impl MapCanvas<'_> {
         }
         if selected || self.state.zoom >= 7 {
             frame.fill_text(Text {
-                content: l.place_name.clone(),
+                content: marker_label(&place.name, place.stories.len()),
                 position: Point::new(p.x + 9.0, p.y - 7.0),
                 color: label_color,
                 size: SIZE_SMALL.into(),
                 ..Text::default()
             });
+        }
+    }
+
+    fn draw_markers(&self, frame: &mut Frame, size: Size, data: &crate::style::DataColors, label_color: Color) {
+        let selected = self.state.selected_place().map(|p| p as *const MapPlace);
+        for (place, _) in self.drawn() {
+            self.draw_marker(frame, size, place, Some(place as *const MapPlace) == selected, data, label_color);
         }
     }
 }
@@ -720,9 +822,7 @@ impl canvas::Program<Msg> for MapMarkers<'_> {
         let map = MapCanvas { state: self.state };
         let size = bounds.size();
         let mut frame = Frame::new(renderer, size);
-        for l in &self.state.locations {
-            map.draw_marker(&mut frame, size, l, &data, Color::from_rgb(0.1, 0.1, 0.1));
-        }
+        map.draw_markers(&mut frame, size, &data, Color::from_rgb(0.1, 0.1, 0.1));
         // Attribution on the map itself, bottom-right.
         let w = 214.0;
         frame.fill_rectangle(
@@ -773,23 +873,31 @@ impl canvas::Program<Msg> for MapCanvas<'_> {
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let p = pos?;
-                if self.state.placing.is_some() {
+                if self.state.placing {
                     let (lon, lat) = self.to_lonlat(bounds.size(), p);
                     return Some(canvas::Action::publish(Msg::MapClicked(lat, lon)).and_capture());
                 }
-                if let Some(id) = self.hit(bounds.size(), p) {
-                    return Some(canvas::Action::publish(Msg::Select(id)).and_capture());
+                if let Some(place) = self.hit(bounds.size(), p) {
+                    return Some(canvas::Action::publish(Msg::SelectPlace(place.row_ids.clone())).and_capture());
                 }
                 st.drag = Some(p);
+                st.pressed = Some(p);
                 Some(canvas::Action::capture())
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let (Some(start), Some(p)) = (st.drag, pos) else { return None };
+                if st.pressed.is_some_and(|at| at.distance(p) <= CLICK_SLOP) {
+                    return None;
+                }
+                st.pressed = None;
                 st.drag = Some(p);
                 Some(canvas::Action::publish(Msg::Pan(p - start)).and_capture())
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                st.drag.take().map(|_| canvas::Action::publish(Msg::PanEnd).and_capture())
+                st.drag.take()?;
+                // A click on empty map deselects; a drag was a pan.
+                let msg = if st.pressed.take().is_some() { Msg::Deselect } else { Msg::PanEnd };
+                Some(canvas::Action::publish(msg).and_capture())
             }
             _ => None,
         }
@@ -842,9 +950,7 @@ impl canvas::Program<Msg> for MapCanvas<'_> {
                 }
             }
             if !s.tiles_enabled {
-                for l in &s.locations {
-                    self.draw_marker(frame, size, l, &data, pal.text);
-                }
+                self.draw_markers(frame, size, &data, pal.text);
             }
         });
         vec![geometry]
@@ -852,7 +958,7 @@ impl canvas::Program<Msg> for MapCanvas<'_> {
 
     fn mouse_interaction(&self, st: &Interaction, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
         match cursor.position_in(bounds) {
-            Some(_) if self.state.placing.is_some() => mouse::Interaction::Crosshair,
+            Some(_) if self.state.placing => mouse::Interaction::Crosshair,
             Some(_) if st.drag.is_some() => mouse::Interaction::Grabbing,
             Some(p) if self.hit(bounds.size(), p).is_some() => mouse::Interaction::Pointer,
             Some(_) => mouse::Interaction::Grab,
@@ -864,6 +970,102 @@ impl canvas::Program<Msg> for MapCanvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn place(name: &str, rows: &[i64], coordinates: Option<(f64, f64)>) -> MapPlace {
+        MapPlace {
+            name: name.into(),
+            coordinates,
+            coordinate_source: None,
+            ambiguous: false,
+            lookup_note: None,
+            confirmed: false,
+            role: LocationRole::Event,
+            row_ids: rows.to_vec(),
+            stories: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn selection_follows_rows_after_they_move() {
+        let after = [place("Kemi", &[3], Some((65.7, 24.6))), place("Oulu", &[1, 2], Some((60.0, 20.0)))];
+        assert_eq!(select_matching(&after, &[1, 2]), Some(1));
+    }
+
+    #[test]
+    fn selection_ignores_other_places_rows() {
+        let places = [place("Y", &[3], None), place("X", &[1, 2], None)];
+        assert_eq!(select_matching(&places, &[1, 2]), Some(1));
+        assert_eq!(select_matching(&places, &[]), None);
+    }
+
+    #[test]
+    fn selection_drops_when_no_rows_remain() {
+        assert_eq!(select_matching(&[place("Y", &[3], None)], &[1, 2]), None);
+        assert_eq!(select_matching(&[], &[1, 2]), None);
+    }
+
+    #[test]
+    fn marker_label_shows_count_only_above_one() {
+        assert_eq!(marker_label("Oulu", 5), "Oulu · 5");
+        assert_eq!(marker_label("Oulu", 1), "Oulu");
+    }
+
+    fn row(id: i64, article_id: i64, name: &str, coordinates: Option<(f64, f64)>) -> LocationRow {
+        LocationRow {
+            id,
+            article_id,
+            article_title: format!("Story {article_id}"),
+            feed_name: "Kaleva".into(),
+            effective_at: 1_790_812_800 + article_id,
+            place_name: name.into(),
+            country: None,
+            coordinates,
+            role: LocationRole::Event,
+            evidence: Some("Oulussa".into()),
+            coordinate_source: None,
+            ambiguous: false,
+            origin: juttusihti_core::Origin::Ai,
+            status: Status::Suggested,
+            lookup_note: None,
+        }
+    }
+
+    fn state() -> State {
+        let store = juttusihti_core::store::Store::open_in_memory().unwrap();
+        State::new(Db::new(store), PathBuf::new())
+    }
+
+    #[test]
+    fn reloading_keeps_or_drops_the_selected_place() {
+        let mut s = state();
+        s.lookups_enabled = true;
+        let oulu = Some((65.0, 25.5));
+        let _ = s.update(Msg::LocationsLoaded(Ok(vec![row(1, 1, "Oulu", oulu), row(2, 2, "Oulu", oulu)])));
+        let _ = s.view();
+        let _ = s.update(Msg::SelectPlace(vec![1, 2]));
+        let _ = s.view();
+        // One story was rejected: the panel stays on the place.
+        let _ = s.update(Msg::LocationsLoaded(Ok(vec![row(2, 2, "Oulu", oulu)])));
+        assert_eq!(s.selected, vec![2]);
+        let _ = s.update(Msg::PlacePlaceMode);
+        assert!(s.placing);
+        // Another session without this place: nothing is selected or about to be placed.
+        let _ = s.update(Msg::LocationsLoaded(Ok(vec![row(9, 9, "Kemi", None)])));
+        assert!(s.selected.is_empty() && !s.placing);
+    }
+
+    #[test]
+    fn the_selected_marker_is_on_top() {
+        let mut s = state();
+        let (a, b) = ((58.0, 18.0), (58.0, 18.0001));
+        let _ = s.update(Msg::LocationsLoaded(Ok(vec![row(1, 1, "A", Some(a)), row(2, 2, "B", Some(b))])));
+        let size = Size::new(800.0, 600.0);
+        let at = Point::new(400.0, 300.0);
+        let top = |s: &State| MapCanvas { state: s }.hit(size, at).map(|p| p.name.clone());
+        assert_eq!(top(&s).as_deref(), Some("B"), "the last drawn wins");
+        let _ = s.update(Msg::SelectPlace(vec![1]));
+        assert_eq!(top(&s).as_deref(), Some("A"));
+    }
 
     #[test]
     fn source_labels() {
