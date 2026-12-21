@@ -395,6 +395,7 @@ impl State {
     fn view_notice(&self) -> Element<'_, Msg> {
         let card = container(
             column![
+                text(COLLECTED_FULL).size(SIZE_BODY).style(style::body),
                 text(
                     "The map needs place lookups. To put places on the map, Juttusihti looks up the names of \
                      places found by AI on Wikidata, run by the Wikimedia Foundation. Only place names, the \
@@ -451,6 +452,7 @@ impl State {
             ]
             .spacing(SPACE[2])
             .align_y(Center),
+            style::intro(COLLECTED, COLLECTED_FULL),
             tiles_note,
             self.view_lookup_line(),
         ]
@@ -665,6 +667,17 @@ pub fn select_matching(places: &[MapPlace], selected: &[i64]) -> Option<usize> {
 fn marker_label(name: &str, stories: usize) -> String {
     if stories > 1 { format!("{name} · {stories}") } else { name.to_string() }
 }
+
+/// How places get from articles to the map, in one line.
+const COLLECTED: &str =
+    "Places are collected from your articles by AI, when you run an analysis with People & places on.";
+/// The same in full, behind the "?".
+const COLLECTED_FULL: &str = "When you run an AI analysis with People & places on, the AI reads the articles you chose \
+     (their headlines, descriptions or full text, depending on the run) and lists the places they mention. For each \
+     one it notes the words in the article that name it, whether the story happened there or only mentions it, and \
+     the country when it can tell. The AI never gives coordinates: countries come from a built-in list, and towns \
+     and villages are looked up by name on Wikidata. Articles you have not analysed are not on the map, and the AI \
+     can be wrong: click a place to check its stories.";
 
 const WIKIDATA_URL: &str = "https://www.wikidata.org/";
 

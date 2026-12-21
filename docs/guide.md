@@ -467,8 +467,11 @@ week or month buckets, and export any report as CSV.
 
 ### Where map data comes from
 
-- **The AI** finds the places in your articles and rewrites their names. It never gives
-  coordinates.
+- **The AI** finds the places when you run an analysis with **People & places** on. It reads
+  the articles you chose and notes, for each place, the words that name it, whether the story
+  happened there or only mentions it, and the country when it can tell. It also rewrites the
+  names to their base form. It never gives coordinates. Articles you have not analysed are not
+  on the map. The Map says this too, behind the "?" at the top.
 - **Wikidata** (run by the Wikimedia Foundation) gives coordinates, and a built-in country
   list made from Wikidata needs no request at all. Place lookups are off until you turn them
   on: until then the Map shows only a notice with **Turn on place lookups**, and nothing is
