@@ -7,9 +7,108 @@ use std::collections::HashMap;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value;
 
+use crate::categories::{CategoryId, CategoryNode, GroupId, membership};
 use crate::search::{SearchQuery, build_where};
 use crate::store::Store;
-use crate::{ArticleId, Result, Status};
+use crate::timeline_period::Period;
+use crate::{ArticleId, FeedId, LabelId, Result, Status};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimelineFilter {
+    pub text: String,
+    /// Confirmed and suggested labels count alike.
+    pub label: Option<LabelId>,
+    pub feed: Option<FeedId>,
+    /// Only articles linked to another article.
+    pub linked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimelineRow {
+    All,
+    Group(GroupId),
+    Ungrouped,
+    Category(CategoryId),
+    Uncategorized,
+}
+
+/// News per square of one row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridRow {
+    pub row: TimelineRow,
+    pub name: String,
+    pub counts: Vec<u64>,
+    pub total: u64,
+    /// A group's categories.
+    pub children: Vec<GridRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridEvent {
+    pub id: i64,
+    pub title: String,
+    pub starts_at: Option<i64>,
+    pub ends_at: Option<i64>,
+    /// Squares it falls in; empty when it has no date or lies outside the period.
+    pub slots: Vec<usize>,
+    /// Matching articles linked to it, newest first: id and title.
+    pub articles: Vec<(ArticleId, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimelineGrid {
+    /// All news, groups, Ungrouped and Uncategorized; only rows with news.
+    pub rows: Vec<GridRow>,
+    /// Labels with news under the other filters, and the picked one.
+    pub labels: Vec<(LabelId, String, u64)>,
+    /// Feeds with news under the other filters, and the picked one.
+    pub feeds: Vec<(FeedId, String, u64)>,
+    pub events: Vec<GridEvent>,
+}
+
+/// `FROM … WHERE …` for the articles of a period under the text and link filters. The label and
+/// feed are left out, so each list of choices can ignore its own filter.
+fn scope(f: &TimelineFilter, p: &Period) -> Result<(String, Vec<Value>)> {
+    let (from, to) = p.bounds();
+    let q = SearchQuery {
+        text: f.text.trim().to_string(),
+        from: Some(from),
+        to: Some(to),
+        hide_hidden_categories: true,
+        ..Default::default()
+    };
+    let (mut sql, params, _) = build_where(&q)?;
+    if f.linked {
+        sql.push_str(
+            " AND (EXISTS (SELECT 1 FROM article_relationships r WHERE r.source_id = a.id AND r.status <> 'rejected')
+                OR EXISTS (SELECT 1 FROM article_relationships r WHERE r.target_id = a.id AND r.status <> 'rejected'))",
+        );
+    }
+    Ok((sql, params))
+}
+
+/// Whether article `a` is from the picked feed. Ids are integers, written into the statement.
+fn feed_condition(f: &TimelineFilter) -> String {
+    f.feed.map_or("1".into(), |id| format!("a.feed_id = {id}"))
+}
+
+/// Whether article `a` has the picked label.
+fn label_condition(f: &TimelineFilter) -> String {
+    f.label.map_or("1".into(), |id| {
+        format!(
+            "EXISTS (SELECT 1 FROM article_labels x WHERE x.article_id = a.id AND x.label_id = {id}
+                     AND x.status <> 'rejected')"
+        )
+    })
+}
+
+/// The squares an event covers: all that overlap its dates. One that ends before it starts, or
+/// has no end, is a single moment.
+fn event_slots(p: &Period, starts_at: Option<i64>, ends_at: Option<i64>) -> Vec<usize> {
+    let Some(start) = starts_at else { return Vec::new() };
+    let end = ends_at.filter(|e| *e >= start).unwrap_or(start);
+    (0..p.slots()).filter(|i| start < p.edges[i + 1] && end >= p.edges[*i]).collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineArticle {
@@ -139,5 +238,153 @@ impl Store {
         }
         events.sort_by_key(|e| e.starts_at);
         Ok(Timeline { articles, events, undated_events, truncated })
+    }
+}
+
+/// Row kinds of the counting statement.
+const CATEGORY: i64 = 0;
+const GROUP: i64 = 1;
+const UNGROUPED: i64 = 2;
+const UNCATEGORIZED: i64 = 3;
+const ALL: i64 = 4;
+
+impl Store {
+    /// News per category and square, with the labels, feeds and events that go with it.
+    pub fn timeline_grid(&self, f: &TimelineFilter, p: &Period) -> Result<TimelineGrid> {
+        let conn = self.conn();
+        let (from_where, params) = scope(f, p)?;
+        let mut slot = String::from("CASE");
+        for (i, end) in p.edges[1..p.slots()].iter().enumerate() {
+            slot.push_str(&format!(" WHEN a.effective_at < {end} THEN {i}"));
+        }
+        slot.push_str(&format!(" ELSE {} END", p.slots() - 1));
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS temp.timeline_match;
+             CREATE TEMP TABLE timeline_match(id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, slot INTEGER NOT NULL,
+                                              feed_ok INTEGER NOT NULL, label_ok INTEGER NOT NULL);",
+        )?;
+        conn.execute(
+            &format!(
+                "INSERT INTO temp.timeline_match SELECT a.id, a.feed_id, {slot}, {}, {}{from_where}",
+                feed_condition(f),
+                label_condition(f)
+            ),
+            params_from_iter(params.iter()),
+        )?;
+        let grid = TimelineGrid {
+            rows: self.grid_rows(p.slots())?,
+            labels: self.grid_choices(&format!(
+                "SELECT l.id, l.name, COALESCE(n.n, 0) FROM labels l LEFT JOIN (
+                   SELECT x.label_id AS id, COUNT(*) AS n FROM temp.timeline_match m
+                   JOIN article_labels x ON x.article_id = m.id
+                   WHERE m.feed_ok AND x.status <> 'rejected' GROUP BY x.label_id
+                 ) n ON n.id = l.id
+                 WHERE n.n > 0 OR l.id = {} ORDER BY l.name COLLATE NOCASE, l.id",
+                f.label.unwrap_or(-1)
+            ))?,
+            feeds: self.grid_choices(&format!(
+                "SELECT f.id, f.title, COALESCE(n.n, 0) FROM feeds f LEFT JOIN (
+                   SELECT feed_id AS id, COUNT(*) AS n FROM temp.timeline_match WHERE label_ok GROUP BY feed_id
+                 ) n ON n.id = f.id
+                 WHERE n.n > 0 OR f.id = {} ORDER BY f.title COLLATE NOCASE, f.id",
+                f.feed.unwrap_or(-1)
+            ))?,
+            events: self.grid_events(p)?,
+        };
+        conn.execute_batch("DROP TABLE temp.timeline_match")?;
+        Ok(grid)
+    }
+
+    fn grid_choices(&self, sql: &str) -> Result<Vec<(i64, String, u64)>> {
+        let mut stmt = self.conn().prepare(sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The rows with news, in the sidebar's order.
+    fn grid_rows(&self, slots: usize) -> Result<Vec<GridRow>> {
+        let sql = format!(
+            "WITH {members},
+             hit(id, feed_id, slot) AS MATERIALIZED (
+               SELECT id, feed_id, slot FROM temp.timeline_match WHERE feed_ok AND label_ok
+             ),
+             scoped(id, slot, category_id, group_id) AS MATERIALIZED (
+               SELECT h.id, h.slot, x.category_id, c.group_id FROM member x
+               JOIN hit h ON h.id = x.article_id JOIN categories c ON c.id = x.category_id
+             ),
+             in_group(id, slot, group_id) AS (
+               SELECT id, slot, group_id FROM scoped WHERE group_id IS NOT NULL
+               UNION
+               SELECT h.id, h.slot, f.category_group_id FROM hit h JOIN feeds f ON f.id = h.feed_id
+               WHERE f.category_group_id IS NOT NULL
+             )
+             SELECT {CATEGORY}, category_id, slot, COUNT(*) FROM scoped GROUP BY category_id, slot
+             UNION ALL
+             SELECT {GROUP}, group_id, slot, COUNT(*) FROM in_group GROUP BY group_id, slot
+             UNION ALL
+             SELECT {UNGROUPED}, 0, slot, COUNT(DISTINCT id) FROM scoped WHERE group_id IS NULL GROUP BY slot
+             UNION ALL
+             SELECT {UNCATEGORIZED}, 0, slot, COUNT(*) FROM hit WHERE id NOT IN (SELECT id FROM scoped) GROUP BY slot
+             UNION ALL
+             SELECT {ALL}, 0, slot, COUNT(*) FROM hit GROUP BY slot",
+            members = membership("", ""),
+        );
+        let mut counts: HashMap<TimelineRow, Vec<u64>> = HashMap::new();
+        let mut stmt = self.conn().prepare(&sql)?;
+        let found = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as u64))
+        })?;
+        for r in found {
+            let (kind, id, slot, n) = r?;
+            let row = match kind {
+                CATEGORY => TimelineRow::Category(id),
+                GROUP => TimelineRow::Group(id),
+                UNGROUPED => TimelineRow::Ungrouped,
+                UNCATEGORIZED => TimelineRow::Uncategorized,
+                _ => TimelineRow::All,
+            };
+            counts.entry(row).or_insert_with(|| vec![0; slots])[slot] = n;
+        }
+        let mut take = |row: TimelineRow, name: &str, children: Vec<GridRow>| {
+            let counts = counts.remove(&row)?;
+            Some(GridRow { row, name: name.to_string(), total: counts.iter().sum(), counts, children })
+        };
+        let tree = self.category_tree()?;
+        let mut rows = Vec::new();
+        rows.extend(take(TimelineRow::All, "All news", vec![]));
+        let groups = tree.groups.iter().map(|g| (TimelineRow::Group(g.group.id), g.group.name.as_str(), &g.categories));
+        for (row, name, categories) in groups.chain([(TimelineRow::Ungrouped, "Ungrouped", &tree.ungrouped)]) {
+            let child = |n: &CategoryNode| take(TimelineRow::Category(n.category.id), &n.category.name, vec![]);
+            let children = categories.iter().filter_map(child).collect();
+            rows.extend(take(row, name, children));
+        }
+        rows.extend(take(TimelineRow::Uncategorized, "Uncategorized", vec![]));
+        Ok(rows)
+    }
+
+    /// Events linked to the matching articles, by date; those without one last.
+    fn grid_events(&self, p: &Period) -> Result<Vec<GridEvent>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT e.id, e.title, e.starts_at, e.ends_at, a.id, a.title FROM temp.timeline_match m
+             JOIN article_events ae ON ae.article_id = m.id JOIN events e ON e.id = ae.event_id
+             JOIN articles a ON a.id = m.id
+             WHERE m.feed_ok AND m.label_ok AND e.status <> 'rejected' AND ae.status <> 'rejected'
+             ORDER BY e.starts_at IS NULL, e.starts_at, e.id, a.effective_at DESC, a.id DESC",
+        )?;
+        let mut events: Vec<GridEvent> = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id = r.get(0)?;
+            let article = (r.get(4)?, r.get(5)?);
+            match events.last_mut().filter(|e| e.id == id) {
+                Some(e) => e.articles.push(article),
+                None => {
+                    let (starts_at, ends_at) = (r.get(2)?, r.get(3)?);
+                    let slots = event_slots(p, starts_at, ends_at);
+                    events.push(GridEvent { id, title: r.get(1)?, starts_at, ends_at, slots, articles: vec![article] });
+                }
+            }
+        }
+        Ok(events)
     }
 }
