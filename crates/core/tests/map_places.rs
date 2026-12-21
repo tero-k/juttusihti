@@ -17,6 +17,7 @@ fn row(id: i64, article: i64, name: &str, coordinates: Option<(f64, f64)>) -> Lo
         effective_at: article * 1000,
         place_name: name.into(),
         country: None,
+        found_country: None,
         coordinates,
         role: LocationRole::Event,
         evidence: Some(format!("evidence {id}")),
@@ -69,6 +70,31 @@ fn unplaced_rows_group_by_normalised_name() {
     // Placed places first, then by name.
     assert_eq!(names, vec![("oulu".into(), 1), ("aurora".into(), 1), ("pohjantie".into(), 2)]);
     assert_eq!(places[2].coordinates, None);
+}
+
+#[test]
+fn unplaced_places_with_one_name_in_two_countries_stay_apart() {
+    let with = |id, country: Option<&str>| {
+        let mut r = row(id, id, "Lahti", None);
+        r.country = country.map(Into::into);
+        r
+    };
+    let places = group_places(&[with(1, Some("FI")), with(2, Some("SE")), with(3, None)]);
+    assert_eq!(places.len(), 3);
+    // One known country: the row without one belongs to it.
+    let places = group_places(&[with(1, Some("FI")), with(3, None)]);
+    assert_eq!((places.len(), places[0].country.as_deref()), (1, Some("FI")));
+}
+
+#[test]
+fn a_placed_place_shows_the_country_it_was_found_in() {
+    let mut r = row(1, 1, "Ruka", Some((66.2, 29.1)));
+    r.found_country = Some("FI".into());
+    assert_eq!(group_places(&[r.clone()])[0].country.as_deref(), Some("FI"));
+    // Placed by hand: the AI's country may not hold there.
+    r.found_country = None;
+    r.country = Some("HR".into());
+    assert_eq!(group_places(&[r])[0].country, None);
 }
 
 #[test]
@@ -184,6 +210,7 @@ fn bulk_actions_skip_rejected_rows() {
 
     assert_eq!(s.set_locations_coordinates(&ids, None).unwrap(), 2);
     assert_eq!(state(&s, ids[1]), ("confirmed".into(), None, Some("cleared".into())));
+    assert!(s.locations(None, 10).unwrap().iter().all(|r| r.found_country.is_none()));
     assert_eq!(state(&s, ids[2]), ("rejected".into(), None, None));
 
     assert_eq!(s.reject_locations(&ids[..2]).unwrap(), 2);

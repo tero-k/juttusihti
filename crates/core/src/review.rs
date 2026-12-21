@@ -289,6 +289,8 @@ pub struct LocationRow {
     pub origin: Origin,
     pub status: Status,
     pub lookup_note: Option<String>,
+    /// ISO code of the country a lookup placed it in; `country` is what the AI said.
+    pub found_country: Option<String>,
 }
 
 impl Store {
@@ -297,7 +299,8 @@ impl Store {
     pub fn locations(&self, session: Option<i64>, limit: u32) -> Result<Vec<LocationRow>> {
         let mut stmt = self.conn().prepare(
             "SELECT l.id, a.id, a.title, l.place_name, l.country, l.latitude, l.longitude, l.role, l.evidence,
-                    l.coordinate_source, l.ambiguous, l.origin, l.status, l.lookup_note, f.title, a.effective_at
+                    l.coordinate_source, l.ambiguous, l.origin, l.status, l.lookup_note, f.title, a.effective_at,
+                    l.found_country
              FROM article_locations l JOIN articles a ON a.id = l.article_id JOIN feeds f ON f.id = a.feed_id
              WHERE l.status <> 'rejected'
                AND (?1 IS NULL OR l.article_id IN (SELECT article_id FROM analysis_session_articles WHERE session_id = ?1))
@@ -321,6 +324,7 @@ impl Store {
                 lookup_note: r.get(13)?,
                 feed_name: r.get(14)?,
                 effective_at: r.get(15)?,
+                found_country: r.get(16)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -336,13 +340,13 @@ impl Store {
                 check_coordinates(lat, lon)?;
                 self.conn().execute(
                     "UPDATE article_locations SET latitude = ?2, longitude = ?3, coordinate_source = 'user',
-                            status = 'confirmed', ambiguous = 0, lookup_note = NULL WHERE id = ?1",
+                            status = 'confirmed', ambiguous = 0, lookup_note = NULL, found_country = NULL WHERE id = ?1",
                     params![id, lat, lon],
                 )?
             }
             None => self.conn().execute(
                 "UPDATE article_locations SET latitude = NULL, longitude = NULL, coordinate_source = 'cleared',
-                        ambiguous = 0, lookup_note = NULL WHERE id = ?1",
+                        ambiguous = 0, lookup_note = NULL, found_country = NULL WHERE id = ?1",
                 [id],
             )?,
         };
@@ -382,14 +386,14 @@ impl Store {
                 Some((lat, lon)) => tx
                     .prepare_cached(
                         "UPDATE article_locations SET latitude = ?2, longitude = ?3, coordinate_source = 'user',
-                                status = 'confirmed', ambiguous = 0, lookup_note = NULL
+                                status = 'confirmed', ambiguous = 0, lookup_note = NULL, found_country = NULL
                          WHERE id = ?1 AND status <> 'rejected'",
                     )?
                     .execute(params![id, lat, lon])?,
                 None => tx
                     .prepare_cached(
                         "UPDATE article_locations SET latitude = NULL, longitude = NULL, coordinate_source = 'cleared',
-                                ambiguous = 0, lookup_note = NULL
+                                ambiguous = 0, lookup_note = NULL, found_country = NULL
                          WHERE id = ?1 AND status <> 'rejected'",
                     )?
                     .execute([id])?,

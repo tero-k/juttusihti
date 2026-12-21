@@ -103,7 +103,7 @@ fn pending_places_skip_placed_cleared_user_and_rejected() {
     s.set_location_coordinates(user, Some((65.0, 25.5))).unwrap();
     s.set_location_coordinates(cleared, None).unwrap();
     s.decide_location(rejected, Status::Rejected).unwrap();
-    assert!(s.apply_place(not_found, None, "not-found", false, None).unwrap());
+    assert!(s.apply_place(not_found, None, "not-found", false, None, None).unwrap());
     let ids: Vec<i64> = s.pending_places(200).unwrap().iter().map(|p| p.id).collect();
     assert_eq!(ids, vec![plain, not_found]);
     assert_eq!(s.pending_places(1).unwrap().len(), 1);
@@ -121,7 +121,7 @@ fn apply_place_never_overwrites_a_users_decision() {
     s.set_location_coordinates(cleared, None).unwrap();
     s.decide_location(rejected, Status::Rejected).unwrap();
     for id in [placed, cleared, rejected] {
-        assert!(!s.apply_place(id, Some((65.0, 25.5)), "wikidata:Q3315", false, None).unwrap());
+        assert!(!s.apply_place(id, Some((65.0, 25.5)), "wikidata:Q3315", false, None, None).unwrap());
     }
     let (lat, src, _, _, _) = row(&s, placed);
     assert_eq!((lat, src.as_deref()), (Some(1.0), Some("user")));
@@ -134,7 +134,10 @@ fn apply_place_never_overwrites_a_users_decision() {
 fn apply_place_keeps_status_suggested() {
     let (s, a) = store_with_article();
     let id = add(&s, a, "Oulu");
-    assert!(s.apply_place(id, Some((65.0, 25.5)), "wikidata:Q3315", true, Some("Also possible: Oulu, Texas")).unwrap());
+    assert!(
+        s.apply_place(id, Some((65.0, 25.5)), "wikidata:Q3315", true, Some("Also possible: Oulu, Texas"), None)
+            .unwrap()
+    );
     let (lat, src, status, amb, note) = row(&s, id);
     assert_eq!(lat, Some(65.0));
     assert_eq!(src.as_deref(), Some("wikidata:Q3315"));
@@ -148,14 +151,17 @@ fn apply_place_keeps_status_suggested() {
 fn clearing_coordinates_marks_cleared() {
     let (s, a) = store_with_article();
     let id = add(&s, a, "Oulu");
-    assert!(s.apply_place(id, Some((65.0, 25.5)), "wikidata:Q3315", true, Some("Also possible: Oulu, Texas")).unwrap());
+    assert!(
+        s.apply_place(id, Some((65.0, 25.5)), "wikidata:Q3315", true, Some("Also possible: Oulu, Texas"), None)
+            .unwrap()
+    );
     s.set_location_coordinates(id, None).unwrap();
     let (lat, src, _, amb, note) = row(&s, id);
     assert_eq!((lat, src.as_deref()), (None, Some("cleared")));
     assert!(!amb);
     assert_eq!(note, None);
 
-    assert!(!s.apply_place(id, Some((1.0, 2.0)), "wikidata:Q1", true, None).unwrap());
+    assert!(!s.apply_place(id, Some((1.0, 2.0)), "wikidata:Q1", true, None, None).unwrap());
     s.conn().execute("UPDATE article_locations SET lookup_note = 'x', ambiguous = 1 WHERE id = ?1", [id]).unwrap();
     s.set_location_coordinates(id, Some((65.0, 25.5))).unwrap();
     let (_, src, _, amb, note) = row(&s, id);
@@ -169,7 +175,7 @@ fn pending_places_list_never_looked_up_before_not_found() {
     let (s, a) = store_with_article();
     let old_not_found = add(&s, a, "Xyzzy");
     let fresh = add(&s, a, "Oulu");
-    assert!(s.apply_place(old_not_found, None, "not-found", false, None).unwrap());
+    assert!(s.apply_place(old_not_found, None, "not-found", false, None, None).unwrap());
     let ids: Vec<i64> = s.pending_places(200).unwrap().iter().map(|p| p.id).collect();
     assert_eq!(ids, vec![fresh, old_not_found]);
     assert_eq!(s.pending_places(1).unwrap()[0].id, fresh);
@@ -183,6 +189,7 @@ fn saved(query: &str, looked_up_at: i64) -> SavedPlace {
         source: "wikidata:Q3315".into(),
         ambiguous: false,
         note: None,
+        found_country: Some("FI".into()),
         looked_up_at,
     }
 }
@@ -208,7 +215,7 @@ fn saved_places_round_trip_and_bump_on_use() {
 fn prune_removes_only_long_unused_saved_places() {
     let (s, a) = store_with_article();
     let loc = add(&s, a, "Oulu");
-    s.apply_place(loc, Some((65.0, 25.5)), "wikidata:Q3315", false, None).unwrap();
+    s.apply_place(loc, Some((65.0, 25.5)), "wikidata:Q3315", false, None, None).unwrap();
     s.save_place(&saved("old", 1)).unwrap();
     s.save_place(&saved("recent", 1)).unwrap();
     let day = 86_400;
@@ -222,4 +229,59 @@ fn prune_removes_only_long_unused_saved_places() {
     assert!(s.saved_place("old", "FI").unwrap().is_none());
     assert!(s.saved_place("recent", "FI").unwrap().is_some());
     assert_eq!(row(&s, loc).0, Some(65.0));
+}
+
+#[test]
+fn countries_have_an_english_name() {
+    assert_eq!(places::country_by_code("FI").unwrap().en, "Finland");
+    assert_eq!(places::country_by_code("US").unwrap().en, "United States");
+}
+
+#[test]
+fn a_sites_country_comes_from_its_address() {
+    let code = |url| places::country_of_site(url).map(|c| c.code.as_str());
+    assert_eq!(code("https://yle.fi/rss/tuoreimmat"), Some("FI"));
+    assert_eq!(code("https://www.bbc.co.uk:443/news"), Some("GB"));
+    assert_eq!(code("https://www.svt.se"), Some("SE"));
+    for none in [
+        "https://news.example/rss",
+        "https://cnn.com",
+        "https://tech.io/feed",
+        "https://x.ai",
+        "https://10.0.0.1/a",
+        "",
+    ] {
+        assert_eq!(code(none), None, "{none}");
+    }
+}
+
+#[test]
+fn countries_have_a_language_to_search_in() {
+    assert_eq!(places::language_of_country("FI"), Some("fi"));
+    assert_eq!(places::language_of_country("SE"), Some("sv"));
+    assert_eq!(places::language_of_country("CH"), None, "no single main language");
+}
+
+#[test]
+fn pending_places_know_their_country_or_the_sites() {
+    let (s, a) = store_with_article();
+    let bare = |name: &str| {
+        let id = add(&s, a, name);
+        s.conn().execute("UPDATE article_locations SET country = NULL WHERE id = ?1", [id]).unwrap();
+        id
+    };
+    add(&s, a, "Ruka");
+    let same_name = bare("ruka");
+    let unknown = bare("Levi");
+    // Two countries for one name: neither is assumed.
+    add(&s, a, "Lahti");
+    let other = add(&s, a, "Lahti");
+    s.conn().execute("UPDATE article_locations SET country = 'SE' WHERE id = ?1", [other]).unwrap();
+    let torn = bare("Lahti");
+    s.conn().execute("UPDATE feeds SET site_url = 'https://yle.fi/'", []).unwrap();
+    let pending = s.pending_places(20).unwrap();
+    let get = |id| pending.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(get(same_name).country.as_deref(), Some("FI"));
+    assert_eq!((get(unknown).country.as_deref(), get(unknown).home.as_deref()), (None, Some("FI")));
+    assert_eq!(get(torn).country, None);
 }

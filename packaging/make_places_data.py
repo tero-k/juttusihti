@@ -1,6 +1,6 @@
 """Writes the built-in place data from Wikidata (a one-off, dev-time fetch).
 
-Produces crates/core/data/countries.json (countries with their labels (names) and
+Produces crates/core/data/countries.json (countries with their labels (names, en) and
 aliases in every language and a coordinate) and crates/core/data/town_types.json (the QIDs of
 settlement and municipality types). Standard library only. Run from the
 repository root:
@@ -73,10 +73,14 @@ SELECT ?item ?code ?coord ?links WHERE {%s ?item wikibase:sitelinks ?links . }""
             q = qid(r["item"]["value"])
             if q in target:
                 target[q].add(r["name"]["value"])
+    english = {}
+    for r in sparql('SELECT ?item ?name WHERE {%s ?item rdfs:label ?name . FILTER(LANG(?name) = "en") }' % COUNTRY_FILTER):
+        english[qid(r["item"]["value"])] = r["name"]["value"]
     out = []
     for code in sorted(best):
         _, q, lat, lon = best[code]
         out.append({"code": code, "qid": q, "lat": round(lat, 4), "lon": round(lon, 4),
+                    "en": english.get(q, code),
                     "names": sorted(names[q]), "aliases": sorted(aliases[q] - names[q])})
     return out
 

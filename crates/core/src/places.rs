@@ -20,6 +20,8 @@ pub struct Country {
     pub qid: String,
     pub lat: f64,
     pub lon: f64,
+    /// Its English name.
+    pub en: String,
     #[serde(default)]
     names: Vec<String>,
     #[serde(default)]
@@ -99,6 +101,55 @@ pub fn country_by_qid(qid: &str) -> Option<&'static Country> {
     d.by_qid.get(qid).map(|&i| &d.countries[i])
 }
 
+/// Country endings used as generic ones: they say nothing about where a site is.
+const GENERIC_ENDINGS: &[&str] = &["ai", "cc", "co", "fm", "gg", "io", "ly", "me", "sh", "to", "tv", "ws"];
+
+/// The country in a web address's ending, like Finland for `https://yle.fi/…`.
+pub fn country_of_site(url: &str) -> Option<&'static Country> {
+    let host = url.split_once("://")?.1.split(['/', '?', '#']).next()?.split(':').next()?;
+    let ending = host.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ending.as_str() {
+        "uk" => country_by_code("GB"),
+        e if GENERIC_ENDINGS.contains(&e) => None,
+        e => country_by_code(e),
+    }
+}
+
+/// The main language of a country's news sites (ISO 639-1), where there is one clear choice
+/// other than English.
+pub fn language_of_country(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "AT" | "DE" => "de",
+        "BR" | "PT" => "pt",
+        "CZ" => "cs",
+        "DK" => "da",
+        "EE" => "et",
+        "ES" | "MX" | "AR" | "CL" | "PE" | "UY" => "es",
+        "FI" => "fi",
+        "FR" => "fr",
+        "GR" => "el",
+        "HR" => "hr",
+        "HU" => "hu",
+        "IS" => "is",
+        "IT" => "it",
+        "JP" => "ja",
+        "KR" => "ko",
+        "LT" => "lt",
+        "LV" => "lv",
+        "NL" => "nl",
+        "NO" => "nb",
+        "PL" => "pl",
+        "RO" => "ro",
+        "RU" => "ru",
+        "SE" => "sv",
+        "SI" => "sl",
+        "SK" => "sk",
+        "TR" => "tr",
+        "UA" => "uk",
+        _ => return None,
+    })
+}
+
 /// Whether this Wikidata type is a settlement or municipality, or a subclass of one.
 pub fn is_town_type(qid: &str) -> bool {
     data().town_types.contains(qid)
@@ -111,7 +162,10 @@ pub struct PendingPlace {
     pub name: String,
     pub lookup_name: Option<String>,
     pub town: Option<String>,
+    /// The country the AI gave, or else the one this name has in every other story that has one.
     pub country: Option<String>,
+    /// The news site's own country, when its address tells: a hint, not a fact.
+    pub home: Option<String>,
     pub language: Option<String>,
     /// `None` when never looked up, `not-found` when a lookup found nothing.
     pub coordinate_source: Option<String>,
@@ -126,6 +180,8 @@ pub struct SavedPlace {
     pub source: String,
     pub ambiguous: bool,
     pub note: Option<String>,
+    /// ISO code of the country the place was found in.
+    pub found_country: Option<String>,
     pub looked_up_at: i64,
 }
 
@@ -134,25 +190,53 @@ impl Store {
     /// user (not rejected, placed, or cleared), oldest first. Places that
     /// were not found earlier are included so they can be retried.
     pub fn pending_places(&self, limit: u32) -> Result<Vec<PendingPlace>> {
+        let known = self.countries_by_place_name()?;
         let mut stmt = self.conn().prepare(
-            "SELECT id, place_name, lookup_name, town, country, language,
-                    coordinate_source FROM article_locations
-             WHERE status <> 'rejected' AND latitude IS NULL
-               AND (coordinate_source IS NULL OR coordinate_source = 'not-found')
-             ORDER BY coordinate_source IS NOT NULL, id LIMIT ?1",
+            "SELECT l.id, l.place_name, l.lookup_name, l.town, l.country, l.language,
+                    l.coordinate_source, COALESCE(f.site_url, ''), f.url
+             FROM article_locations l JOIN articles a ON a.id = l.article_id JOIN feeds f ON f.id = a.feed_id
+             WHERE l.status <> 'rejected' AND l.latitude IS NULL
+               AND (l.coordinate_source IS NULL OR l.coordinate_source = 'not-found')
+             ORDER BY l.coordinate_source IS NOT NULL, l.id LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit], |r| {
+            let name: String = r.get(1)?;
+            let country: Option<String> = r.get(4)?;
+            let (site, feed): (String, String) = (r.get(7)?, r.get(8)?);
+            let home = country_of_site(&site).or_else(|| country_of_site(&feed));
             Ok(PendingPlace {
                 id: r.get(0)?,
-                name: r.get(1)?,
+                country: country.or_else(|| known.get(&normalize_text(&name)).cloned()),
+                home: home.map(|c| c.code.clone()),
+                name,
                 lookup_name: r.get(2)?,
                 town: r.get(3)?,
-                country: r.get(4)?,
                 language: r.get(5)?,
                 coordinate_source: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The country of every place name that the AI gave exactly one country for.
+    fn countries_by_place_name(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT DISTINCT place_name, upper(country) FROM article_locations
+             WHERE status <> 'rejected' AND country IS NOT NULL AND country <> ''",
+        )?;
+        let mut found: HashMap<String, Option<String>> = HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (name, country) = row?;
+            found
+                .entry(normalize_text(&name))
+                .and_modify(|c| {
+                    if c.as_deref() != Some(&country) {
+                        *c = None;
+                    }
+                })
+                .or_insert(Some(country));
+        }
+        Ok(found.into_iter().filter_map(|(name, c)| Some((name, c?))).collect())
     }
 
     /// Places never looked up: no coordinates and no recorded outcome.
@@ -169,7 +253,7 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT query, country, latitude, longitude, source, ambiguous, note, looked_up_at
+                "SELECT query, country, latitude, longitude, source, ambiguous, note, looked_up_at, found_country
                  FROM saved_places WHERE query = ?1 AND country = ?2",
                 params![query, country],
                 |r| {
@@ -182,6 +266,7 @@ impl Store {
                         ambiguous: r.get(5)?,
                         note: r.get(6)?,
                         looked_up_at: r.get(7)?,
+                        found_country: r.get(8)?,
                     })
                 },
             )
@@ -193,12 +278,13 @@ impl Store {
     pub fn save_place(&self, p: &SavedPlace) -> Result<()> {
         self.conn().execute(
             "INSERT INTO saved_places(query, country, latitude, longitude, source, ambiguous, note,
-                                      looked_up_at, last_mentioned_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                                      looked_up_at, last_mentioned_at, found_country)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(query, country) DO UPDATE SET
                  latitude = excluded.latitude, longitude = excluded.longitude, source = excluded.source,
                  ambiguous = excluded.ambiguous, note = excluded.note,
-                 looked_up_at = excluded.looked_up_at, last_mentioned_at = excluded.last_mentioned_at",
+                 looked_up_at = excluded.looked_up_at, last_mentioned_at = excluded.last_mentioned_at,
+                 found_country = excluded.found_country",
             params![
                 p.query,
                 p.country,
@@ -208,7 +294,8 @@ impl Store {
                 p.ambiguous,
                 p.note,
                 p.looked_up_at,
-                now()
+                now(),
+                p.found_country
             ],
         )?;
         Ok(())
@@ -233,13 +320,22 @@ impl Store {
         source: &str,
         ambiguous: bool,
         note: Option<&str>,
+        found_country: Option<&str>,
     ) -> Result<bool> {
         let n = self.conn().execute(
             "UPDATE article_locations SET latitude = ?2, longitude = ?3, coordinate_source = ?4,
-                    ambiguous = ?5, lookup_note = ?6
+                    ambiguous = ?5, lookup_note = ?6, found_country = ?7
              WHERE id = ?1 AND status <> 'rejected' AND latitude IS NULL
                AND (coordinate_source IS NULL OR coordinate_source = 'not-found')",
-            params![location, coordinates.map(|c| c.0), coordinates.map(|c| c.1), source, ambiguous, note],
+            params![
+                location,
+                coordinates.map(|c| c.0),
+                coordinates.map(|c| c.1),
+                source,
+                ambiguous,
+                note,
+                found_country
+            ],
         )?;
         Ok(n > 0)
     }

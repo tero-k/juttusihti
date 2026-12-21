@@ -273,11 +273,17 @@ tokenizer, or AI-assisted query expansion.
     - Wikidata only: requests run one at a time, never in parallel, with `maxlag=5`, gzip and
       the app's User-Agent; at most 4 requests per uncached place (polite retries after
       `maxlag`, rate limits, 429 and 503 are not counted), English first, then the article's
-      language. Sent: the place name and the language to search in, and in the second request
+      (or the news site's) language. Sent: the place name and the language to search in, and in the second request
       the IDs of the items the search found. The country only chooses which results count. Never article text, titles or links.
-    - Only towns, villages and municipalities count (`town_types.json`). The most populous in
-      the AI-given country wins; close or unknown populations are flagged "Several places have
-      this name".
+    - Only towns, villages and municipalities count (`town_types.json`). Their label
+      or alias must equal the name searched for (Wikidata's search also returns longer names).
+      The most populous in the AI-given country wins; close or unknown populations are flagged
+      "Several places have this name".
+    - Without an AI-given country: the one the name has in every other story that has one,
+      else the country in the news site's address (`country_of_site`). That last one is a hint:
+      a town abroad still wins with 10,000 people and ten times the one at home. With no
+      article language, the site's country also gives the second search language.
+      `found_country` is where the lookup found the place, `country` is what the AI said.
     - Results are AI suggestions; lookups never change `status`. `coordinate_source` is
       `wikidata:<QID>`, `country-list`, `user`, `cleared` or `not-found`. Places placed by
       hand (`user`) and cleared ones are never touched, so Clear stays cleared.

@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0015_uncapped_group_limit.sql"),
     include_str!("../migrations/0016_usage_server.sql"),
     include_str!("../migrations/0017_places.sql"),
+    include_str!("../migrations/0018_place_country.sql"),
 ];
 
 /// The schema version a fully migrated database reports.
@@ -173,7 +174,7 @@ mod tests {
         let store = crate::store::Store::open(&path).unwrap();
         let conn = store.conn();
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((v, SCHEMA_VERSION), (17, 17));
+        assert_eq!((v, SCHEMA_VERSION), (18, 18));
         let labels: Vec<(i64, String, Option<String>)> = conn
             .prepare("SELECT id, name, color FROM labels ORDER BY id")
             .unwrap()

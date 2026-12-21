@@ -46,7 +46,12 @@ async fn serve(replies: Vec<(u16, &'static str)>) -> (String, Arc<Mutex<Vec<Stri
 
 #[tokio::test]
 async fn search_sends_one_polite_request() {
-    let (base, seen) = serve(vec![(200, r#"{"search":[{"id":"Q485"},{"id":"Q7"}]}"#)]).await;
+    let (base, seen) = serve(vec![(
+        200,
+        r#"{"search":[{"id":"Q485","match":{"text":"Oulu"}},{"id":"Q7","match":{"text":"oulu"}},
+        {"id":"Q8","match":{"text":"Oulunkylä"}},{"id":"Q9"}]}"#,
+    )])
+    .await;
     let w = Wikidata::with_base(&base).unwrap();
     assert_eq!(w.search("Oulu", "fi").await.unwrap(), vec!["Q485".to_string(), "Q7".to_string()]);
     let seen = seen.lock().unwrap();
@@ -54,7 +59,7 @@ async fn search_sends_one_polite_request() {
     let head = seen[0].to_ascii_lowercase();
     let request_line = head.lines().next().unwrap();
     for part in
-        ["action=wbsearchentities", "search=oulu", "language=fi", "type=item", "limit=10", "format=json", "maxlag=5"]
+        ["action=wbsearchentities", "search=oulu", "language=fi", "type=item", "limit=20", "format=json", "maxlag=5"]
     {
         assert!(request_line.contains(part), "{part} missing in {request_line}");
     }
@@ -113,7 +118,7 @@ async fn backs_off_on_maxlag_and_ratelimited_then_gives_up() {
         (200, r#"{"error":{"code":"maxlag"}}"#),
         (200, r#"{"error":{"code":"ratelimited"}}"#),
         (503, ""),
-        (200, r#"{"search":[{"id":"Q1"}]}"#),
+        (200, r#"{"search":[{"id":"Q1","match":{"text":"x"}}]}"#),
     ])
     .await;
     let w = Wikidata::with_base(&base).unwrap();
@@ -132,7 +137,8 @@ async fn backs_off_on_maxlag_and_ratelimited_then_gives_up() {
 #[tokio::test]
 async fn a_busy_search_is_tried_again() {
     const BUSY: &str = r#"{"error":{"code":"cirrussearch-too-busy-error"}}"#;
-    let (base, seen) = serve(vec![(200, BUSY), (200, BUSY), (200, r#"{"search":[{"id":"Q1"}]}"#)]).await;
+    let (base, seen) =
+        serve(vec![(200, BUSY), (200, BUSY), (200, r#"{"search":[{"id":"Q1","match":{"text":"x"}}]}"#)]).await;
     let w = Wikidata::with_base(&base).unwrap();
     assert_eq!(w.search("x", "en").await.unwrap(), vec!["Q1".to_string()]);
     assert_eq!(seen.lock().unwrap().len(), 3);
@@ -180,13 +186,14 @@ async fn english_searches_ask_for_english_labels_once() {
 // ---- lookup_places ----------------------------------------------------------------
 
 const NO_HITS: &str = r#"{"search":[]}"#;
-const ONE_HIT: &str = r#"{"search":[{"id":"Q1"}]}"#;
+const ONE_HIT: &str = r#"{"search":[{"id":"Q1","match":{"text":"Oulu"}}]}"#;
 const OULU: &str = r#"{"entities":{"Q1":{"labels":{"en":{"language":"en","value":"Oulu"}},
  "claims":{"P625":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"latitude":65.01,"longitude":25.47}}}}],
   "P17":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"id":"Q33"}}}}],
   "P31":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"id":"Q515"}}}}],
   "P1082":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"amount":"+200000"}}}}]}}}}"#;
-const SPRINGFIELDS: &str = r#"{"search":[{"id":"Q1"},{"id":"Q2"}],"entities":{}}"#;
+const SPRINGFIELDS: &str =
+    r#"{"search":[{"id":"Q1","match":{"text":"Springfield"}},{"id":"Q2","match":{"text":"Springfield"}}]}"#;
 const TWO_TOWNS: &str = r#"{"entities":{
  "Q1":{"labels":{"en":{"language":"en","value":"Springfield (Illinois)"}},
   "claims":{"P625":[{"rank":"normal","mainsnak":{"datavalue":{"value":{"latitude":39.8,"longitude":-89.6}}}}],
@@ -212,12 +219,15 @@ fn place<'a>(name: &'a str, country: Option<&'a str>) -> Place<'a> {
 
 /// A store with one article per place and the lookup setting on or off.
 fn store_with(places: &[Place], enabled: bool) -> Arc<Mutex<Store>> {
+    store_from("https://f.example/rss", places, enabled)
+}
+
+fn store_from(feed: &str, places: &[Place], enabled: bool) -> Arc<Mutex<Store>> {
     let mut s = Store::open_in_memory().unwrap();
     if enabled {
         s.set_setting(KEY_PLACE_LOOKUPS, "1").unwrap();
     }
-    let f =
-        s.add_feed(&NewFeed { url: "https://f.example/rss".into(), title: "F".into(), ..Default::default() }).unwrap();
+    let f = s.add_feed(&NewFeed { url: feed.into(), title: "F".into(), ..Default::default() }).unwrap();
     let entries: Vec<NewArticle> = (0..places.len())
         .map(|i| NewArticle {
             guid: format!("g{i}"),
@@ -393,7 +403,101 @@ async fn ambiguity_and_alternatives_reach_the_location() {
     assert_eq!(sum.placed, 1);
     let l = &locations(&db)[0];
     assert!(l.2);
-    assert_eq!(l.3.as_deref(), Some("Also possible: Springfield (Missouri)"));
+    assert_eq!(l.3.as_deref(), Some("Also possible: Springfield (Missouri), United States"));
+}
+
+/// Wikidata's reply for towns named `name`: (item, country item, latitude, population).
+fn towns(name: &str, towns: &[(&str, &str, f64, Option<u32>)]) -> Vec<(u16, &'static str)> {
+    let hits: Vec<_> = towns.iter().map(|t| serde_json::json!({"id": t.0, "match": {"text": name}})).collect();
+    let claim = |v: serde_json::Value| serde_json::json!([{"rank": "normal", "mainsnak": {"datavalue": {"value": v}}}]);
+    let entities: serde_json::Map<String, serde_json::Value> = towns
+        .iter()
+        .map(|(qid, country, lat, population)| {
+            let mut claims = serde_json::json!({
+                "P625": claim(serde_json::json!({"latitude": lat, "longitude": 1.0})),
+                "P17": claim(serde_json::json!({"id": country})),
+                "P31": claim(serde_json::json!({"id": "Q515"})),
+            });
+            if let Some(p) = population {
+                claims["P1082"] = claim(serde_json::json!({"amount": format!("+{p}")}));
+            }
+            (qid.to_string(), serde_json::json!({"labels": {"en": {"value": name}}, "claims": claims}))
+        })
+        .collect();
+    let leak = |v: serde_json::Value| -> &'static str { Box::leak(v.to_string().into_boxed_str()) };
+    vec![(200, leak(serde_json::json!({"search": hits}))), (200, leak(serde_json::json!({"entities": entities})))]
+}
+
+const YLE: &str = "https://yle.fi/rss/tuoreimmat";
+const FINLAND: &str = "Q33";
+const RUSSIA: &str = "Q159";
+const ESTONIA: &str = "Q191";
+
+async fn source_of(feed: &str, places: &[Place<'_>], replies: Vec<(u16, &'static str)>) -> Vec<Located> {
+    let (base, _) = serve(replies).await;
+    let db = store_from(feed, places, true);
+    let _ = run(&db, &base).await;
+    locations(&db)
+}
+
+#[tokio::test]
+async fn without_a_country_the_news_sites_own_country_comes_first() {
+    let ruka = towns("Ruka", &[("Q1", RUSSIA, 42.0, Some(900)), ("Q2", FINLAND, 66.0, None)]);
+    let l = source_of(YLE, &[place("Ruka", None)], ruka.clone()).await;
+    assert_eq!(l[0].0.as_deref(), Some("wikidata:Q2"));
+    assert!(l[0].2, "a guess between countries is flagged");
+    assert_eq!(l[0].3.as_deref(), Some("Also possible: Ruka, Russia"));
+    // A site that says nothing about a country: the most populous, as before.
+    let l = source_of("https://f.example/rss", &[place("Ruka", None)], ruka).await;
+    assert_eq!(l[0].0.as_deref(), Some("wikidata:Q1"));
+}
+
+#[tokio::test]
+async fn without_a_language_the_news_sites_own_is_searched_too() {
+    let mut replies = vec![(200, NO_HITS)];
+    replies.extend(towns("Ruka", &[("Q2", FINLAND, 66.0, None)]));
+    let (base, seen) = serve(replies).await;
+    let db = store_from(YLE, &[place("Ruka", None)], true);
+    assert_eq!(run(&db, &base).await.placed, 1);
+    assert!(seen.lock().unwrap()[1].lines().next().unwrap().contains("language=fi"));
+}
+
+#[tokio::test]
+async fn a_second_entry_for_the_same_town_is_no_alternative() {
+    let lahti = towns("Lahti", &[("Q1", FINLAND, 61.0, None), ("Q2", FINLAND, 61.1, None)]);
+    let l = source_of(YLE, &[place("Lahti", None)], lahti).await;
+    assert_eq!((l[0].2, l[0].3.clone()), (false, None));
+}
+
+#[tokio::test]
+async fn a_well_known_foreign_town_beats_a_small_one_at_home() {
+    let narva = towns("Narva", &[("Q1", ESTONIA, 59.4, Some(53_000)), ("Q2", FINLAND, 61.3, None)]);
+    assert_eq!(source_of(YLE, &[place("Narva", None)], narva).await[0].0.as_deref(), Some("wikidata:Q1"));
+}
+
+#[tokio::test]
+async fn an_obscure_foreign_town_is_not_guessed() {
+    let levi = towns("Levi", &[("Q1", RUSSIA, 42.0, Some(900))]);
+    assert_eq!(source_of(YLE, &[place("Levi", None)], levi).await[0].0.as_deref(), Some("not-found"));
+}
+
+#[tokio::test]
+async fn the_country_given_by_the_ai_beats_the_sites_own() {
+    let ruka = towns("Ruka", &[("Q1", RUSSIA, 42.0, Some(900)), ("Q2", FINLAND, 66.0, None)]);
+    let l = source_of(YLE, &[place("Ruka", Some("RU")), place("Ruka", None)], ruka).await;
+    assert_eq!(l[0].0.as_deref(), Some("wikidata:Q1"));
+    // The other story names no country: it takes the one this name has elsewhere.
+    assert_eq!(l[1].0.as_deref(), Some("wikidata:Q1"));
+}
+
+#[tokio::test]
+async fn the_country_found_is_kept_with_the_place_and_in_saved_places() {
+    let (base, _) = serve(towns("Ruka", &[("Q2", FINLAND, 66.0, None)])).await;
+    let db = store_from(YLE, &[place("Ruka", None), place("Ruka", None)], true);
+    let sum = run(&db, &base).await;
+    assert_eq!((sum.placed, sum.from_saved), (2, 1));
+    let rows = db.lock().unwrap().locations(None, 10).unwrap();
+    assert!(rows.iter().all(|r| r.found_country.as_deref() == Some("FI")), "{rows:?}");
 }
 
 #[tokio::test]
@@ -409,6 +513,7 @@ async fn a_saved_match_is_used_without_a_request() {
             source: "wikidata:Q9".into(),
             ambiguous: false,
             note: None,
+            found_country: Some("FI".into()),
             looked_up_at: 0,
         })
         .unwrap();
@@ -447,10 +552,11 @@ async fn old_not_found_places_do_not_crowd_out_new_ones() {
                 source: "not-found".into(),
                 ambiguous: false,
                 note: None,
+                found_country: None,
                 looked_up_at: juttusihti_core::now(),
             })
             .unwrap();
-            assert!(s.apply_place(id, None, "not-found", false, None).unwrap());
+            assert!(s.apply_place(id, None, "not-found", false, None, None).unwrap());
         }
     }
     let w = Wikidata::with_base(&base).unwrap();

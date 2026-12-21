@@ -16,7 +16,7 @@ use iced::{Center, Color, Element, Fill, Length, Point, Rectangle, Renderer, Siz
 use juttusihti_ai::places::{LookupSummary, Wikidata, lookup_places};
 use juttusihti_core::analysis::SessionSummary;
 use juttusihti_core::map_places::{MapPlace, PlaceStory, group_places};
-use juttusihti_core::places::KEY_PLACE_LOOKUPS;
+use juttusihti_core::places::{KEY_PLACE_LOOKUPS, country_by_code};
 use juttusihti_core::review::LocationRow;
 use juttusihti_core::{ArticleId, LocationRole, Status};
 use juttusihti_fetch::tiles::{
@@ -538,7 +538,7 @@ impl State {
             col = col.push(style::note("Showing the first 50,000 places."));
         }
         for p in &self.places {
-            let name = format!("{}{}", if p.ambiguous { "⚠ " } else { "" }, p.name);
+            let name = format!("{}{}", if p.ambiguous { "⚠ " } else { "" }, full_name(p));
             let label = source_label(p.coordinate_source.as_deref(), p.coordinates.is_some());
             let item = column![
                 text(name).size(SIZE_BODY).font(SEMIBOLD),
@@ -568,10 +568,13 @@ impl State {
             Some(url) => facts.push(link(format!("{label} ↗"), Msg::OpenLink(url))),
             None => facts.push(style::note(label)),
         };
-        let mut col =
-            column![link("‹ All places".into(), Msg::Deselect), text(&p.name).size(SIZE_BODY).font(SEMIBOLD), facts]
-                .spacing(SPACE[1])
-                .padding(SPACE[2]);
+        let mut col = column![
+            link("‹ All places".into(), Msg::Deselect),
+            text(full_name(p)).size(SIZE_BODY).font(SEMIBOLD),
+            facts
+        ]
+        .spacing(SPACE[1])
+        .padding(SPACE[2]);
         // A user may have placed or cleared a place that still carries an old lookup note.
         if p.ambiguous && source.is_some_and(|s| s.starts_with("wikidata:")) {
             let note = p.lookup_note.as_deref().map(|n| format!(" {n}")).unwrap_or_default();
@@ -628,6 +631,15 @@ fn view_story(s: &PlaceStory) -> Element<'_, Msg> {
     }
     item.push(style::quiet_button(None, "Not this place", style::quiet, Some(Msg::NotThisPlace(s.row_ids.clone()))))
         .into()
+}
+
+/// "Ruka, Finland", so places of one name can be told apart. A country is just its name.
+fn full_name(p: &MapPlace) -> String {
+    let is_country = p.coordinate_source.as_deref() == Some("country-list");
+    match p.country.as_deref().and_then(country_by_code) {
+        Some(c) if !is_country => format!("{}, {}", p.name, c.en),
+        _ => p.name.clone(),
+    }
 }
 
 fn story_count(n: usize) -> String {
@@ -982,6 +994,7 @@ mod tests {
             coordinate_source: None,
             ambiguous: false,
             lookup_note: None,
+            country: None,
             confirmed: false,
             role: LocationRole::Event,
             row_ids: rows.to_vec(),
@@ -1009,6 +1022,17 @@ mod tests {
     }
 
     #[test]
+    fn a_place_is_named_with_its_country() {
+        let mut p = place("Ruka", &[1], Some((66.2, 29.1)));
+        assert_eq!(full_name(&p), "Ruka");
+        p.country = Some("FI".into());
+        assert_eq!(full_name(&p), "Ruka, Finland");
+        p.name = "Suomi".into();
+        p.coordinate_source = Some("country-list".into());
+        assert_eq!(full_name(&p), "Suomi");
+    }
+
+    #[test]
     fn marker_label_shows_count_only_above_one() {
         assert_eq!(marker_label("Oulu", 5), "Oulu · 5");
         assert_eq!(marker_label("Oulu", 1), "Oulu");
@@ -1031,6 +1055,7 @@ mod tests {
             origin: juttusihti_core::Origin::Ai,
             status: Status::Suggested,
             lookup_note: None,
+            found_country: None,
         }
     }
 

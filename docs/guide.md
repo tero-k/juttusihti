@@ -484,8 +484,11 @@ the language to search in, and in a second request the IDs of the Wikidata items
 found. Article text, titles and links are never sent. Pause or Cancel stops a lookup after an
 AI run.
 
-Only towns, villages and municipalities count, and the most populous one in the country the
-AI gave wins. If several are close, or the population is unknown, the place is flagged
+Only towns, villages and municipalities with exactly that name count, and the most populous
+one in the country the AI gave wins. When the AI gave no country, the one this name has in
+other stories is used. Failing that, the news site's own country comes first (Finland for
+yle.fi), and a town abroad is used only when it is well known. Each place shows its country
+("Ruka, Finland"). If several are close, or the population is unknown, the place is flagged
 "Several places have this name". Results are AI suggestions: confirm them, place them by
 hand, or clear them. A cleared place stays cleared, and a place you placed by hand is never
 moved.

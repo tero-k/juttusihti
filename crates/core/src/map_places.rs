@@ -2,7 +2,7 @@
 //! per point (or per name when it has no coordinates), with the stories that
 //! tied the place to the news.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use crate::normalize::normalize_text;
@@ -30,6 +30,8 @@ pub struct MapPlace {
     /// `(latitude, longitude)` when known.
     pub coordinates: Option<(f64, f64)>,
     pub coordinate_source: Option<String>,
+    /// ISO code: where a lookup found it or, while it is not placed, what the AI said.
+    pub country: Option<String>,
     pub ambiguous: bool,
     pub lookup_note: Option<String>,
     /// Every row is confirmed.
@@ -44,14 +46,25 @@ pub struct MapPlace {
 #[derive(PartialEq, Eq, Hash)]
 enum Key {
     Point(u64, u64),
-    Name(String),
+    Name(String, Option<String>),
 }
 
-fn key(row: &LocationRow) -> Key {
+fn upper(country: &Option<String>) -> Option<String> {
+    country.as_deref().filter(|c| !c.is_empty()).map(str::to_ascii_uppercase)
+}
+
+/// `countries` holds the countries each unplaced name was given; a row without one joins the
+/// others when there is only one.
+fn key(row: &LocationRow, countries: &HashMap<String, HashSet<String>>) -> Key {
     match row.coordinates {
         // Adding 0.0 turns -0.0 into 0.0, which are the same point.
         Some((lat, lon)) => Key::Point((lat + 0.0).to_bits(), (lon + 0.0).to_bits()),
-        None => Key::Name(normalize_text(&row.place_name)),
+        None => {
+            let name = normalize_text(&row.place_name);
+            let only = || countries.get(&name).filter(|c| c.len() == 1).and_then(|c| c.iter().next().cloned());
+            let country = upper(&row.country).or_else(only);
+            Key::Name(name, country)
+        }
     }
 }
 
@@ -69,10 +82,17 @@ pub fn group_places(rows: &[LocationRow]) -> Vec<MapPlace> {
     let mut newest_first: Vec<&LocationRow> = rows.iter().collect();
     newest_first.sort_by_key(|r| (std::cmp::Reverse(r.effective_at), std::cmp::Reverse(r.article_id), r.id));
 
+    let mut countries: HashMap<String, HashSet<String>> = HashMap::new();
+    for row in rows.iter().filter(|r| r.coordinates.is_none()) {
+        if let Some(c) = upper(&row.country) {
+            countries.entry(normalize_text(&row.place_name)).or_default().insert(c);
+        }
+    }
+
     let mut index: HashMap<Key, usize> = HashMap::new();
     let mut groups: Vec<Vec<&LocationRow>> = Vec::new();
     for row in newest_first {
-        let i = *index.entry(key(row)).or_insert_with(|| {
+        let i = *index.entry(key(row, &countries)).or_insert_with(|| {
             groups.push(Vec::new());
             groups.len() - 1
         });
@@ -89,6 +109,10 @@ fn place(rows: &[&LocationRow]) -> Option<MapPlace> {
         name: most_common(rows.iter().map(|r| r.place_name.as_str()))?.to_string(),
         coordinates: first.coordinates,
         coordinate_source: first.coordinate_source.clone(),
+        country: match first.coordinates {
+            Some(_) => rows.iter().find_map(|r| upper(&r.found_country)),
+            None => rows.iter().find_map(|r| upper(&r.country)),
+        },
         ambiguous: rows.iter().any(|r| r.ambiguous),
         lookup_note: rows.iter().find_map(|r| r.lookup_note.clone()),
         confirmed: rows.iter().all(|r| r.status == Status::Confirmed),

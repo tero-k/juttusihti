@@ -102,6 +102,11 @@ For each place that isn't a country, the query is `town` if set, otherwise `look
   Wikidata by the same script as the country list. No subclass walking at run time. So a
   building, lake or parliament with no `town` from the AI stays unplaced rather than landing
   somewhere that isn't a town. *(My call.)*
+- *(Changed 2026-12-21 after the author's test put Ruka in Croatia.)* Only exact names count
+  (label or alias), since the search also returns longer ones. Without a country from the AI,
+  use the one the name has in other stories, else prefer the news site's own country (from its
+  web address), where a town abroad wins only with 10,000 people and ten times the one at home.
+  The site's language is the second search language when the article's is unknown.
 - Among qualifying candidates, pick the most populous (P1082); a candidate with no population
   ranks after those with one.
 - If two or more qualify and none has a population, or the top two are close, take the first

@@ -28,7 +28,8 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   saved places unused for 180 days are deleted. Results stay suggestions you can confirm,
   place by hand or clear, and every place says where its coordinates came from. The map
   credits Wikidata.
-- News by place: each place is one marker on the map with its number of stories. Click it to see
+- News by place: each place is one marker on the map with its number of stories, listed with
+  its country so places of the same name can be told apart. Click it to see
   the stories beside the map and why each one is there, or open them in the reading list with
   Show in reading list.
 
