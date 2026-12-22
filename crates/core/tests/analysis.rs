@@ -523,6 +523,28 @@ fn compared_pairs_leave_the_estimate() {
 }
 
 #[test]
+fn compared_pairs_are_kept_apart_per_server() {
+    let s = seeded();
+    let cloud = config(&[Task::Related]);
+    let records = s.analysis_scope(&cloud).unwrap().records;
+    let (a, b) = (&records[0], &records[1]);
+    let before = juttusihti_core::normalize::sha256_hex(&format!(
+        "pair|{}|{}|Anthropic|claude-haiku-5-5|{}|HeadlinesAndDescriptions",
+        a.content_hash,
+        b.content_hash,
+        juttusihti_core::analysis::PROMPT_VERSION
+    ));
+    assert_eq!(pair_key(a, b, &cloud), before, "keys without a server must not change");
+
+    let on = |id| AnalysisConfig {
+        provider: Provider::OpenaiCompatible,
+        server: Some(juttusihti_core::servers::ServerRef { id, name: "Home".into() }),
+        ..cloud.clone()
+    };
+    assert_ne!(pair_key(a, b, &on(1)), pair_key(a, b, &on(2)));
+}
+
+#[test]
 fn to_send_counts_articles_for_every_kind_of_task() {
     let s = seeded();
     let to_send = |tasks: &[Task]| {

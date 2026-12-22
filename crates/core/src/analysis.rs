@@ -353,11 +353,16 @@ pub fn cache_key(
     sha256_hex(&key)
 }
 
-/// Cache key for one compared pair of articles.
+/// Cache key for one compared pair of articles. As in [`cache_key`], each
+/// self-hosted server's results are kept apart.
 pub fn pair_key(a: &ArticleRecord, b: &ArticleRecord, config: &AnalysisConfig) -> String {
+    let provider = match &config.server {
+        Some(s) => format!("{:?}:{}", config.provider, s.id),
+        None => format!("{:?}", config.provider),
+    };
     sha256_hex(&format!(
-        "pair|{}|{}|{:?}|{}|{PROMPT_VERSION}|{:?}",
-        a.content_hash, b.content_hash, config.provider, config.model, config.depth
+        "pair|{}|{}|{provider}|{}|{PROMPT_VERSION}|{:?}",
+        a.content_hash, b.content_hash, config.model, config.depth
     ))
 }
 
