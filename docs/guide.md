@@ -381,8 +381,7 @@ the rewrites, so the run goes on without the check and sends every headline for 
 credit on
 [OpenAI's billing page](https://platform.openai.com/settings/organization/billing/), then open the
 run under **Earlier runs** in **Custom analysis** and press **Resume with OpenAI**. Finished results
-are kept and not paid for again, but a written summary that was not finished is made again from the
-start.
+are kept and not paid for again, and so are the finished parts of a written summary.
 
 **Mistral.** Add an API key from [console.mistral.ai](https://console.mistral.ai/api-keys). A
 Mistral Pro or Team plan includes a monthly API allowance; when it is used up, Mistral refuses
@@ -502,8 +501,7 @@ what it used and why it stopped, and to open its findings.
 
 A run that is paused, failed or was cut off by closing the app has a **Resume with
 &lt;provider&gt;** button. Finished results are kept and not paid for again, and so are the finished
-parts of an answer to your question. A written summary that was not finished is made again from the
-start, and its articles are sent and paid for again. A run you cancelled cannot be resumed.
+parts of a written summary and of an answer to your question. A run you cancelled cannot be resumed.
 Requests that were on their way when the app was closed are not counted, so a run resumed after
 that can go over its limits by what they cost.
 

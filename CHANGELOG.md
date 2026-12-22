@@ -77,6 +77,8 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   changed.
 - The estimate for linked stories no longer counts pairs that were already compared.
 - A run cut off by closing the app can be resumed. Before, it showed as running for ever.
+- Resuming a run that stopped during a long written summary sends only the articles it had not
+  finished. Before, the whole summary was made again.
 - A thin bright line no longer shows under the article picture at some window sizes.
 
 ## [0.8.2] - 2026-12-19
