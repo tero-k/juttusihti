@@ -244,8 +244,8 @@ impl Store {
                      OR EXISTS(SELECT 1 FROM analysis_sessions s, json_each(s.config_json, '$.tasks') t
                                WHERE s.id = ?1 AND t.value = 'relevance')"
             ))? > 0,
-            has_summary: count("SELECT count(*) FROM ai_suggestions WHERE session_id = ?1 AND kind = 'summary'")? > 0,
-            has_answer: count("SELECT count(*) FROM ai_suggestions WHERE session_id = ?1 AND kind = 'answer'")? > 0,
+            has_summary: self.session_summary(session)?.is_some(),
+            has_answer: self.session_answer(session)?.is_some(),
         })
     }
 
@@ -458,16 +458,18 @@ impl Store {
         self.latest_suggestion(session, "answer")
     }
 
+    /// A lookup that fails is an error: the result may be there, and it was paid for. One that
+    /// is found but damaged counts as none, since no later try could read it either.
     fn latest_suggestion(&self, session: i64, kind: &str) -> Result<Option<serde_json::Value>> {
-        let json: Option<String> = self
+        let found = self
             .conn()
             .query_row(
                 "SELECT payload_json FROM ai_suggestions WHERE session_id = ?1 AND kind = ?2 ORDER BY id DESC LIMIT 1",
                 params![session, kind],
-                |r| r.get(0),
+                |r| Ok(r.get_ref(0)?.as_str().ok().and_then(|j| serde_json::from_str(j).ok())),
             )
             .optional()?;
-        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+        Ok(found.flatten())
     }
 
     /// Titles for article ids (missing ids are skipped).

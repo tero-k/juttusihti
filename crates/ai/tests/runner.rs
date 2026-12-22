@@ -532,11 +532,9 @@ async fn a_damaged_part_is_asked_for_once_more_and_replaced() {
 #[tokio::test]
 async fn unreadable_saved_answers_stop_the_run_before_sending() {
     const P: Provider = Provider::Anthropic;
-    let broken_answer = "INSERT INTO ai_suggestions(session_id, kind, payload_json, provider, model, prompt_version,
-                                                    status, created_at)
-                         SELECT id, 'answer', 'not json', '', '', '', 'suggested', 0 FROM analysis_sessions";
+    let no_answers = "ALTER TABLE ai_suggestions RENAME COLUMN payload_json TO unreadable";
     let no_parts = "ALTER TABLE ai_result_cache RENAME TO unreadable";
-    for (case, sql) in [("the answer", broken_answer), ("a group's part", no_parts)] {
+    for (case, sql) in [("the answer", no_answers), ("a group's part", no_parts)] {
         let db = seed(88);
         let sid = session(&db, &asking(P, &[]));
         db.lock().unwrap().conn().execute_batch(sql).unwrap();
@@ -545,6 +543,66 @@ async fn unreadable_saved_answers_stop_the_run_before_sending() {
         assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Failed), 0), "{case}");
         assert!(run.stop_reason.unwrap().starts_with("could not read the saved answer"), "{case}");
     }
+}
+
+/// A run of 90 articles that failed with its answer or its summary done and stored, but damaged:
+/// after the answer the labels failed, and before the summary the question got no usable answer.
+async fn damaged_result(kind: &'static str, damaged: &str) -> (Arc<Mutex<Store>>, i64) {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(88);
+    let task = if kind == "answer" { Task::Labels } else { Task::Summary };
+    let sid = session(&db, &asking(P, &[task]));
+    let good = good_model(P);
+    let failing = mock(Arc::new(move |r: &Recorded, n: usize| match (kind, is_answer_request(P, r)) {
+        ("answer", false) => {
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        }
+        ("summary", true) => ok(envelope(P, &json!({}), 1_000, 200)),
+        _ => good(r, n),
+    }))
+    .await;
+    let run = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(run.final_status, Some(SessionStatus::Failed), "{:?}", run.stop_reason);
+    let sql = format!("UPDATE ai_suggestions SET payload_json = {damaged} WHERE kind = '{kind}'");
+    assert_eq!(db.lock().unwrap().conn().execute(&sql, []).unwrap(), 1, "{kind}");
+    (db, sid)
+}
+
+#[tokio::test]
+async fn a_damaged_final_result_is_asked_for_once_more_and_replaced() {
+    const P: Provider = Provider::Anthropic;
+    for (kind, part) in [("answer", "answer_part"), ("summary", "summary_chunk")] {
+        // Not JSON, not text, and JSON of another shape.
+        for damaged in ["'not json'", "x'00'", "'{}'"] {
+            let (db, sid) = damaged_result(kind, damaged).await;
+            let before = ledger_rows(&db).len();
+            let m = mock(Arc::new(good_model(P))).await;
+            let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+            assert_eq!(run.final_status, Some(SessionStatus::Completed), "{kind} {damaged}: {:?}", run.stop_reason);
+            let asked: Vec<String> = ledger_rows(&db).drain(before..).map(|(op, _)| op).collect();
+            let count = |op: &str| asked.iter().filter(|o| *o == op).count();
+            assert_eq!((count(kind), count(part)), (1, 0), "{damaged}: only the merge, from the saved parts");
+            let s = db.lock().unwrap();
+            let stored = if kind == "answer" { s.session_answer(sid) } else { s.session_summary(sid) };
+            assert!(stored.unwrap().unwrap()[kind].is_string(), "{kind} {damaged}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_final_summary_stops_the_run_before_sending() {
+    const P: Provider = Provider::Anthropic;
+    let (db, sid) = half_a_summary().await;
+    let m = mock(Arc::new(good_model(P))).await;
+    runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    // As if the run had stopped after its summary, with the summary now out of reach.
+    let sql = "UPDATE analysis_sessions SET status = 'paused';
+               ALTER TABLE ai_suggestions RENAME COLUMN payload_json TO unreadable";
+    db.lock().unwrap().conn().execute_batch(sql).unwrap();
+    let sent = m.count();
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Failed), sent));
+    assert!(run.stop_reason.unwrap().starts_with("could not read the saved summary"));
 }
 
 #[tokio::test]

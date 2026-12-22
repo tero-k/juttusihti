@@ -527,10 +527,11 @@ impl Runner {
     /// merged. Returns why there is no answer when the output was unusable.
     async fn answer(&self, ctx: &mut Ctx, scope: &Scope, question: &str) -> Result<Option<String>, Stop> {
         let session = ctx.session;
-        // Paid work that cannot be read is not missing: never ask for it again.
+        // If a lookup fails, paid work may be there: do not ask for it again. A damaged
+        // answer is asked for again, and the new one takes its place.
         let unreadable = |e| Stop::Failed(format!("could not read the saved answer: {e}"));
         let answered = self.db(|s| s.session_answer(session)).map_err(unreadable)?;
-        if answered.is_some() || scope.records.is_empty() {
+        if usable::<Answer>(answered).is_some() || scope.records.is_empty() {
             return Ok(None);
         }
         let origins = self.origins(&scope.records)?;
@@ -615,7 +616,7 @@ impl Runner {
         groups: &[Vec<i64>],
         load: impl Fn(&Store, &[i64]) -> juttusihti_core::Result<Option<serde_json::Value>>,
     ) -> juttusihti_core::Result<Vec<Option<T>>> {
-        self.db(|s| groups.iter().map(|ids| Ok(load(s, ids)?.and_then(|v| serde_json::from_value(v).ok()))).collect())
+        self.db(|s| groups.iter().map(|ids| Ok(usable(load(s, ids)?))).collect())
     }
 
     /// Each article's source name and local date.
@@ -1165,10 +1166,13 @@ impl Runner {
     /// Summarizes every article, in groups that are then merged.
     async fn summarize(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
         let session = ctx.session;
-        // If a lookup fails, paid work may be there: do not ask for it again.
+        // If a lookup fails, paid work may be there: do not ask for it again. A damaged
+        // summary is asked for again, and the new one takes its place.
         let unreadable = |e| Stop::Failed(format!("could not read the saved summary: {e}"));
         let key = sha256_hex(&format!("summary|session|{session}|{PROMPT_VERSION}"));
-        if self.db(|s| s.is_cached(&key)).map_err(unreadable)? || scope.records.is_empty() {
+        let done = self.db(|s| Ok::<_, juttusihti_core::Error>((s.is_cached(&key)?, s.session_summary(session)?)));
+        let (cached, stored) = done.map_err(unreadable)?;
+        if (cached && usable::<Summary>(stored).is_some()) || scope.records.is_empty() {
             return Ok(());
         }
         let model = ctx.config.model.clone();
@@ -1236,6 +1240,11 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+/// A stored result, unless it is damaged: one of another shape is as good as none.
+fn usable<T: serde::de::DeserializeOwned>(stored: Option<serde_json::Value>) -> Option<T> {
+    stored.and_then(|v| serde_json::from_value(v).ok())
 }
 
 #[cfg(test)]

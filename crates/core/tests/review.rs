@@ -344,6 +344,25 @@ fn only_what_can_be_hidden_counts_as_flagged() {
 }
 
 #[test]
+fn a_damaged_result_counts_as_none() {
+    let (s, _, s1, _) = seeded();
+    for damaged in ["'not json'", "x'00'"] {
+        suggestion(&s, s1, "summary");
+        suggestion(&s, s1, "answer");
+        s.conn().execute(&format!("UPDATE ai_suggestions SET payload_json = {damaged}"), []).unwrap();
+        assert_eq!((s.session_summary(s1).unwrap(), s.session_answer(s1).unwrap()), (None, None), "{damaged}");
+        let c = s.review_counts(s1).unwrap();
+        assert!(!c.has_summary && !c.has_answer, "{damaged}");
+    }
+    // One made again is the one that counts.
+    suggestion(&s, s1, "answer");
+    assert!(s.review_counts(s1).unwrap().has_answer);
+    // A lookup that fails is still an error.
+    s.conn().execute_batch("ALTER TABLE ai_suggestions RENAME COLUMN payload_json TO unreadable").unwrap();
+    assert!(s.session_answer(s1).is_err() && s.review_counts(s1).is_err());
+}
+
+#[test]
 fn review_counts_see_an_answer() {
     let (s, _, s1, s2) = seeded();
     assert!(!s.review_counts(s1).unwrap().has_answer);
