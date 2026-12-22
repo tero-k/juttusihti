@@ -484,6 +484,64 @@ async fn a_stopped_summary_resumes_with_the_missing_group_and_the_merge() {
     assert_eq!(m.count(), 2 + 4);
 }
 
+/// The partial summaries in the last request, which merges them.
+fn merged_parts(m: &Mock) -> Vec<Value> {
+    articles_in(&user_text(Provider::Anthropic, &m.requests().last().unwrap().body))
+}
+
+#[tokio::test]
+async fn an_article_deleted_before_a_resume_repeats_only_its_group() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(88);
+    let sid = session(&db, &config(P, &[Task::Summary]));
+    let good = good_model(P);
+    let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if articles_in(&user_text(P, &r.body)).len() == 3 {
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        } else {
+            good(r, n)
+        }
+    }))
+    .await;
+    let run = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((run.final_status, failing.count()), (Some(SessionStatus::Failed), 4), "all but the merge is done");
+
+    // The first article stored is in the last group.
+    db.lock().unwrap().conn().execute("DELETE FROM articles WHERE guid = 'g0'", []).unwrap();
+    let m = mock(Arc::new(good_model(P))).await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(run.final_status, Some(SessionStatus::Completed));
+    let sent: Vec<usize> = m.requests().iter().map(|r| articles_in(&user_text(P, &r.body)).len()).collect();
+    assert_eq!(sent, [9, 3], "the group it was in, and the merge");
+}
+
+#[tokio::test]
+async fn partial_summaries_are_merged_newest_first_with_their_dates() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(88);
+    // As from a feed that lists its newest story first: later ids, older stories.
+    let sql = format!("UPDATE articles SET effective_at = {} - id * 21600", OCT1 + 30 * DAY);
+    db.lock().unwrap().conn().execute_batch(&sql).unwrap();
+    let sid = session(&db, &config(P, &[Task::Summary]));
+    let m = mock(Arc::new(good_model(P))).await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Completed), 4));
+
+    let date = |id: i64| {
+        let at = jiff::Timestamp::from_second(OCT1 + 30 * DAY - id * 21_600).unwrap();
+        at.to_zoned_datetime(jiff::tz::TimeZone::system()).date().to_string()
+    };
+    let parts = merged_parts(&m);
+    // The model cites the first article of each group, which is its newest.
+    let cited: Vec<i64> = parts.iter().map(|p| p["key_points"][0]["article_ids"][0].as_i64().unwrap()).collect();
+    assert_eq!(cited, [1, 11, 51]);
+    let dates: Vec<(&Value, &Value)> = parts.iter().map(|p| (&p["from"], &p["to"])).collect();
+    let expected = [(date(10), date(1)), (date(50), date(11)), (date(90), date(51))];
+    for ((from, to), (oldest, newest)) in dates.into_iter().zip(expected) {
+        assert_eq!((from, to), (&json!(oldest), &json!(newest)));
+    }
+}
+
 #[tokio::test]
 async fn unreadable_saved_summaries_stop_the_run_before_sending() {
     const P: Provider = Provider::Anthropic;

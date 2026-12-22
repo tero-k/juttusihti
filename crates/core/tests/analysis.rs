@@ -689,10 +689,12 @@ fn a_question_is_estimated_as_its_own_stage() {
     let e = run(&asking(&[Task::Summary], question));
     assert_eq!(stages(&e), [Stage::Answer, Stage::ChunkSummaries, Stage::FinalSummary]);
     // The three groups and the merge each carry the question, and every article's
-    // source and date go out twice: with its group and in the merge.
+    // source and date go out twice: with its group and in the merge. The merge of a
+    // summary has the dates of its three groups instead.
     let summary = run(&config(&[Task::Summary]));
     let of_summary: u64 = summary.stages.iter().map(|st| st.expected_input).sum();
-    assert_eq!(e.stages[0].expected_input, of_summary + 2 * 15 * 90 + 4 * approx_tokens(question));
+    let of_question = 2 * 15 * 90 + 4 * approx_tokens(question);
+    assert_eq!(e.stages[0].expected_input, of_summary - 3 * 20 + of_question);
 
     let thin = "Headlines alone give little to answer a question from; answers will be thin.";
     let headlines = |cfg| AnalysisConfig { depth: Depth::Headlines, ..cfg };

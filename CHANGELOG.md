@@ -89,7 +89,7 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   you can change, and Resume saves them with the run. Before, it stopped again at once.
 - A run cut off by closing the app can be resumed. Before, it showed as running for ever.
 - Resuming a run that stopped during a long written summary sends only the articles it had not
-  finished. Before, the whole summary was made again.
+  finished, and then puts the parts together. Before, the whole summary was made again.
 - A stored answer or summary that was damaged no longer stops every resume of its run. It is made
   again from its saved parts.
 - A thin bright line no longer shows under the article picture at some window sizes.

@@ -53,6 +53,8 @@ const OUT_HEADLINE: u64 = 30;
 const OUT_PAIR: u64 = 50;
 const OUT_CHUNK_SUMMARY: u64 = 500;
 const OUT_FINAL_SUMMARY: u64 = 2_000;
+/// The dates a partial summary's group covers.
+const PART_DATES: u64 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,6 +186,8 @@ fn max_output(expected: u64) -> u64 {
 struct Extra {
     per_request: u64,
     per_article: u64,
+    /// For each group's result, in the merge.
+    per_part: u64,
 }
 
 /// Plans a read of every article: groups of them and then a merge of the
@@ -205,7 +209,8 @@ fn plan_in_groups(out: &mut Vec<PlannedRequest>, sizes: &[u64], extra: Extra, gr
         [all] => out.push(request(final_stage, all, OUT_FINAL_SUMMARY)),
         _ => {
             out.extend(groups.iter().map(|&content| request(group_stage, content, OUT_CHUNK_SUMMARY)));
-            let merged = with_extra(groups.len() as u64 * OUT_CHUNK_SUMMARY, sizes.len());
+            let parts = groups.len() as u64 * (OUT_CHUNK_SUMMARY + extra.per_part);
+            let merged = with_extra(parts, sizes.len());
             out.push(request(final_stage, merged, OUT_FINAL_SUMMARY));
         }
     }
@@ -221,7 +226,7 @@ pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> 
     // The question goes first, so a spending limit is least likely to cut it off.
     if let Some(question) = config.question() {
         let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id)).collect();
-        let extra = Extra { per_request: approx_tokens(question), per_article: ORIGIN_TOKENS };
+        let extra = Extra { per_request: approx_tokens(question), per_article: ORIGIN_TOKENS, per_part: 0 };
         plan_in_groups(&mut out, &sizes, extra, Stage::Answer, Stage::Answer);
     }
 
@@ -298,7 +303,8 @@ pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> 
     // Stage 3: hierarchical summary over distinct articles.
     if config.tasks.contains(&Task::Summary) {
         let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id)).collect();
-        plan_in_groups(&mut out, &sizes, Extra::default(), Stage::ChunkSummaries, Stage::FinalSummary);
+        let extra = Extra { per_part: PART_DATES, ..Default::default() };
+        plan_in_groups(&mut out, &sizes, extra, Stage::ChunkSummaries, Stage::FinalSummary);
     }
     out
 }

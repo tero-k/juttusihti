@@ -509,15 +509,24 @@ pub fn summary_request(model: &str, records: &[&ArticleRecord], max_output_token
     reading_request(model, BASE_INSTRUCTIONS.into(), SUMMARY_TASK, &data, schema, max_output_tokens)
 }
 
-/// Combines partial summaries (hierarchical summarization).
-pub fn final_summary_request(model: &str, partials: &[Summary], max_output_tokens: u32) -> Request {
-    let data = partials
-        .iter()
-        .map(|p| json!({"summary": p.summary, "key_points": p.key_points, "open_questions": p.open_questions}))
-        .collect();
+/// The summary of one group of articles, with the local dates (YYYY-MM-DD) of
+/// the group's oldest and newest article.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PartialSummary {
+    pub from: String,
+    pub to: String,
+    #[serde(flatten)]
+    pub summary: Summary,
+}
+
+/// Combines partial summaries (hierarchical summarization), given with the
+/// group of the newest article first.
+pub fn final_summary_request(model: &str, partials: &[PartialSummary], max_output_tokens: u32) -> Request {
+    let data = json!(partials);
     let system = BASE_INSTRUCTIONS.replace("news articles", "partial summaries of news articles");
-    let task = "These are partial summaries of consecutive groups of articles. Merge them into one research summary. \
-                Keep the article ids cited by the partial key points; do not invent new ids.";
+    let task = "These are partial summaries of groups of articles, the group with the newest article first. from and \
+                to are the dates of a group's oldest and newest article; the groups can overlap in time. Merge them \
+                into one research summary. Keep the article ids cited by the partial key points; do not invent new ids.";
     reading_request(model, system, task, &data, ("research_summary", summary_schema()), max_output_tokens)
 }
 
@@ -619,7 +628,7 @@ no, say in the answer what is missing. Every key point must list the ids of the 
 name the date or the source where the question depends on them. In open_points, list what the articles leave open. \
 Do not state anything the articles do not support.";
 
-const MERGE_ANSWERS_TASK: &str = "Consecutive groups of articles were each asked the question below, which is the \
+const MERGE_ANSWERS_TASK: &str = "Groups of articles were each asked the question below, which is the \
 user's instruction to you. Merge their partial answers into one answer, in the language of the question. In \
 answered, say whether the partial answers together answer it: yes, partly or no. A group that could not answer does \
 not make the whole answer no. If the whole answer is no, say in the answer what is missing. Keep the article ids \
@@ -963,6 +972,34 @@ mod tests {
         assert!(req.user.find("Question: ").unwrap() < req.user.find("<articles>").unwrap());
         assert!(req.user.contains("\n\nToday's date is 2026-10-05.\n\nQuestion: "), "{}", req.user);
         assert!(!req.user.contains("  "), "{}", req.user);
+    }
+
+    #[test]
+    fn the_estimate_covers_the_merge_of_a_summary() {
+        let records: Vec<ArticleRecord> = (1..=8_000).map(|id| rec(id, "Otsikko", "")).collect();
+        let config = AiDefaults::default()
+            .quick_config(SearchQuery::default(), "All", &BTreeSet::from([Task::Summary]))
+            .unwrap();
+        let scope = Scope {
+            stats: Default::default(),
+            records,
+            needs_processing: vec![],
+            selected_ids: vec![],
+            candidates: vec![],
+        };
+        let requests = plan(&config, &scope, 0);
+        let (merge, groups) = requests.split_last().unwrap();
+        // Every part as long as a group's output is expected to be.
+        let mut summary = Summary { summary: String::new(), key_points: vec![], open_questions: vec![] };
+        while approx_tokens(&json!(summary).to_string()) < groups[0].expected_output {
+            summary.summary.push('a');
+        }
+        let part = PartialSummary { from: "2026-10-01".into(), to: "2026-10-05".into(), summary };
+        let req = final_summary_request("m", &vec![part; groups.len()], 100);
+        assert!(req.user.contains(r#""from":"2026-10-01""#) && !req.user.contains("  "), "{}", &req.user[..600]);
+        let used = approx_tokens(&req.system) + approx_tokens(&req.user) + approx_tokens(&req.schema.to_string());
+        let planned = merge.overhead_tokens + merge.content_tokens;
+        assert!(used <= planned, "{used} tokens sent, {planned} estimated");
     }
 
     #[test]

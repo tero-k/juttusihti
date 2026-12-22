@@ -502,9 +502,10 @@ what it used and why it stopped, and to open its findings.
 
 A run that is paused, failed or was cut off by closing the app has a **Resume with
 &lt;provider&gt;** button. Finished results are kept and not paid for again, and so are the finished
-parts of a written summary and of an answer to your question. A run you cancelled cannot be resumed.
-Requests that were on their way when the app was closed are not counted, so each time that happens a
-resumed run can go over its limits by what they cost.
+parts of a written summary and of an answer to your question, unless some of the run's articles have
+been deleted since. A run you cancelled cannot be resumed. Requests that were on their way when the
+app was closed are not counted, so each time that happens a resumed run can go over its limits by
+what they cost.
 
 What a run has already used still counts towards its own limits. A run that stopped at its token or
 cost limit shows both there, in boxes you can change, and says how much it needs at least.

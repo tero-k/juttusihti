@@ -35,7 +35,7 @@ use juttusihti_core::store::Store;
 use juttusihti_core::{EntityKind, Origin, SessionStatus};
 use tokio::sync::{Notify, mpsc};
 
-use crate::prompts::{self, Answer, ArticleOrigin, Summary};
+use crate::prompts::{self, Answer, ArticleOrigin, PartialSummary, Summary};
 use crate::{AiError, Client, Outcome, Reply, Request, decisions};
 
 const EXTRACT_BATCH: usize = 20;
@@ -174,6 +174,13 @@ struct InFlight {
 /// top-up. `message` is the error's own text, which names the provider.
 fn no_credit(message: &str) -> Stop {
     Stop::Paused(crate::then(message, "then resume"))
+}
+
+/// The local date (YYYY-MM-DD) of a time in seconds.
+fn local_date(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).date().to_string())
+        .unwrap_or_default()
 }
 
 enum Stop {
@@ -623,12 +630,9 @@ impl Runner {
     fn origins(&self, records: &[ArticleRecord]) -> Result<HashMap<i64, ArticleOrigin>, Stop> {
         let feeds = self.db(|s| s.feeds()).map_err(|e| Stop::Failed(format!("could not read the sources: {e}")))?;
         let titles: HashMap<i64, &str> = feeds.iter().map(|f| (f.id, f.title.as_str())).collect();
-        let zone = jiff::tz::TimeZone::system();
         let origin = |r: &ArticleRecord| ArticleOrigin {
             source: titles.get(&r.feed_id).copied().unwrap_or_default().to_string(),
-            date: jiff::Timestamp::from_second(r.effective_at)
-                .map(|t| t.to_zoned_datetime(zone.clone()).date().to_string())
-                .unwrap_or_default(),
+            date: local_date(r.effective_at),
         };
         Ok(records.iter().map(|r| (r.id, origin(r))).collect())
     }
@@ -1179,7 +1183,8 @@ impl Runner {
         let mut records: Vec<&ArticleRecord> = scope.records.iter().collect();
         let allowed: HashSet<i64> = records.iter().map(|r| r.id).collect();
         // Grouped by id, not by date, so that an updated article shifts no
-        // group (see `answer`). Newest first, as the articles are read.
+        // group (see `answer`). Highest first: a deleted article changes only
+        // its own group and those of articles stored before it.
         records.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
         let ids: Vec<Vec<i64>> = records.chunks(SUMMARY_CHUNK).map(|g| g.iter().map(|r| r.id).collect()).collect();
         // The AI is told no dates, so within a group the order is by date.
@@ -1215,8 +1220,19 @@ impl Runner {
                 },
             )
             .await?;
-            // Partials stay in group order.
-            let partials: Vec<Summary> = parts.into_iter().flatten().collect();
+            // Ids follow the order of storing, not of time, so the groups can
+            // overlap: they are merged by date, and say which dates they cover.
+            let mut done: Vec<(&[&ArticleRecord], Summary)> =
+                groups.iter().zip(parts).filter_map(|(g, part)| Some((*g, part?))).collect();
+            done.sort_by_key(|(g, _)| std::cmp::Reverse(g[0].effective_at));
+            let partials: Vec<PartialSummary> = done
+                .into_iter()
+                .map(|(g, summary)| PartialSummary {
+                    from: local_date(g[g.len() - 1].effective_at),
+                    to: local_date(g[0].effective_at),
+                    summary,
+                })
+                .collect();
             if partials.is_empty() {
                 None
             } else {
