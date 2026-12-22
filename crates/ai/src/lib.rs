@@ -30,7 +30,7 @@ use juttusihti_core::pricing::{Billing, Provider, Usage};
 use reqwest::StatusCode;
 use serde_json::Value;
 
-pub use runner::{Approval, Control, Progress, RunError, RunSummary, Runner};
+pub use runner::{Approval, Control, Progress, RunError, RunSummary, Runner, usable};
 
 /// What to tell the user when the OpenAI API account is empty; callers add
 /// what to do next.

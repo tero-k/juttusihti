@@ -492,27 +492,50 @@ fn merged_parts(m: &Mock) -> Vec<Value> {
 #[tokio::test]
 async fn an_article_deleted_before_a_resume_repeats_only_its_group() {
     const P: Provider = Provider::Anthropic;
-    let db = seed(88);
-    let sid = session(&db, &config(P, &[Task::Summary]));
-    let good = good_model(P);
-    let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
-        if articles_in(&user_text(P, &r.body)).len() == 3 {
-            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
-        } else {
-            good(r, n)
-        }
-    }))
-    .await;
-    let run = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
-    assert_eq!((run.final_status, failing.count()), (Some(SessionStatus::Failed), 4), "all but the merge is done");
+    for (what, cfg) in [("summary", config(P, &[Task::Summary])), ("question", asking(P, &[]))] {
+        let db = seed(88);
+        let sid = session(&db, &cfg);
+        let good = good_model(P);
+        let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
+            if articles_in(&user_text(P, &r.body)).len() == 3 {
+                MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+            } else {
+                good(r, n)
+            }
+        }))
+        .await;
+        let run = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+        let all_but_the_merge = (Some(SessionStatus::Failed), 4);
+        assert_eq!((run.final_status, failing.count()), all_but_the_merge, "{what}");
 
-    // The first article stored is in the last group.
-    db.lock().unwrap().conn().execute("DELETE FROM articles WHERE guid = 'g0'", []).unwrap();
+        // The first article stored is in the last group.
+        db.lock().unwrap().conn().execute("DELETE FROM articles WHERE guid = 'g0'", []).unwrap();
+        let m = mock(Arc::new(good_model(P))).await;
+        let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+        assert_eq!(run.final_status, Some(SessionStatus::Completed), "{what}");
+        let sent: Vec<usize> = m.requests().iter().map(|r| articles_in(&user_text(P, &r.body)).len()).collect();
+        assert_eq!(sent, [9, 3], "{what}: the group it was in, and the merge");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_be_prepared_can_still_be_resumed() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(3);
+    let sid = session(&db, &config(P, &[Task::Labels]));
+    let sql = "CREATE TRIGGER full BEFORE UPDATE OF estimate_json ON analysis_sessions
+               BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+    db.lock().unwrap().conn().execute_batch(sql).unwrap();
     let m = mock(Arc::new(good_model(P))).await;
-    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
-    assert_eq!(run.final_status, Some(SessionStatus::Completed));
-    let sent: Vec<usize> = m.requests().iter().map(|r| articles_in(&user_text(P, &r.body)).len()).collect();
-    assert_eq!(sent, [9, 3], "the group it was in, and the merge");
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await;
+    assert!(run.unwrap_err().to_string().contains("the disk is full"));
+    assert_eq!(m.count(), 0);
+    let status = || db.lock().unwrap().session(sid).unwrap().status;
+    assert_eq!(status(), SessionStatus::AwaitingApproval, "not running");
+
+    db.lock().unwrap().conn().execute_batch("DROP TRIGGER full").unwrap();
+    runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(status(), SessionStatus::Completed);
 }
 
 #[tokio::test]

@@ -274,9 +274,10 @@ impl Runner {
         let scope = self.db(|s| s.session_scope(session, &config))?;
         let guard = Guard::new(config.limits, spent);
         self.control.reset();
+        // The status last: a run marked as running that does not go on could not be resumed.
         self.db(|s| {
-            s.set_session_status(session, SessionStatus::Running, None)?;
-            s.set_refused_request(session, None)
+            s.set_refused_request(session, None)?;
+            s.set_session_status(session, SessionStatus::Running, None)
         })?;
 
         let known_cost = price.as_ref().map(|_| 0);
@@ -544,21 +545,14 @@ impl Runner {
         let origins = self.origins(&scope.records)?;
         let today = jiff::ZonedDateTime::now().date();
         let model = ctx.config.model.clone();
-        // By id, not by date: an article updated between a stop and the resume
-        // gets a new date, which would shift every group and miss the saved
-        // parts. Groups still shift when an article is deleted, or when another
-        // copy is kept among duplicates.
-        let mut records: Vec<&ArticleRecord> = scope.records.iter().collect();
-        records.sort_unstable_by_key(|r| r.id);
-        let groups: Vec<&[&ArticleRecord]> = records.chunks(SUMMARY_CHUNK).collect();
-        let ids: Vec<Vec<i64>> = groups.iter().map(|g| g.iter().map(|r| r.id).collect()).collect();
+        let (ids, groups) = groups(&scope.records);
         let stage = |requests| self.emit(Progress::Stage { name: "Your question", requests });
         let (answer, articles_used) = if groups.len() == 1 {
             stage(1);
-            let req = prompts::answer_request(&model, question, today, groups[0], &origins, WHOLE_OUTPUT);
+            let req = prompts::answer_request(&model, question, today, &groups[0], &origins, WHOLE_OUTPUT);
             let allowed = ids[0].iter().copied().collect();
             let answer = self.call_validated(ctx, "answer", &req, |v| prompts::validate_answer(v, &allowed)).await?;
-            (answer, records.len())
+            (answer, scope.records.len())
         } else {
             // Groups answered before a stop are not asked again.
             let mut parts: Vec<Option<Answer>> =
@@ -567,7 +561,7 @@ impl Runner {
             stage(missing.len() + 1);
             let reqs: Vec<Request> = missing
                 .iter()
-                .map(|&g| prompts::answer_request(&model, question, today, groups[g], &origins, GROUP_OUTPUT))
+                .map(|&g| prompts::answer_request(&model, question, today, &groups[g], &origins, GROUP_OUTPUT))
                 .collect();
             let allowed: Vec<HashSet<i64>> = missing.iter().map(|&g| ids[g].iter().copied().collect()).collect();
             self.run_parallel(
@@ -607,7 +601,7 @@ impl Runner {
             "key_points": answer.key_points,
             "open_points": answer.open_points,
             "articles_used": articles_used,
-            "articles_total": records.len(),
+            "articles_total": scope.records.len(),
         });
         let suggestion = self.suggestion(ctx, "answer", payload, None, None);
         self.db(|s| s.record_suggestion(&suggestion))
@@ -1180,22 +1174,12 @@ impl Runner {
             return Ok(());
         }
         let model = ctx.config.model.clone();
-        let mut records: Vec<&ArticleRecord> = scope.records.iter().collect();
-        let allowed: HashSet<i64> = records.iter().map(|r| r.id).collect();
-        // Grouped by id, not by date, so that an updated article shifts no
-        // group (see `answer`). Highest first: a deleted article changes only
-        // its own group and those of articles stored before it.
-        records.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
-        let ids: Vec<Vec<i64>> = records.chunks(SUMMARY_CHUNK).map(|g| g.iter().map(|r| r.id).collect()).collect();
-        // The AI is told no dates, so within a group the order is by date.
-        for group in records.chunks_mut(SUMMARY_CHUNK) {
-            group.sort_unstable_by_key(|r| std::cmp::Reverse((r.effective_at, r.id)));
-        }
-        let groups: Vec<&[&ArticleRecord]> = records.chunks(SUMMARY_CHUNK).collect();
+        let allowed: HashSet<i64> = scope.records.iter().map(|r| r.id).collect();
+        let (ids, groups) = groups(&scope.records);
         let stage = |requests| self.emit(Progress::Stage { name: "Research summary", requests });
         let summary = if groups.len() == 1 {
             stage(1);
-            let req = prompts::summary_request(&model, groups[0], WHOLE_OUTPUT);
+            let req = prompts::summary_request(&model, &groups[0], WHOLE_OUTPUT);
             self.call_validated(ctx, "summary", &req, |v| prompts::validate_summary(v, &allowed)).await?
         } else {
             // Groups summarized before a stop are not sent again.
@@ -1204,7 +1188,7 @@ impl Runner {
             let missing: Vec<usize> = (0..groups.len()).filter(|&g| parts[g].is_none()).collect();
             stage(missing.len() + 1);
             let reqs: Vec<Request> =
-                missing.iter().map(|&g| prompts::summary_request(&model, groups[g], GROUP_OUTPUT)).collect();
+                missing.iter().map(|&g| prompts::summary_request(&model, &groups[g], GROUP_OUTPUT)).collect();
             self.run_parallel(
                 ctx,
                 "summary_chunk",
@@ -1222,8 +1206,8 @@ impl Runner {
             .await?;
             // Ids follow the order of storing, not of time, so the groups can
             // overlap: they are merged by date, and say which dates they cover.
-            let mut done: Vec<(&[&ArticleRecord], Summary)> =
-                groups.iter().zip(parts).filter_map(|(g, part)| Some((*g, part?))).collect();
+            let mut done: Vec<(&Vec<&ArticleRecord>, Summary)> =
+                groups.iter().zip(parts).filter_map(|(g, part)| Some((g, part?))).collect();
             done.sort_by_key(|(g, _)| std::cmp::Reverse(g[0].effective_at));
             let partials: Vec<PartialSummary> = done
                 .into_iter()
@@ -1245,7 +1229,7 @@ impl Runner {
         };
         let payload = serde_json::to_value(&summary).unwrap_or_default();
         let suggestion = self.suggestion(ctx, "summary", payload.clone(), None, None);
-        let first = records[0].id;
+        let first = groups[0][0].id;
         let stored = self.db(|s| {
             s.record_suggestion(&suggestion)?;
             s.cache_result(&key, first, Task::Summary, &payload)
@@ -1258,8 +1242,25 @@ impl Runner {
     }
 }
 
+/// The groups that a long summary or answer is made from, and the ids each is saved under.
+///
+/// By id, not by date: an article updated between a stop and the resume gets a new date, which
+/// would shift every group and miss the saved parts. Highest first: a deleted article changes only
+/// its own group and those of articles stored before it. Within a group the newest article comes
+/// first, as a summary's request tells no dates.
+fn groups(records: &[ArticleRecord]) -> (Vec<Vec<i64>>, Vec<Vec<&ArticleRecord>>) {
+    let mut records: Vec<&ArticleRecord> = records.iter().collect();
+    records.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
+    let mut groups: Vec<Vec<&ArticleRecord>> = records.chunks(SUMMARY_CHUNK).map(<[_]>::to_vec).collect();
+    let ids = groups.iter().map(|g| g.iter().map(|r| r.id).collect()).collect();
+    for group in &mut groups {
+        group.sort_unstable_by_key(|r| std::cmp::Reverse((r.effective_at, r.id)));
+    }
+    (ids, groups)
+}
+
 /// A stored result, unless it is damaged: one of another shape is as good as none.
-fn usable<T: serde::de::DeserializeOwned>(stored: Option<serde_json::Value>) -> Option<T> {
+pub fn usable<T: serde::de::DeserializeOwned>(stored: Option<serde_json::Value>) -> Option<T> {
     stored.and_then(|v| serde_json::from_value(v).ok())
 }
 
