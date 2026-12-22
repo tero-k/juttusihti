@@ -10,6 +10,7 @@ use rusqlite::types::Value;
 use crate::categories::{CategoryId, CategoryNode, GroupId};
 use crate::search::{SearchQuery, build_where, category_membership};
 use crate::store::Store;
+use crate::stories::group;
 use crate::timeline_period::Period;
 use crate::{ArticleId, FeedId, LabelId, Result};
 
@@ -77,7 +78,7 @@ pub struct SquareArticle {
     pub at: i64,
     /// False when the feed gave no date and `at` is the fetch time.
     pub dated: bool,
-    /// Articles in its story, itself included; None when it is not linked.
+    /// Articles in its story (see [`crate::stories`]), itself included; None when it has none.
     pub story: Option<u32>,
 }
 
@@ -367,15 +368,10 @@ impl Store {
         ))?;
         let mut items: Vec<SquareArticle> =
             stmt.query_map(params(), square_article)?.collect::<rusqlite::Result<_>>()?;
-        let mut sizes: HashMap<ArticleId, u32> = HashMap::new();
-        for a in &mut items {
-            if !sizes.contains_key(&a.id) {
-                let story = self.story_ids(a.id)?;
-                let size = story.len() as u32;
-                sizes.extend(story.into_iter().map(|id| (id, size)));
-            }
-            a.story = sizes.get(&a.id).copied().filter(|n| *n > 1);
-        }
+        let stories = group(&self.story_links()?);
+        let sizes: HashMap<ArticleId, u32> =
+            stories.iter().flat_map(|story| story.iter().map(|id| (*id, story.len() as u32))).collect();
+        items.iter_mut().for_each(|a| a.story = sizes.get(&a.id).copied());
         Ok(SquareList { items, total: total as u64 })
     }
 
@@ -396,7 +392,8 @@ impl Store {
 
     /// The whole story `article` belongs to, oldest first, whatever the period or filters.
     pub fn timeline_story(&self, article: ArticleId) -> Result<Vec<SquareArticle>> {
-        let ids = self.story_ids(article)?;
+        let stories = group(&self.story_links()?);
+        let ids = stories.into_iter().find(|s| s.contains(&article)).unwrap_or_else(|| vec![article]);
         let list: Vec<String> = ids.iter().map(i64::to_string).collect();
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {SQUARE_COLUMNS} FROM articles a JOIN feeds f ON f.id = a.feed_id
@@ -407,26 +404,5 @@ impl Store {
         let story = (items.len() > 1).then_some(items.len() as u32);
         items.iter_mut().for_each(|a| a.story = story);
         Ok(items)
-    }
-
-    /// `article` and every article it is linked to, directly or through others.
-    fn story_ids(&self, article: ArticleId) -> Result<Vec<ArticleId>> {
-        let mut links = self.conn().prepare_cached(
-            "SELECT target_id FROM article_relationships WHERE source_id = ?1 AND status <> 'rejected'
-             UNION SELECT source_id FROM article_relationships WHERE target_id = ?1 AND status <> 'rejected'",
-        )?;
-        let mut seen = HashSet::from([article]);
-        let mut story = vec![article];
-        let mut next = 0;
-        while let Some(id) = story.get(next).copied() {
-            next += 1;
-            for linked in links.query_map([id], |r| r.get::<_, i64>(0))? {
-                let linked = linked?;
-                if seen.insert(linked) {
-                    story.push(linked);
-                }
-            }
-        }
-        Ok(story)
     }
 }

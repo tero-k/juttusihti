@@ -397,7 +397,7 @@ fn a_story_reaches_outside_the_period() {
     f.s.ingest(f.yle, &[entry("old", Some(f.p.edges[0] - 30 * DAY), &[])]).unwrap();
     let old = id_of(&f.s, "old");
     let (a, b, d) = (f.ids[0], f.ids[2], f.ids[3]);
-    let relate = |x, y| f.s.relate(x, y, RelationshipKind::Related, Origin::Ai, None, None, None).unwrap();
+    let relate = |x, y| f.s.relate(x, y, RelationshipKind::SameEvent, Origin::Ai, None, None, None).unwrap();
     relate(a, b);
     relate(b, old);
     let rejected = relate(b, d);
@@ -420,4 +420,23 @@ fn undated_articles_are_flagged() {
     assert_eq!(list.items.iter().map(|a| a.dated).collect::<Vec<_>>(), [false]);
     let dated = f.s.timeline_square(&TimelineFilter::default(), &f.p, TimelineRow::All, 0).unwrap();
     assert!(dated.items.iter().all(|a| a.dated && a.feed_title == "Yle"));
+}
+
+/// A loose link does not grow a story, here as on the relationship map.
+#[test]
+fn the_timeline_follows_the_story_rules() {
+    let mut f = fixture();
+    f.s.ingest(f.yle, &[entry("old", Some(f.p.edges[0] - 30 * DAY), &[])]).unwrap();
+    let old = id_of(&f.s, "old");
+    let (a, b) = (f.ids[0], f.ids[2]);
+    f.s.relate(a, b, RelationshipKind::SameEvent, Origin::Ai, None, None, None).unwrap();
+    f.s.relate(b, old, RelationshipKind::Related, Origin::Ai, None, None, None).unwrap();
+    let ids = |id| f.s.timeline_story(id).unwrap().iter().map(|x| x.id).collect::<Vec<ArticleId>>();
+    assert_eq!((ids(a), ids(old)), (vec![a, b], vec![old]));
+    let list = f.s.timeline_square(&TimelineFilter::default(), &f.p, TimelineRow::All, 0).unwrap();
+    assert_eq!(list.items.iter().find(|x| x.id == a).unwrap().story, Some(2));
+    // Every linked article counts as linked, also one that only a loose link joins.
+    let linked = TimelineFilter { linked: true, ..Default::default() };
+    let wide = Period { edges: vec![f.p.edges[0] - 60 * DAY, *f.p.edges.last().unwrap()], ..f.p.clone() };
+    assert_eq!(f.s.timeline_square(&linked, &wide, TimelineRow::All, 0).unwrap().total, 3);
 }

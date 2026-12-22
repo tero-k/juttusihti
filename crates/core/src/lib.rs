@@ -31,6 +31,7 @@ pub mod review;
 pub mod search;
 pub mod servers;
 pub mod store;
+pub mod stories;
 pub mod timeline;
 pub mod timeline_period;
 
