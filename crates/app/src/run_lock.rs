@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use juttusihti_core::SessionStatus;
 use juttusihti_core::store::Store;
@@ -12,7 +13,15 @@ use juttusihti_core::store::Store;
 /// Why a recovered run stopped.
 const APP_CLOSED: &str = "The app was closed during this run.";
 
+/// How often to try again when a lock file is just being removed.
+const TRIES: u32 = 100;
+
 /// Held for as long as a run goes on. The system releases it if the app dies.
+///
+/// Whoever opened the file before it was removed must not hold a lock on it that nobody
+/// else can see. On Linux the file is removed while still locked, and [`hold`] checks after
+/// locking that the path still names the file. On Windows a file that anyone has open cannot
+/// be removed (see [`open`]), so it is released first and removed only if nobody waits for it.
 #[derive(Debug)]
 pub struct RunLock {
     /// `None` only while dropping.
@@ -22,14 +31,53 @@ pub struct RunLock {
 
 impl Drop for RunLock {
     fn drop(&mut self) {
-        // Released before the file is removed, so that this works the same on Windows and Linux.
-        self.file = None;
+        if cfg!(windows) {
+            self.file = None;
+        }
+        // If another has opened it, it is theirs to remove. A file left behind does no harm.
         if let Err(e) = std::fs::remove_file(&self.path)
             && e.kind() != ErrorKind::NotFound
+            && !in_use(&e)
         {
             tracing::warn!(error = %e, path = %self.path.display(), "could not remove the lock file of a run");
         }
     }
+}
+
+/// Whether Windows refused because another has the file open (ERROR_SHARING_VIOLATION).
+fn in_use(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(32)
+}
+
+/// Opens a lock file, making it if needed. On Windows it cannot be removed while open.
+fn open(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+        options.share_mode(1 | 2);
+    }
+    options.open(path)
+}
+
+/// Whether the path still names the open file, not nothing or a newer file.
+#[cfg(unix)]
+fn is_named(file: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let open = file.metadata()?;
+    match std::fs::metadata(path) {
+        Ok(named) => Ok((named.dev(), named.ino()) == (open.dev(), open.ino())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Always: an open lock file cannot be removed.
+#[cfg(windows)]
+fn is_named(_: &File, _: &Path) -> std::io::Result<bool> {
+    Ok(true)
 }
 
 /// `<database file name>.run-<id>.lock`, beside the database.
@@ -44,9 +92,24 @@ fn lock_path(db_path: &Path, session: i64) -> PathBuf {
 pub fn hold(db_path: Option<&Path>, session: i64) -> std::io::Result<Option<RunLock>> {
     let Some(db_path) = db_path.filter(|p| !p.as_os_str().is_empty()) else { return Ok(None) };
     let path = lock_path(db_path, session);
-    let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
-    file.try_lock()?;
-    Ok(Some(RunLock { file: Some(file), path }))
+    let mut why = ErrorKind::WouldBlock.into();
+    for _ in 0..TRIES {
+        match open(&path) {
+            Ok(file) => {
+                file.try_lock()?;
+                if is_named(&file, &path)? {
+                    return Ok(Some(RunLock { file: Some(file), path }));
+                }
+            }
+            // On Windows, also what opening a file gives while it is being removed.
+            Err(e) if in_use(&e) || (cfg!(windows) && e.kind() == ErrorKind::PermissionDenied) => {
+                why = e;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(why)
 }
 
 /// Marks runs whose lock nobody holds as paused; returns how many. A run that cannot be
@@ -80,6 +143,8 @@ fn recover_one(store: &Store, db_path: &Path, session: i64) -> Result<bool, Box<
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     /// A database file with `count` sessions left in "running".
@@ -154,6 +219,33 @@ mod tests {
         assert!(lock_path(&path, ids[0]).exists());
         drop(lock);
         assert!(!lock_path(&path, ids[0]).exists());
+    }
+
+    #[test]
+    fn a_run_has_one_holder_while_others_come_and_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("juttusihti.db");
+        let held = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..500 {
+                        match hold(Some(&path), 1) {
+                            Ok(lock) => {
+                                assert!(!held.swap(true, Ordering::SeqCst), "two hold the lock at once");
+                                std::thread::yield_now();
+                                held.store(false, Ordering::SeqCst);
+                                drop(lock);
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::yield_now(),
+                            Err(e) => panic!("the lock cannot be made: {e}"),
+                        }
+                    }
+                });
+            }
+        });
+        drop(hold(Some(&path), 1).unwrap());
+        assert!(!lock_path(&path, 1).exists());
     }
 
     #[test]

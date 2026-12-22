@@ -48,8 +48,41 @@ pub fn run_session(
     config: &AnalysisConfig,
     control: Control,
 ) -> impl iced::futures::Stream<Item = RunEvent> + use<> {
+    let clients = clients(config, shared.clone());
+    run_with(shared, catalog, id, config, control, clients)
+}
+
+/// The run's client, and one for a clickbait check paid with API credit.
+type Clients = (juttusihti_ai::Client, Option<juttusihti_ai::Client>);
+
+/// The clients for a run, from the stored credentials.
+fn clients(
+    config: &AnalysisConfig,
+    shared: Arc<Mutex<Store>>,
+) -> impl Future<Output = Result<Clients, String>> + use<> {
     let (provider, billing, server) = (config.provider, config.billing, config.server.as_ref().map(|s| s.id));
     let check_on_api_credit = config.check_on_api_credit();
+    async move {
+        let client = client(provider, billing, server, &shared).await?;
+        if !check_on_api_credit {
+            return Ok((client, None));
+        }
+        let endpoint = api_key_endpoint(Provider::Openai).await?;
+        let policy = juttusihti_ai::RetryPolicy::for_provider(endpoint.provider);
+        let check = juttusihti_ai::Client::new(endpoint, policy).map_err(|e| e.to_string())?;
+        Ok((client, Some(check)))
+    }
+}
+
+/// [`run_session`] with the given clients, which are made once the run is locked.
+fn run_with<C: Future<Output = Result<Clients, String>>>(
+    shared: Arc<Mutex<Store>>,
+    catalog: Catalog,
+    id: i64,
+    config: &AnalysisConfig,
+    control: Control,
+    clients: C,
+) -> impl iced::futures::Stream<Item = RunEvent> + use<C> {
     let model = model_to_send(&config.model);
     let entities = config.tasks.contains(&Task::Entities);
     iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<RunEvent>| {
@@ -61,18 +94,7 @@ pub fn run_session(
                 return;
             }
         };
-        let client = client(provider, billing, server, &shared).await;
-        let check_client = match check_on_api_credit {
-            true => api_key_endpoint(Provider::Openai)
-                .await
-                .and_then(|e| {
-                    let policy = juttusihti_ai::RetryPolicy::for_provider(e.provider);
-                    juttusihti_ai::Client::new(e, policy).map_err(|e| e.to_string())
-                })
-                .map(Some),
-            false => Ok(None),
-        };
-        let (client, check_client) = match client.and_then(|c| check_client.map(|k| (c, k))) {
+        let (client, check_client) = match clients.await {
             Ok(c) => c,
             Err(e) => {
                 drop(lock);
@@ -458,6 +480,132 @@ mod tests {
         let no_server = "The server chosen in AI setup no longer exists. Pick one under AI setup.";
         assert_eq!(run().await, no_server);
         assert_eq!(run().await, no_server, "a run that could not start releases its lock");
+    }
+
+    /// A server that says on `asked` that a request came, and answers it with a written
+    /// summary once told to on `answer`. Returns its address.
+    fn slow_server(
+        asked: tokio::sync::oneshot::Sender<()>,
+        answer: std::sync::mpsc::Receiver<()>,
+    ) -> std::io::Result<String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
+            // Read whole: closing a connection with unread data would lose the reply.
+            loop {
+                let n = socket.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&request).to_lowercase();
+                let Some((head, _)) = text.split_once("\r\n\r\n") else { continue };
+                let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).unwrap();
+                let body = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                if request.len() >= body + length.trim().parse::<usize>().unwrap() {
+                    break;
+                }
+            }
+            asked.send(()).unwrap();
+            answer.recv().unwrap();
+            let summary = serde_json::json!({"summary": "Done.", "key_points": [], "open_questions": []});
+            let reply = serde_json::json!({
+                "choices": [{"message": {"content": summary.to_string()}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            })
+            .to_string();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+            write!(socket, "{head}\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+        });
+        Ok(address)
+    }
+
+    #[tokio::test]
+    async fn the_lock_is_held_until_the_runner_is_done() {
+        use iced::futures::StreamExt;
+        // Whether the app keeps listening to the run, or stops while a request is on its way.
+        for dropped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("juttusihti.db");
+            let mut store = Store::open(&path).unwrap();
+            let feed = juttusihti_core::NewFeed {
+                url: "https://f.example/rss".into(),
+                title: "F".into(),
+                ..Default::default()
+            };
+            let feed = store.add_feed(&feed).unwrap();
+            let article = juttusihti_core::NewArticle {
+                guid: "1".into(),
+                url: None,
+                title: "Hallitus esittää muutoksia".into(),
+                summary: None,
+                content: None,
+                author: None,
+                published_at: Some(1_790_812_800),
+                terms: vec![],
+            };
+            store.ingest(feed, &[article]).unwrap();
+            let mut config = juttusihti_core::ai_defaults::AiDefaults::default()
+                .quick_config(SearchQuery::default(), "All", &[Task::Summary].into_iter().collect())
+                .unwrap();
+            config.provider = Provider::OpenaiCompatible;
+            config.billing = Billing::OwnServer;
+            config.model = "local-model".into();
+            let scope = store.analysis_scope(&config).unwrap();
+            assert_eq!(scope.selected_ids.len(), 1);
+            let today = "2026-12-19".parse().unwrap();
+            let estimate = juttusihti_core::estimate::estimate(&config, &scope, 0, &Catalog::builtin(), today);
+            let id = store.save_estimated_session(&config, &scope.selected_ids, &estimate).unwrap();
+            let shared = Arc::new(Mutex::new(store));
+
+            let (asked, mut is_asked) = tokio::sync::oneshot::channel();
+            let (answer, may_answer) = std::sync::mpsc::channel();
+            let endpoint = juttusihti_ai::Endpoint::server(slow_server(asked, may_answer).unwrap(), None, true);
+            let policy = juttusihti_ai::RetryPolicy::for_provider(endpoint.provider);
+            let client = juttusihti_ai::Client::new(endpoint, policy).unwrap();
+            let clients = async move { Ok((client, None)) };
+            let mut stream =
+                Box::pin(run_with(shared.clone(), Catalog::builtin(), id, &config, Control::default(), clients));
+            loop {
+                tokio::select! {
+                    r = &mut is_asked => break r.unwrap(),
+                    e = stream.next() => assert!(matches!(e, Some(RunEvent::Progress(_))), "{e:?}"),
+                }
+            }
+            let is_free = || match run_lock::hold(Some(&path), id) {
+                Ok(_) => true,
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::WouldBlock);
+                    false
+                }
+            };
+            assert!(!is_free(), "held while the runner waits for a reply");
+            if dropped {
+                drop(stream);
+                // Time for whatever the stream left behind to end, were it to end now.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                assert!(!is_free(), "the runner goes on without the stream, and so does its lock");
+                answer.send(()).unwrap();
+                let done = async {
+                    while !is_free() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(20), done).await.expect("released at the end");
+            } else {
+                answer.send(()).unwrap();
+                let finished = loop {
+                    match stream.next().await {
+                        Some(RunEvent::Progress(_)) => {}
+                        other => break other,
+                    }
+                };
+                assert!(matches!(finished, Some(RunEvent::Finished(Ok(_)))), "{finished:?}");
+                assert!(is_free(), "released by the time the run is shown as finished");
+            }
+            let session = shared.lock().unwrap().session(id).unwrap();
+            assert_eq!(session.status, SessionStatus::Completed, "{:?}", session.error);
+        }
     }
 
     #[test]
