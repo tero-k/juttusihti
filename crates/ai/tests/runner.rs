@@ -379,6 +379,65 @@ async fn a_long_question_run_merges_and_resumes_by_group() {
 }
 
 #[tokio::test]
+async fn an_article_updated_before_a_resume_does_not_repeat_finished_groups() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(88);
+    let sid = session(&db, &asking(P, &[]));
+    let good = good_model(P);
+    let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if articles_in(&user_text(P, &r.body)).len() == 10 {
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        } else {
+            good(r, n)
+        }
+    }))
+    .await;
+    runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(answer_parts(&db), 2);
+
+    // The publisher rewrites the oldest story, which makes it the newest.
+    {
+        let mut s = db.lock().unwrap();
+        let feed = s.feeds().unwrap()[0].id;
+        let updated = NewArticle {
+            guid: "g0".into(),
+            url: Some("https://f.example/0".into()),
+            title: "Uutinen 0 kertoo säästä".into(),
+            summary: Some("Päivitetty kuvaus.".into()),
+            content: None,
+            author: None,
+            published_at: Some(OCT1 + 10 * DAY),
+            terms: vec![],
+        };
+        assert_eq!(s.ingest(feed, &[updated]).unwrap().updated, 1);
+    }
+
+    let m = mock(Arc::new(good_model(P))).await;
+    let second = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(second.final_status, Some(SessionStatus::Completed));
+    let sent: Vec<usize> = m.requests().iter().map(|r| articles_in(&user_text(P, &r.body)).len()).collect();
+    assert_eq!(sent, [10, 3], "only the missing group and the merge");
+}
+
+#[tokio::test]
+async fn unreadable_saved_answers_stop_the_run_before_sending() {
+    const P: Provider = Provider::Anthropic;
+    let broken_answer = "INSERT INTO ai_suggestions(session_id, kind, payload_json, provider, model, prompt_version,
+                                                    status, created_at)
+                         SELECT id, 'answer', 'not json', '', '', '', 'suggested', 0 FROM analysis_sessions";
+    let no_parts = "ALTER TABLE ai_result_cache RENAME TO unreadable";
+    for (case, sql) in [("the answer", broken_answer), ("a group's part", no_parts)] {
+        let db = seed(88);
+        let sid = session(&db, &asking(P, &[]));
+        db.lock().unwrap().conn().execute_batch(sql).unwrap();
+        let m = mock(Arc::new(good_model(P))).await;
+        let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+        assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Failed), 0), "{case}");
+        assert!(run.stop_reason.unwrap().starts_with("could not read the saved answer"), "{case}");
+    }
+}
+
+#[tokio::test]
 async fn a_group_without_a_usable_answer_is_disclosed() {
     const P: Provider = Provider::Anthropic;
     let db = seed(88);

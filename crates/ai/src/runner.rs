@@ -499,13 +499,20 @@ impl Runner {
     /// merged. Returns why there is no answer when the output was unusable.
     async fn answer(&self, ctx: &mut Ctx, scope: &Scope, question: &str) -> Result<Option<String>, Stop> {
         let session = ctx.session;
-        let answered = self.db(|s| s.session_answer(session)).is_ok_and(|a| a.is_some());
-        if answered || scope.records.is_empty() {
+        // Paid work that cannot be read is not missing: never ask for it again.
+        let unreadable = |e| Stop::Failed(format!("could not read the saved answer: {e}"));
+        let answered = self.db(|s| s.session_answer(session)).map_err(unreadable)?;
+        if answered.is_some() || scope.records.is_empty() {
             return Ok(None);
         }
         let origins = self.origins(&scope.records)?;
         let model = ctx.config.model.clone();
-        let records: Vec<&ArticleRecord> = scope.records.iter().collect();
+        // By id, not by date: an article updated between a stop and the resume
+        // gets a new date, which would shift every group and miss the saved
+        // parts. Groups still shift when an article is deleted, or when another
+        // copy is kept among duplicates.
+        let mut records: Vec<&ArticleRecord> = scope.records.iter().collect();
+        records.sort_unstable_by_key(|r| r.id);
         let groups: Vec<&[&ArticleRecord]> = records.chunks(SUMMARY_CHUNK).collect();
         let ids: Vec<Vec<i64>> = groups.iter().map(|g| g.iter().map(|r| r.id).collect()).collect();
         let stage = |requests| self.emit(Progress::Stage { name: "Your question", requests });
@@ -517,11 +524,11 @@ impl Runner {
             (answer, records.len())
         } else {
             // Groups answered before a stop are not asked again.
-            let mut parts: Vec<Option<Answer>> = ids
-                .iter()
-                .map(|ids| self.db(|s| s.answer_part(session, ids)).ok().flatten())
-                .map(|saved| saved.and_then(|v| serde_json::from_value(v).ok()))
-                .collect();
+            let mut parts: Vec<Option<Answer>> = Vec::with_capacity(groups.len());
+            for ids in &ids {
+                let saved = self.db(|s| s.answer_part(session, ids)).map_err(unreadable)?;
+                parts.push(saved.and_then(|v| serde_json::from_value(v).ok()));
+            }
             let missing: Vec<usize> = (0..groups.len()).filter(|&g| parts[g].is_none()).collect();
             stage(missing.len() + 1);
             let reqs: Vec<Request> = missing
