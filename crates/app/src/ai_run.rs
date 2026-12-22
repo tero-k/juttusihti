@@ -117,7 +117,8 @@ fn run_with<C: Future<Output = Result<Clients, String>>>(
             }
         };
         let clients = match clients.await {
-            // Last of all, so that limits are never raised for a run that then does not start.
+            // After all that can keep a run from starting here. The runner's own checks come later: if
+            // one fails, the limits stay as approved, nothing is sent and the run can be resumed.
             Ok(c) => approve_limits(&shared, id, &shown, &limits).map(|()| c),
             Err(e) => Err(e),
         };

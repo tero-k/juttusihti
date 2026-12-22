@@ -511,7 +511,9 @@ What a run has already used still counts towards its own limits. A run that stop
 cost limit shows both there, in boxes you can change, and says how much it needs at least.
 **Resume with &lt;provider&gt;** works once the limits leave room, and saves them with the run. The app
 never raises a limit by itself. If the model's price is not known, a cost limit could not stop the
-run, so there is only the token box and it cannot be left empty.
+run, so there is only the token box and it cannot be left empty. A run that an earlier version of
+the app stopped at a limit has no boxes at first: press **Resume with &lt;provider&gt;** once, and they
+show if it stops there again.
 
 ## Check AI findings
 
@@ -522,7 +524,7 @@ these notes either way. Look here when something seems wrong.
 | Tab | What it holds | **Correct** | **Wrong** |
 | --- | --- | --- | --- |
 | **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin | The reading list can leave the article out with **Hide dismissed** | Takes the judgement out of the reports |
-| **On topic** | The articles that fit the topic you named, relevant ones first, then possibly relevant; only for runs that looked for **Articles on a topic** | Nothing changes in the reading list; the article always stays | Takes the judgement out of the reports |
+| **On topic** | The articles that fit the topic you named, relevant ones first, then possibly relevant; only for runs that looked for **Articles on a topic** | Hides nothing from the reading list | Takes the judgement out of the reports |
 | **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles on the relationship map and in the reports, but not a pin on the Map |
 | **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Takes them out of the story on the timeline and separates them on the relationship map |
 | **Answer** | The AI's answer to your own question, with the articles behind each point; only for runs that have one | Nothing to decide | |

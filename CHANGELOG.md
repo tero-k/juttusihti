@@ -86,7 +86,8 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   article was already analyzed. Its button now gives the number of articles sent, also when some
   already have results, and two quick presses start one run.
 - A run that stopped at its cost or token limit can go on: Earlier runs shows its limits in boxes
-  you can change, and Resume saves them with the run. Before, it stopped again at once.
+  you can change, and Resume saves them with the run. Before, it stopped again at once. A run that
+  an earlier version stopped shows the boxes once it has been resumed and stops there again.
 - A run cut off by closing the app can be resumed. Before, it showed as running for ever.
 - Resuming a run that stopped during a long written summary sends only the articles it had not
   finished, and then puts the parts together. Before, the whole summary was made again.
