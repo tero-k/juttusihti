@@ -737,8 +737,14 @@ fn summary_parts_are_kept_apart_from_answer_parts() {
     // The keys of parts already stored must not change.
     let key = juttusihti_core::normalize::sha256_hex(&format!("answer|{first}|{},{}", ids[0], ids[1]));
     assert!(s.is_cached(&key).unwrap());
-    // A part that is not readable is not a missing one.
-    s.conn().execute("UPDATE ai_result_cache SET result_json = 'not json'", []).unwrap();
+    // A damaged part is of no use to any resume, so it is asked for again.
+    for damaged in ["'not json'", "x'00'"] {
+        s.conn().execute_batch(&format!("UPDATE ai_result_cache SET result_json = {damaged}")).unwrap();
+        assert_eq!(s.summary_part(first, &ids[..2]).unwrap(), None);
+        assert_eq!(s.answer_part(first, &ids[..2]).unwrap(), None);
+    }
+    // One that could not be looked up is not a missing one.
+    s.conn().execute_batch("ALTER TABLE ai_result_cache RENAME TO unreadable").unwrap();
     assert!(s.summary_part(first, &ids[..2]).is_err() && s.answer_part(first, &ids[..2]).is_err());
 }
 

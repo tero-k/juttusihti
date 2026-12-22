@@ -487,17 +487,45 @@ async fn a_stopped_summary_resumes_with_the_missing_group_and_the_merge() {
 #[tokio::test]
 async fn unreadable_saved_summaries_stop_the_run_before_sending() {
     const P: Provider = Provider::Anthropic;
-    for (case, sql) in [
-        ("whether it is done", "ALTER TABLE ai_result_cache RENAME TO unreadable"),
-        ("a group's part", "UPDATE ai_result_cache SET result_json = x'00'"),
-        ("a part of another shape", "UPDATE ai_result_cache SET result_json = '{}'"),
-    ] {
+    let (db, sid) = half_a_summary().await;
+    db.lock().unwrap().conn().execute_batch("ALTER TABLE ai_result_cache RENAME TO unreadable").unwrap();
+    let m = mock(Arc::new(good_model(P))).await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Failed), 0));
+    assert!(run.stop_reason.unwrap().starts_with("could not read the saved summary"));
+}
+
+#[tokio::test]
+async fn a_damaged_part_is_asked_for_once_more_and_replaced() {
+    const P: Provider = Provider::Anthropic;
+    // Not JSON, not text, and JSON of another shape.
+    for damaged in ["'not json'", "x'00'", "'{}'"] {
         let (db, sid) = half_a_summary().await;
-        db.lock().unwrap().conn().execute_batch(sql).unwrap();
+        let damage = format!(
+            "UPDATE ai_result_cache SET result_json = {damaged}
+             WHERE cache_key = (SELECT cache_key FROM ai_result_cache WHERE task = 'summary_part' LIMIT 1)"
+        );
+        db.lock().unwrap().conn().execute_batch(&damage).unwrap();
+        // The merge fails, so the run stops once more after its groups.
+        let good = good_model(P);
+        let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
+            if articles_in(&user_text(P, &r.body)).len() == 3 {
+                MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+            } else {
+                good(r, n)
+            }
+        }))
+        .await;
+        let run = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+        assert_eq!(run.final_status, Some(SessionStatus::Failed));
+        let mut sent: Vec<usize> =
+            failing.requests().iter().map(|r| articles_in(&user_text(P, &r.body)).len()).collect();
+        sent.sort();
+        assert_eq!(sent, [3, 10, 40], "{damaged}: the missing group, the damaged one and the merge");
+
         let m = mock(Arc::new(good_model(P))).await;
         let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
-        assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Failed), 0), "{case}");
-        assert!(run.stop_reason.unwrap().starts_with("could not read the saved summary"), "{case}");
+        assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Completed), 1), "{damaged}: only the merge");
     }
 }
 
@@ -798,6 +826,26 @@ async fn an_unreadable_cache_stops_linked_stories_before_sending() {
     assert!(matches!(run, Err(RunError::Store(_))));
     assert_eq!(m.count(), 0);
     assert_eq!(db.lock().unwrap().session(sid).unwrap().status, SessionStatus::AwaitingApproval);
+}
+
+#[tokio::test]
+async fn an_unreadable_cache_stops_labels_before_sending() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(3);
+    let sid = session(&db, &asking(P, &[Task::Labels]));
+    // It breaks while the question is on its way, after the articles were read.
+    let (good, breaking) = (good_model(P), db.clone());
+    let m = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if n == 0 {
+            let sql = "ALTER TABLE ai_result_cache RENAME TO unreadable";
+            breaking.lock().unwrap().conn().execute_batch(sql).unwrap();
+        }
+        good(r, n)
+    }))
+    .await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Failed), 1), "only the question is sent");
+    assert!(run.stop_reason.unwrap().starts_with("could not check which articles are done"));
 }
 
 #[tokio::test]

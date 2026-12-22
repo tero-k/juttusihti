@@ -323,9 +323,8 @@ impl Runner {
     /// Every result but the answer to the question.
     async fn run_tasks(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
         let tasks = ctx.config.tasks.clone();
-        let per_article: BTreeSet<Task> = tasks.iter().copied().filter(|t| t.per_article()).collect();
-        if !per_article.is_empty() {
-            self.extraction(ctx, scope, &per_article).await?;
+        if tasks.iter().any(|t| t.per_article()) {
+            self.extraction(ctx, scope).await?;
         }
         if tasks.contains(&Task::Related) {
             self.related(ctx, scope).await?;
@@ -594,14 +593,14 @@ impl Runner {
         Ok(None)
     }
 
-    /// The stored part of each group, if there is one. A part that cannot be
-    /// read is an error, never a missing one.
+    /// The stored part of each group, if there is a usable one. A lookup that
+    /// fails is an error, never a missing part.
     fn saved_parts<T: serde::de::DeserializeOwned>(
         &self,
         groups: &[Vec<i64>],
         load: impl Fn(&Store, &[i64]) -> juttusihti_core::Result<Option<serde_json::Value>>,
     ) -> juttusihti_core::Result<Vec<Option<T>>> {
-        self.db(|s| groups.iter().map(|ids| Ok(load(s, ids)?.map(serde_json::from_value).transpose()?)).collect())
+        self.db(|s| groups.iter().map(|ids| Ok(load(s, ids)?.and_then(|v| serde_json::from_value(v).ok()))).collect())
     }
 
     /// Each article's source name and local date.
@@ -620,17 +619,19 @@ impl Runner {
 
     // ---- stage 1: labels / entities / relevance ----------------------------------
 
-    async fn extraction(&self, ctx: &mut Ctx, scope: &Scope, tasks: &BTreeSet<Task>) -> Result<(), Stop> {
+    async fn extraction(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
         // Re-check the cache: a resumed run skips work finished earlier. Each
         // article gets only its open tasks.
         let (config, reuse) = (ctx.config.clone(), ctx.reuse);
-        let mut open: Vec<(&ArticleRecord, BTreeSet<Task>)> = scope
-            .records
-            .iter()
-            .filter(|r| scope.needs_processing.contains(&r.id))
-            .map(|r| (r, self.db(|s| s.open_tasks(&config, r, reuse)).unwrap_or_else(|_| tasks.clone())))
-            .filter(|(_, t)| !t.is_empty())
-            .collect();
+        let mut open: Vec<(&ArticleRecord, BTreeSet<Task>)> = Vec::new();
+        for r in scope.records.iter().filter(|r| scope.needs_processing.contains(&r.id)) {
+            let tasks = self
+                .db(|s| s.open_tasks(&config, r, reuse))
+                .map_err(|e| Stop::Failed(format!("could not check which articles are done: {e}")))?;
+            if !tasks.is_empty() {
+                open.push((r, tasks));
+            }
+        }
         if let Some(check) = config.clickbait_check() {
             self.filter_clickbait(ctx, check, &mut open).await?;
         }
@@ -716,12 +717,15 @@ impl Runner {
             if probability.contains_key(hash) || to_rate.iter().any(|x| x.content_hash == hash) {
                 continue;
             }
-            match self.db(|s| s.cached_clickbait(&clickbait_key(hash, check, depth), reuse)) {
-                Ok(Some(p)) => {
+            let cached = self
+                .db(|s| s.cached_clickbait(&clickbait_key(hash, check, depth), reuse))
+                .map_err(|e| Stop::Failed(format!("could not check which headlines were rated: {e}")))?;
+            match cached {
+                Some(p) => {
                     probability.insert(hash, p);
                     ctx.summary.headlines.cached += 1;
                 }
-                _ => to_rate.push(r),
+                None => to_rate.push(r),
             }
         }
         if considered == 0 {
@@ -1146,7 +1150,7 @@ impl Runner {
     /// Summarizes every article, in groups that are then merged.
     async fn summarize(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
         let session = ctx.session;
-        // Paid work that cannot be read is not missing: never ask for it again.
+        // If a lookup fails, paid work may be there: do not ask for it again.
         let unreadable = |e| Stop::Failed(format!("could not read the saved summary: {e}"));
         let key = sha256_hex(&format!("summary|session|{session}|{PROMPT_VERSION}"));
         if self.db(|s| s.is_cached(&key)).map_err(unreadable)? || scope.records.is_empty() {
@@ -1216,5 +1220,54 @@ impl Runner {
             Err(e) => return Err(Stop::Failed(format!("could not store summary: {e}"))),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scope and the open tasks read the same table just before, so only a
+    /// direct call can meet a failure here.
+    #[tokio::test]
+    async fn a_failed_probability_lookup_stops_the_clickbait_check() {
+        let config: AnalysisConfig = AnalysisConfig {
+            clickbait: ClickbaitCheck::default(),
+            ..juttusihti_core::ai_defaults::AiDefaults::default()
+                .quick_config(Default::default(), "All", &BTreeSet::from([Task::Headlines]))
+                .unwrap()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let reuse = store.reuse(&config, None).unwrap();
+        store.conn().execute_batch("ALTER TABLE ai_result_cache RENAME TO unreadable").unwrap();
+        // Nothing listens there: a request would fail and end the check without a stop.
+        let endpoint = crate::Endpoint::server("http://127.0.0.1:9".into(), None, true);
+        let client = Client::new(endpoint, crate::RetryPolicy { max_attempts: 1, ..Default::default() }).unwrap();
+        let runner = Runner::new(Arc::new(Mutex::new(store)), client, Catalog::builtin(), Control::default());
+        let mut ctx = Ctx {
+            session: 1,
+            guard: Guard::new(config.limits, Default::default()),
+            config,
+            reuse,
+            price: None,
+            check_price: None,
+            summary: RunSummary::default(),
+        };
+        let article = ArticleRecord {
+            id: 1,
+            feed_id: 1,
+            effective_at: 0,
+            title: "Et usko tätä".into(),
+            body: "Teksti.".into(),
+            truncated: false,
+            content_hash: "h".into(),
+            dedup_key: "1".into(),
+        };
+        let mut open = vec![(&article, BTreeSet::from([Task::Headlines]))];
+        match runner.filter_clickbait(&mut ctx, &ClickbaitCheck::default(), &mut open).await {
+            Err(Stop::Failed(why)) => assert!(why.starts_with("could not check which headlines were rated"), "{why}"),
+            _ => panic!("the check went on"),
+        }
+        assert_eq!(ctx.summary.headlines.check_requests, 0);
     }
 }

@@ -787,14 +787,18 @@ impl Store {
         self.store_result(&part_key(whole, session, articles), articles.first().copied(), whole, part)
     }
 
-    /// A part that cannot be read is an error: it was paid for, so it is not missing.
+    /// A lookup that fails is an error: the part may be there, and it was paid
+    /// for. A part that is found but damaged counts as missing, since no later
+    /// try could read it either.
     fn part(&self, whole: &str, session: i64, articles: &[ArticleId]) -> Result<Option<serde_json::Value>> {
-        let json: Option<String> = self
+        let part = self
             .conn()
             .prepare_cached("SELECT result_json FROM ai_result_cache WHERE cache_key = ?1")?
-            .query_row([part_key(whole, session, articles)], |r| r.get(0))
+            .query_row([part_key(whole, session, articles)], |r| {
+                Ok(r.get_ref(0)?.as_str().ok().and_then(|j| serde_json::from_str(j).ok()))
+            })
             .optional()?;
-        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+        Ok(part.flatten())
     }
 
     fn store_result(
