@@ -392,6 +392,7 @@ pub fn estimate(
         requests.iter().partition(|r| r.stage == Stage::ClickbaitCheck);
     let check_price =
         config.clickbait_check().and_then(|c| catalog.price_for(Provider::Openai, &c.model, Billing::ApiKey, today));
+    let main_cost_known = scenario_totals(&main, Scenario::Expected, price, false, caching_supported).cost.is_some();
     let scenarios: BTreeMap<Scenario, ScenarioTotals> =
         [Scenario::Optimistic, Scenario::Expected, Scenario::Conservative]
             .into_iter()
@@ -509,6 +510,13 @@ pub fn estimate(
             config.model,
             config.sent_to()
         )),
+        Some(_) if main_cost_known && expected_cost.is_none() => {
+            let check = config.clickbait_check().map_or("", |c| &c.model);
+            warnings.push(format!(
+                "No price is known for {check}, which does the clickbait check. The cost shown is unknown, and a cost \
+                 limit cannot stop the check."
+            ));
+        }
         Some(p) if expected_cost.is_none() => {
             warnings.push(format!("Pricing for {} is incomplete; cost is unknown.", p.model))
         }

@@ -514,10 +514,12 @@ cost limit shows both there, in boxes you can change, and says how much it needs
 **Resume with &lt;provider&gt;** works once the limits leave room, and saves them with the run. The app
 never raises a limit by itself. If the model's price is not known, a cost limit could not stop the
 run, so there is only the token box and it cannot be left empty; a run saved without a token limit
-asks for one. A run sent under a cost limit whose model has lost its known price since cannot go on:
-send a new one instead. A run that an earlier version of
-the app stopped at a limit has no boxes at first: press **Resume with &lt;provider&gt;** once, and they
-show if it stops there again.
+asks for one. Some runs were sent with a cost limit, and the price is not known now. A ✨ run with a
+token limit goes on under that limit alone, and its cost limit no longer holds; the run says so. Any
+other, and a ✨ run sent with version 0.8.2 or earlier, cannot go on: send a new one instead.
+
+A run that an earlier version of the app stopped at a limit has no boxes at first: press **Resume
+with &lt;provider&gt;** once, and they show if it stops there again.
 
 ## Check AI findings
 

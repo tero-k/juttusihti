@@ -313,10 +313,11 @@ fn reused_notes(config: &AnalysisConfig, e: &Estimate) -> Vec<String> {
 /// limit, and the estimate's warnings (minus the plain unknown-price warning
 /// that the note replaces). The note shows only when the run accepts an unknown
 /// cost (quick runs do under a token limit; AI analysis when the box is ticked):
-/// otherwise the guard refuses the run, so the warning stays.
-fn estimate_notes<'a>(config: &AnalysisConfig, e: &'a Estimate) -> (Option<String>, Vec<&'a String>) {
+/// otherwise the guard refuses the run, so the warning stays. It is about the run's own model, so
+/// there is none if that is `priced` and only the clickbait check is not.
+fn estimate_notes<'a>(config: &AnalysisConfig, e: &'a Estimate, priced: bool) -> (Option<String>, Vec<&'a String>) {
     let note = crate::organise_compare::unknown_note(config.billing, e.expected().cost, &config.model, &config.limits)
-        .filter(|_| config.limits.allow_unknown_cost);
+        .filter(|_| !priced && config.limits.allow_unknown_cost);
     let warnings = e.warnings.iter().filter(|w| !(note.is_some() && w.starts_with("No price is known"))).collect();
     (note, warnings)
 }
@@ -617,7 +618,7 @@ impl State {
             return SendArea::Nothing(why);
         }
         let count = e.to_send;
-        if !e.price_known && !config.limits.allow_unknown_cost {
+        if self.asks_about_price(config) && !config.limits.allow_unknown_cost {
             return SendArea::AcceptPrice { count };
         }
         SendArea::Ready { count }
@@ -649,6 +650,14 @@ impl State {
     /// Whether the price of the chosen model is known.
     fn priced(&self) -> bool {
         self.form.priced(&self.catalog, self.servers())
+    }
+
+    /// Whether the user must accept an unknown price: the model's own, or that of the clickbait
+    /// check, which another model may do. Asked of the price list, not of the estimate, so that the
+    /// box to tick stays while the articles are counted.
+    fn asks_about_price(&self, config: &AnalysisConfig) -> bool {
+        let knows = |model| self.catalog.knows_cost(Provider::Openai, model, Billing::ApiKey, local_today());
+        !self.priced() || config.clickbait_check().is_some_and(|c| !knows(&c.model))
     }
 
     /// Runs a saved session. Called only for a press of a button.
@@ -1464,7 +1473,7 @@ mod tests {
         let how = st.how_line();
         assert!(how.ends_with(" tokens") && !how.contains('$'), "{how}");
         let (config, e, _) = st.ready.clone().unwrap();
-        let note = estimate_notes(&config, &e).0.unwrap();
+        let note = estimate_notes(&config, &e, false).0.unwrap();
         assert!(note.contains(" tokens") && !note.contains('$'), "{note}");
         let details = figures::limits_text(&config, &e);
         assert!(details.contains(" tokens") && !details.contains('$'), "{details}");
@@ -1496,6 +1505,41 @@ mod tests {
         deliver(&mut st);
         assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
         assert!(st.how_line().ends_with("at most $1.00"), "{}", st.how_line());
+    }
+
+    #[test]
+    fn a_check_without_a_known_price_can_be_accepted() {
+        let db = db_with(&["One"]);
+        let mut st = page(&db);
+        let check = AiDefaults::default().clickbait.model;
+        st.catalog.entries.retain(|p| p.model != check);
+        let main = st.catalog.models(Provider::Openai).remove(0);
+        for edit in [Edit::Model(main.clone()), Edit::Task(Task::Headlines, true), Edit::MaxCost("1.00".into())] {
+            let _ = st.update(Msg::Edit(edit));
+        }
+        deliver(&mut st);
+        assert!(st.priced() && !st.ready.as_ref().unwrap().1.price_known);
+        assert_eq!(st.send_area(), SendArea::AcceptPrice { count: 1 });
+        let asks = |st: &State| st.asks_about_price(&st.config().unwrap());
+        assert!(asks(&st), "there is a box to tick");
+        let _ = st.update(Msg::Edit(Edit::AcceptUnknownCost(true)));
+        assert!(asks(&st), "it stays while the articles are counted");
+        deliver(&mut st);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+        // The cost limit still holds for the model itself, and nothing says otherwise.
+        let (config, e, _) = st.ready.clone().unwrap();
+        assert!(figures::limits_text(&config, &e).contains("$1.00"), "{}", figures::limits_text(&config, &e));
+        assert!(st.how_line().ends_with("at most $1.00"), "{}", st.how_line());
+        let (note, warnings) = estimate_notes(&config, &e, st.priced());
+        assert_eq!(note, None);
+        let about = |model: &str| warnings.iter().any(|w| w.contains(&format!(" for {model}")) && !w.contains(&check));
+        assert!(warnings.iter().any(|w| w.contains(&check)) && !about(&main), "{main}: {warnings:?}");
+        // Without the check there is nothing to accept.
+        let _ = st.update(Msg::Edit(Edit::Task(Task::Headlines, false)));
+        let _ = st.update(Msg::Edit(Edit::AcceptUnknownCost(false)));
+        deliver(&mut st);
+        assert!(!asks(&st));
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
     }
 
     #[test]
@@ -1736,13 +1780,13 @@ mod tests {
         };
         let mut config = d.quick_config(SearchQuery::default(), "All", &tasks).unwrap();
         let e = est(&config);
-        let (note, warnings) = estimate_notes(&config, &e);
+        let (note, warnings) = estimate_notes(&config, &e, false);
         assert!(note.unwrap().contains("This run is limited to 500000 tokens"));
         assert!(!warnings.iter().any(|w| w.starts_with("No price is known")));
         // No token limit: the checkbox path keeps the old warning, no "set a limit" note.
         config.limits.max_tokens = None;
         let e = est(&config);
-        let (note, warnings) = estimate_notes(&config, &e);
+        let (note, warnings) = estimate_notes(&config, &e, false);
         assert_eq!(note, None);
         assert!(warnings.iter().any(|w| w.contains("you must accept that before a paid run")));
         // AI analysis with a token limit but the "accept unknown pricing" box unticked: the
@@ -1750,13 +1794,13 @@ mod tests {
         config.limits.max_tokens = Some(500_000);
         config.limits.allow_unknown_cost = false;
         let e = est(&config);
-        let (note, warnings) = estimate_notes(&config, &e);
+        let (note, warnings) = estimate_notes(&config, &e, false);
         assert_eq!(note, None);
         assert!(warnings.iter().any(|w| w.contains("you must accept that before a paid run")));
         // Ticked: the token-limit note replaces the warning.
         config.limits.allow_unknown_cost = true;
         let e = est(&config);
-        let (note, warnings) = estimate_notes(&config, &e);
+        let (note, warnings) = estimate_notes(&config, &e, false);
         assert!(note.unwrap().contains("This run is limited to 500000 tokens"));
         assert!(!warnings.iter().any(|w| w.starts_with("No price is known")));
     }

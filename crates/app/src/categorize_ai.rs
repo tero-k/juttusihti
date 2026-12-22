@@ -97,7 +97,7 @@ impl Plan {
     }
 
     pub fn limit_line(&self) -> String {
-        limit_line(self.billing, &self.limits)
+        limit_line(self.billing, self.cost, &self.limits)
     }
 }
 

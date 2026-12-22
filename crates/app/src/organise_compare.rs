@@ -109,7 +109,7 @@ impl ComparePlan {
     }
 
     pub fn limit_line(&self) -> String {
-        limit_line(self.billing, &self.limits)
+        limit_line(self.billing, self.cost, &self.limits)
     }
 }
 
@@ -148,9 +148,11 @@ pub(crate) fn unknown_note(billing: Billing, cost: Option<Micros>, model: &str, 
         .then(|| unknown_price_note(model, limits.max_tokens))
 }
 
-pub(crate) fn limit_line(billing: Billing, limits: &Limits) -> String {
+/// The limits that hold for a run of at most `cost`; a cost limit cannot without a known price.
+pub(crate) fn limit_line(billing: Billing, cost: Option<Micros>, limits: &Limits) -> String {
     let mut parts = Vec::new();
     if billing == Billing::ApiKey
+        && cost.is_some()
         && let Some(c) = limits.max_cost
     {
         parts.push(format_usd(c));
@@ -1540,14 +1542,27 @@ mod tests {
     }
 
     #[test]
+    fn the_limit_line_names_only_limits_that_hold() {
+        let limits =
+            Limits { max_tokens: Some(50_000), max_cost: Some(1_000_000), max_calls: None, allow_unknown_cost: true };
+        let priced = ComparePlan { billing: Billing::ApiKey, cost: Some(1), limits, ..plan(input(3, 5)) };
+        let tokens = format!("{} tokens", thousands(50_000));
+        assert_eq!(priced.limit_line(), format!("Limit $1.00 and {tokens} per run."));
+        let unpriced = ComparePlan { cost: None, price: None, ..priced };
+        assert_eq!(unpriced.limit_line(), format!("Limit {tokens} per run."));
+        let none = ComparePlan { limits: Limits { max_tokens: None, ..limits }, ..unpriced };
+        assert_eq!(none.limit_line(), "No per-run limit.");
+    }
+
+    #[test]
     fn own_server_limit_line_says_no_charge() {
         let tokens = Limits { max_tokens: Some(50_000), max_cost: Some(1_000_000), ..Default::default() };
         assert_eq!(
-            limit_line(Billing::OwnServer, &tokens),
+            limit_line(Billing::OwnServer, Some(0), &tokens),
             format!("Limit {} tokens per run. No charge on your own server.", thousands(50_000))
         );
         assert_eq!(
-            limit_line(Billing::OwnServer, &Limits::default()),
+            limit_line(Billing::OwnServer, Some(0), &Limits::default()),
             "No per-run limit. No charge on your own server."
         );
     }

@@ -53,7 +53,8 @@ pub fn unpriced_problem(catalog: &Catalog, config: &AnalysisConfig, limits: &Lim
     }
     Some(if limits.max_cost.is_some() && !limits.allow_unknown_cost {
         format!(
-            "The model {model} no longer has a known price, so this run cannot go on. You can send a new run instead."
+            "The app does not know the price of {model}, so this run cannot keep to its cost limit and cannot go on. \
+             You can send a new run instead."
         )
     } else {
         format!("No price is known for the model {model}, so this run needs a token limit.")
@@ -762,7 +763,7 @@ mod tests {
         }
         // Sent while its price was known, under a cost limit that could no longer hold.
         let why = end(&config, Limits { allow_unknown_cost: false, ..accepted }).await;
-        assert!(why.contains("no longer has a known price"), "{why}");
+        assert!(why.contains("cannot keep to its cost limit"), "{why}");
         assert_eq!(saved(), before);
         assert_eq!(end(&known, Limits { max_tokens: None, ..known.limits }).await, "no key");
     }

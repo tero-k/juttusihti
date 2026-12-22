@@ -82,9 +82,14 @@ fn used_cost(used: &Totals) -> String {
 }
 
 impl State {
-    fn stopped_at_limit(&self, d: &SessionDetail) -> Option<WorstCase> {
+    /// Whether the price of the run's model is known now.
+    fn priced_now(&self, d: &SessionDetail) -> bool {
         let c = &d.config;
-        d.stopped_at_limit(self.catalog.knows_cost(c.provider, &c.model, c.billing, local_today()))
+        self.catalog.knows_cost(c.provider, &c.model, c.billing, local_today())
+    }
+
+    fn stopped_at_limit(&self, d: &SessionDetail) -> Option<WorstCase> {
+        d.stopped_at_limit(self.priced_now(d))
     }
 
     /// Why no new token limit would let the run go on: a cost limit it was sent with cannot hold.
@@ -106,12 +111,15 @@ impl State {
         new.leave_room(&d.spent, next).then_some(new)
     }
 
-    /// What keeps the run from going on, or that the new limits leave room; none if nothing does.
+    /// What to know before a press: what keeps the run from going on, that the new limits leave
+    /// room, or that only its token limit holds.
     fn start_note(&self, d: &SessionDetail) -> Option<String> {
         if let Some(why) = self.price_gone(d) {
             return Some(why);
         }
-        let next = self.stopped_at_limit(d)?;
+        let Some(next) = self.stopped_at_limit(d) else {
+            return (d.can_start() && !self.priced_now(d)).then(|| UNPRICED.into());
+        };
         let typed = self.typed_limits.get(&d.id).cloned().unwrap_or_default();
         let least = |limits: &Limits| {
             let why = if next.cost.is_none() && d.config.limits.max_tokens.is_none() {
@@ -137,10 +145,9 @@ impl State {
     /// The button that starts or resumes the run, below new limits for it if it stopped at its own.
     pub(super) fn view_start<'a>(&self, d: &SessionDetail) -> Element<'a, Msg> {
         let button = d.view_start(!self.busy() && self.limits_to_start(d).is_some());
-        if let Some(why) = self.price_gone(d) {
-            return column![style::note(why), button].spacing(SPACE[1]).into();
-        }
-        let Some(next) = self.stopped_at_limit(d) else { return button };
+        let note = self.start_note(d).map(style::note);
+        let next = self.stopped_at_limit(d).filter(|_| self.price_gone(d).is_none());
+        let Some(next) = next else { return column![].push(note).push(button).spacing(SPACE[1]).into() };
         let typed = self.typed_limits.get(&d.id).cloned().unwrap_or_default();
         let new = typed.limits(d.config.limits, next);
         let (tokens, cost) = typed.shown(&d.config.limits);
@@ -160,9 +167,8 @@ impl State {
             None => Element::from(style::note(UNPRICED)),
         };
         let fields = row![tokens, cost].spacing(SPACE[3]).align_y(Center);
-        let about = self.start_note(d).unwrap_or_default();
         let problem = new.err().map(|p| text(p.text).size(SIZE_SMALL).style(style::danger));
-        column![style::note(about), fields].push(problem).push(button).spacing(SPACE[1]).into()
+        column![].push(note).push(fields).push(problem).push(button).spacing(SPACE[1]).into()
     }
 }
 
@@ -305,6 +311,23 @@ mod tests {
     }
 
     #[test]
+    fn a_run_whose_cost_limit_no_longer_holds_says_so() {
+        // As ✨ sends it, with a cost limit too; paused by the user.
+        let sent = Limits { allow_unknown_cost: true, ..limits(50_000, 250_000) };
+        let (mut st, id) = unpriced(sent, None);
+        let d = st.detail(id).unwrap();
+        assert_eq!(st.limits_to_start(d), Some(sent));
+        assert_eq!(st.start_note(d).as_deref(), Some(UNPRICED));
+        let _ = st.view();
+        let mut done = d.clone();
+        done.status = SessionStatus::Completed;
+        assert_eq!(st.start_note(&done), None);
+        assert!(st.update(Msg::Start(id)).units() > 0);
+        let (st, id) = stopped(sent, None);
+        assert_eq!(st.start_note(st.detail(id).unwrap()), None, "its price is known");
+    }
+
+    #[test]
     fn a_run_whose_price_is_gone_cannot_go_on() {
         // It was sent with a known price, so an unknown one was never accepted.
         let sent = limits(10_000, 250_000);
@@ -316,8 +339,8 @@ mod tests {
             assert_eq!(
                 st.start_note(d).as_deref(),
                 Some(
-                    "The model gpt-unpriced no longer has a known price, so this run cannot go on. You can send a \
-                     new run instead."
+                    "The app does not know the price of gpt-unpriced, so this run cannot keep to its cost limit and \
+                     cannot go on. You can send a new run instead."
                 )
             );
             assert_eq!(st.update(Msg::Start(id)).units(), 0);

@@ -18,7 +18,7 @@ use crate::ai_run::{RunEvent, cost_text, outcome_text, places_note, run_session,
 use crate::ai_setup;
 use crate::db::Db;
 use crate::icons::{Icon, icon};
-use crate::research::{Counted, count_now, nothing_to_send, plural, send_label, sends_text};
+use crate::research::{Counted, count_now, local_today, nothing_to_send, plural, send_label, sends_text};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
 /// Tasks offered in the panel; relevance needs a topic and lives on the AI
@@ -414,8 +414,9 @@ impl State {
         let Some((config, e, _)) = &self.estimate else { return small("Estimating…") };
         let expected = e.expected();
         let cost = cost_text(Some(config.billing), expected.cost);
-        // An unpriced API-key model runs under the token limit, cost unknown.
-        let unpriced = config.billing == Billing::ApiKey && expected.cost.is_none();
+        // An unpriced model runs under the token limit, cost unknown. The cost is unknown too if only
+        // the clickbait check has no price, but then the cost limit holds for the rest.
+        let unpriced = !self.catalog.knows_cost(config.provider, &config.model, config.billing, local_today());
         let over_limit = e.warnings.iter().find(|w| w.contains("limit") || (!unpriced && w.contains("No price")));
         let mut col = column![small(format!(
             "{} of the newest {} · {} · about {} tokens · {}",

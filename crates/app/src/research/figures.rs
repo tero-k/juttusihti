@@ -36,10 +36,10 @@ pub(super) fn view_progress(r: &ActiveRun) -> Element<'_, Msg> {
     .into()
 }
 
-/// The limits that hold for the run.
+/// The limits that hold for the run. The form gives a cost limit only to a model with a known price.
 pub(super) fn limits_text(config: &AnalysisConfig, e: &Estimate) -> String {
     let limits = &config.limits;
-    if let (false, Some(tokens)) = (e.price_known, limits.max_tokens) {
+    if let (false, Some(tokens), None) = (e.price_known, limits.max_tokens, limits.max_cost) {
         return format!(
             "Limit: {} tokens. Juttusihti checks it before each request; it is not a provider billing cap.",
             thousands(tokens)

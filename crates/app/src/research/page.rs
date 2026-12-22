@@ -453,7 +453,7 @@ impl State {
         for note in reused_notes(config, e) {
             col = col.push(style::note(note));
         }
-        let (note, warnings) = estimate_notes(config, e);
+        let (note, warnings) = estimate_notes(config, e, self.priced());
         for w in warnings {
             col = col.push(style::note(format!("⚠ {w}")));
         }
@@ -466,7 +466,7 @@ impl State {
     /// The button with what must be accepted above it and what it sends below it.
     fn view_button<'a>(&'a self, mut col: Column<'a, Msg>, label: String, press: Option<Msg>) -> Column<'a, Msg> {
         let Ok(config) = self.config() else { return col };
-        if !self.priced() {
+        if self.asks_about_price(&config) {
             col = col.push(
                 style::check(self.form.accept_unknown_cost, "I accept running with unknown pricing")
                     .on_toggle(|on| edit(Edit::AcceptUnknownCost(on))),
