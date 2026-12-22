@@ -972,6 +972,78 @@ async fn budget_limits_stop_before_sending() {
     assert!(rec.error.unwrap().contains("token budget"));
 }
 
+/// The estimate stored with a run, and what the run has used.
+fn stored(db: &Arc<Mutex<Store>>, sid: i64) -> (juttusihti_core::estimate::Estimate, juttusihti_core::budget::Totals) {
+    let s = db.lock().unwrap();
+    (serde_json::from_value(s.session(sid).unwrap().estimate.unwrap()).unwrap(), s.session_usage(sid).unwrap())
+}
+
+#[tokio::test]
+async fn a_run_stopped_at_its_limit_goes_on_once_there_is_room() {
+    const P: Provider = Provider::Anthropic;
+    // By tokens and by cost: each is reached in turn, with the other out of the way.
+    for by_cost in [false, true] {
+        let db = seed(38); // 40 distinct articles → 2 extraction batches
+        let m = mock(Arc::new(good_model(P))).await;
+        let run = || async { runner(&db, P, &m.base, Control::default()) };
+        let limits = |n: u64| match by_cost {
+            true => Limits { max_cost: Some(n), ..Default::default() },
+            false => Limits { max_tokens: Some(n), ..Default::default() },
+        };
+        let amount = |tokens: u64, cost: Option<u64>| if by_cost { cost.unwrap() } else { tokens };
+        let mut cfg = config(P, &[Task::Labels]);
+        cfg.parallel_requests = 1;
+        cfg.limits = limits(1);
+        let sid = session(&db, &cfg);
+        assert_eq!(stored(&db, sid).0.refused, None, "nothing has been refused yet");
+        let first = run().await.run(sid, YES).await.unwrap();
+        assert_eq!((first.final_status, m.count()), (Some(SessionStatus::Paused), 0));
+        let need = stored(&db, sid).0.refused.expect("the request that did not fit");
+
+        // Room for exactly one request.
+        let one = limits(amount(need.tokens, need.cost));
+        assert!(db.lock().unwrap().approve_limits(sid, &cfg.limits, &one).unwrap());
+        let second = run().await.run(sid, YES).await.unwrap();
+        assert_eq!((second.final_status, m.count()), (Some(SessionStatus::Paused), 1));
+        let (e, used) = stored(&db, sid);
+        let need = e.refused.expect("the second batch did not fit");
+        assert!(used.calls == 1 && !one.leave_room(&used, need));
+        // As it is, it stops again at once. The request has grown by the labels suggested first.
+        run().await.run(sid, YES).await.unwrap();
+        assert_eq!(m.count(), 1);
+        let need = stored(&db, sid).0.refused.expect("it did not fit this time either");
+        assert!(!one.leave_room(&used, need));
+
+        // What was used still counts: one less than that and the request is too much.
+        let enough = amount(used.tokens, Some(used.cost)) + amount(need.tokens, need.cost);
+        assert!(!limits(enough - 1).leave_room(&used, need) && limits(enough).leave_room(&used, need));
+        assert!(db.lock().unwrap().approve_limits(sid, &one, &limits(enough - 1)).unwrap());
+        run().await.run(sid, YES).await.unwrap();
+        assert_eq!(m.count(), 1);
+        assert!(db.lock().unwrap().approve_limits(sid, &limits(enough - 1), &limits(enough)).unwrap());
+        let last = run().await.run(sid, YES).await.unwrap();
+        assert_eq!((last.final_status, m.count()), (Some(SessionStatus::Completed), 2));
+        assert_eq!(stored(&db, sid).0.refused, None, "it went on");
+    }
+}
+
+#[tokio::test]
+async fn a_run_paused_by_the_user_did_not_reach_its_limit() {
+    let db = seed(98);
+    let sid = session(&db, &config(Provider::Gemini, &[Task::Labels]));
+    let control = Control::default();
+    let pause = control.clone();
+    let good = good_model(Provider::Gemini);
+    let m = mock(Arc::new(move |r: &Recorded, n: usize| {
+        pause.pause();
+        good(r, n)
+    }))
+    .await;
+    let r = runner(&db, Provider::Gemini, &m.base, control).run(sid, YES).await.unwrap();
+    assert_eq!(r.final_status, Some(SessionStatus::Paused));
+    assert_eq!(stored(&db, sid).0.refused, None);
+}
+
 #[tokio::test]
 async fn unknown_price_is_refused_without_acceptance() {
     let db = seed(3);

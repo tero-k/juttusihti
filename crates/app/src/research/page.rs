@@ -237,9 +237,11 @@ impl State {
             Provider::OpenaiCompatible => self.chosen_server().map(|s| s.name.as_str()),
             _ => None,
         };
-        let mut col =
-            column![style::heading("3  How?"), self.changeable(self.form.how_text(server_name), Section::How),]
-                .spacing(SPACE[2]);
+        let mut col = column![
+            style::heading("3  How?"),
+            self.changeable(self.form.how_text(server_name, self.tokens_first), Section::How),
+        ]
+        .spacing(SPACE[2]);
         if self.is_open(Section::How) {
             let groups =
                 column![self.view_model(problem), self.view_content(), self.view_limits(problem)].spacing(SPACE[3]);
@@ -484,7 +486,7 @@ impl State {
                     next = next.push(style::quiet_button(None, label, style::quiet, Some(msg)));
                 }
                 if d.can_start() {
-                    col = col.push(d.view_start(true));
+                    col = col.push(self.view_start(d));
                 }
             }
             Some(Err(e)) => col = col.push(danger(format!("This run's results could not be read: {e}"))),

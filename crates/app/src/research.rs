@@ -3,7 +3,7 @@
 //! computer. Only two messages start a run, both presses of a button that names the provider:
 //! [`Msg::Send`] for the form and [`Msg::Start`] for an earlier run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use iced::Task as Cmd;
@@ -11,6 +11,7 @@ use iced::widget::text_editor;
 use juttusihti_ai::{Control, Progress};
 use juttusihti_core::ai_defaults::{AiDefaults, PayWith};
 use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task};
+use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::Estimate;
 use juttusihti_core::pricing::{Billing, Catalog, Provider, Usage};
 use juttusihti_core::servers::{Server, ServerId};
@@ -19,6 +20,7 @@ use juttusihti_core::{ArticleId, Feed, Folder, Label};
 
 mod figures;
 mod form;
+mod limits;
 mod page;
 mod runs;
 
@@ -121,7 +123,10 @@ pub enum Msg {
     /// Opens an earlier run in the list, or closes it.
     OpenRun(i64),
     RunLoaded(i64, Result<Box<SessionDetail>, String>),
-    /// The press that starts or resumes a saved run.
+    /// A new token or cost limit typed for an earlier run that stopped at its own.
+    RunTokens(i64, String),
+    RunCost(i64, String),
+    /// The press that starts or resumes a saved run, with the limits shown for it.
     Start(i64),
     /// Handled by the app: open Check AI findings for a run, on a tab.
     OpenFindings(i64, Option<review::Tab>),
@@ -194,6 +199,8 @@ pub struct State {
     /// Counts the changes of the form; an estimate of an older one is ignored.
     generation: u64,
     ready: Option<Counted>,
+    /// Whether the last estimate would reach the token limit before the cost limit.
+    tokens_first: bool,
     /// Why the articles could not be counted.
     count_error: Option<String>,
     /// What went wrong with the last press.
@@ -207,6 +214,8 @@ pub struct State {
     all_runs: bool,
     /// The earlier run open in the list, and its details once read.
     opened: Option<(i64, Option<Result<SessionDetail, String>>)>,
+    /// New limits typed for runs that stopped at their own, by run.
+    typed_limits: BTreeMap<i64, limits::Typed>,
 }
 
 /// Reads what the page needs.
@@ -349,6 +358,7 @@ impl State {
             read: None,
             generation: 0,
             ready: None,
+            tokens_first: false,
             count_error: None,
             error: None,
             starting: None,
@@ -357,6 +367,7 @@ impl State {
             last_log: None,
             all_runs: false,
             opened: None,
+            typed_limits: BTreeMap::new(),
         }
     }
 
@@ -631,9 +642,10 @@ impl State {
     }
 
     /// Runs a saved session. Called only for a press of a button.
-    fn start(&mut self, id: i64, config: AnalysisConfig, estimate: Option<&Estimate>) -> Cmd<Msg> {
+    fn start(&mut self, id: i64, mut config: AnalysisConfig, limits: Limits, estimate: Option<&Estimate>) -> Cmd<Msg> {
         let control = Control::default();
-        let stream = run_session(self.db.shared(), self.catalog.clone(), id, &config, control.clone());
+        let stream = run_session(self.db.shared(), self.catalog.clone(), id, &config, limits, control.clone());
+        config.limits = limits;
         self.outcome = None;
         self.error = None;
         self.run = Some(ActiveRun {
@@ -714,7 +726,10 @@ impl State {
             }
             Msg::EstimateDue(g) if g == self.generation => return self.estimate(),
             Msg::Estimated(g, r) if g == self.generation => match r {
-                Ok(counted) => self.ready = Some(*counted),
+                Ok(counted) => {
+                    self.tokens_first = counted.1.reaches_token_limit_first(&counted.0.limits);
+                    self.ready = Some(*counted);
+                }
                 Err(e) => self.count_error = Some(e),
             },
             Msg::EstimateDue(_) | Msg::Estimated(..) => {}
@@ -736,7 +751,10 @@ impl State {
             Msg::Saved(r) => {
                 let Some((config, estimate)) = self.starting.take() else { return Cmd::none() };
                 match r {
-                    Ok(id) => return self.start(id, config, Some(&estimate)),
+                    Ok(id) => {
+                        let limits = config.limits;
+                        return self.start(id, config, limits, Some(&estimate));
+                    }
                     Err(e) => {
                         self.outdated();
                         self.error = Some(e);
@@ -744,10 +762,13 @@ impl State {
                     }
                 }
             }
+            Msg::RunTokens(id, s) => self.typed_limits.entry(id).or_default().tokens = Some(s),
+            Msg::RunCost(id, s) => self.typed_limits.entry(id).or_default().cost = Some(s),
             Msg::Start(id) => {
                 let Some(d) = self.detail(id).filter(|d| d.can_start() && !self.busy()) else { return Cmd::none() };
+                let Some(limits) = self.limits_to_start(d) else { return Cmd::none() };
                 let (config, estimate) = (d.config.clone(), d.estimate.clone());
-                return self.start(id, config, estimate.as_ref());
+                return self.start(id, config, limits, estimate.as_ref());
             }
             Msg::Pause => {
                 if let Some(r) = &self.run {
@@ -766,6 +787,9 @@ impl State {
             }
             Msg::Run(RunEvent::Finished(result)) => {
                 let Some(run) = self.run.take() else { return Cmd::none() };
+                if result.is_ok() {
+                    self.typed_limits.remove(&run.session);
+                }
                 // Its Resume button stands beside the text, so the text need not say where it is.
                 let text = result.map(|s| outcome_text(&s, Some(run.config.billing), ""));
                 let mut log = run.log;
@@ -1061,6 +1085,22 @@ mod tests {
         saved.sort_unstable();
         counted.sort_unstable();
         assert_eq!((saved.len(), saved), (2, counted));
+    }
+
+    #[test]
+    fn step_three_names_the_limit_that_comes_first() {
+        let db = db_with(&["One", "Two"]);
+        let mut st = ready_page(&db);
+        assert!(st.form.how_text(None, st.tokens_first).ends_with("at most $0.25"));
+        let _ = st.update(Msg::Edit(Edit::MaxTokens("100".into())));
+        deliver(&mut st);
+        assert!(st.form.how_text(None, st.tokens_first).ends_with("at most 100 tokens"));
+        // It does not jump back and forth while the next change is counted.
+        let _ = st.update(Msg::Edit(Edit::MaxTokens("200".into())));
+        assert!(st.form.how_text(None, st.tokens_first).ends_with("at most 200 tokens"));
+        let _ = st.update(Msg::Edit(Edit::MaxTokens(String::new())));
+        deliver(&mut st);
+        assert!(st.form.how_text(None, st.tokens_first).ends_with("at most $0.25"));
     }
 
     #[test]
@@ -1392,7 +1432,7 @@ mod tests {
         assert_eq!(send_label(&config, e.to_send), "Send 1 article to Rented");
         assert!(form::sends_text(&config).contains(" of each article to Rented."));
         assert!(e.warnings.iter().any(|w| w.starts_with("No price is known for m on Rented.")), "{:?}", e.warnings);
-        assert!(st.form.how_text(st.chosen_server().map(|s| s.name.as_str())).starts_with("Rented · m · "));
+        assert!(st.form.how_text(st.chosen_server().map(|s| s.name.as_str()), false).starts_with("Rented · m · "));
     }
 
     #[test]

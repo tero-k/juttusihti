@@ -27,7 +27,7 @@ use juttusihti_core::analysis::{
     AnalysisConfig, ArticleRecord, ClickbaitCheck, PROMPT_VERSION, Reuse, Scope, Task, cache_key as article_cache_key,
     clickbait_key, pair_key,
 };
-use juttusihti_core::budget::{Guard, Refusal, Reservation};
+use juttusihti_core::budget::{Guard, Refusal, Reservation, WorstCase};
 use juttusihti_core::normalize::sha256_hex;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Usage};
 use juttusihti_core::research::{NewLocation, NewSuggestion};
@@ -201,6 +201,8 @@ struct Ctx {
     /// Price of the clickbait check's model.
     check_price: Option<Price>,
     guard: Guard,
+    /// The request the limits have no room for, while that is so.
+    refused: Option<WorstCase>,
     summary: RunSummary,
 }
 
@@ -265,7 +267,10 @@ impl Runner {
         let scope = self.db(|s| s.session_scope(session, &config))?;
         let guard = Guard::new(config.limits, spent);
         self.control.reset();
-        self.db(|s| s.set_session_status(session, SessionStatus::Running, None))?;
+        self.db(|s| {
+            s.set_session_status(session, SessionStatus::Running, None)?;
+            s.set_refused_request(session, None)
+        })?;
 
         let known_cost = price.as_ref().map(|_| 0);
         let mut ctx = Ctx {
@@ -275,6 +280,7 @@ impl Runner {
             price,
             check_price,
             guard,
+            refused: None,
             // An unpriced model's cost is unknown from the start, never $0.
             summary: RunSummary { cost: known_cost, ..Default::default() },
         };
@@ -291,6 +297,12 @@ impl Runner {
         };
         if let Some(e) = &error {
             self.emit(Progress::Note(e.clone()));
+        }
+        if let Some(refused) = ctx.refused {
+            // Stored with the run, so that the app can ask for limits with room before it is resumed.
+            if let Err(e) = self.db(|s| s.set_refused_request(session, Some(refused))) {
+                tracing::warn!(session, error = %e, "could not note that the run reached its limits");
+            }
         }
         self.db(|s| s.set_session_status(session, status, error.as_deref()))?;
         ctx.summary.final_status = Some(status);
@@ -369,7 +381,10 @@ impl Runner {
             ..Default::default()
         };
         let worst_cost = ctx.price.as_ref().and_then(|p| p.cost(&worst_usage, false));
-        let reservation = ctx.guard.reserve(worst_usage.total(), worst_cost).map_err(|r| match r {
+        let reserved = ctx.guard.reserve(worst_usage.total(), worst_cost);
+        ctx.refused = matches!(reserved, Err(Refusal::Tokens { .. } | Refusal::Cost { .. }))
+            .then_some(WorstCase { tokens: worst_usage.total(), cost: worst_cost });
+        let reservation = reserved.map_err(|r| match r {
             Refusal::Paused => Stop::Paused("paused".into()),
             other => Stop::Paused(format!("stopped before the next request: {other}")),
         })?;
@@ -1251,6 +1266,7 @@ mod tests {
             reuse,
             price: None,
             check_price: None,
+            refused: None,
             summary: RunSummary::default(),
         };
         let article = ArticleRecord {

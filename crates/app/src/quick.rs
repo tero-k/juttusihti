@@ -274,7 +274,7 @@ impl State {
                     cost: crate::ai_run::starting_cost(Some(&estimate)),
                     billing: config.billing,
                 });
-                let stream = run_session(self.db.shared(), self.catalog.clone(), id, &config, control);
+                let stream = run_session(self.db.shared(), self.catalog.clone(), id, &config, config.limits, control);
                 return Cmd::run(stream, Msg::Run);
             }
             Msg::Saved(Err(e)) => {

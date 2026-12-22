@@ -76,6 +76,8 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - Switching off Reuse earlier results really sends the articles again. Before, only the estimate
   changed.
 - The estimate for linked stories no longer counts pairs that were already compared.
+- A run that stopped at its cost or token limit can go on: Earlier runs shows its limits in boxes
+  you can change, and Resume saves them with the run. Before, it stopped again at once.
 - A run cut off by closing the app can be resumed. Before, it showed as running for ever.
 - Resuming a run that stopped during a long written summary sends only the articles it had not
   finished. Before, the whole summary was made again.

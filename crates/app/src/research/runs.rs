@@ -236,7 +236,7 @@ impl State {
                 col = col.push(style::note("This run is still going, elsewhere in the app or in another window."));
             }
             if d.can_start() {
-                col = col.push(d.view_start(!self.busy()));
+                col = col.push(self.view_start(d));
             }
             if d.has_findings() {
                 let open = Msg::OpenFindings(d.id, None);

@@ -20,6 +20,21 @@ pub struct Limits {
     pub allow_unknown_cost: bool,
 }
 
+impl Limits {
+    /// Whether a request still fits when `used` is spent, by the same rule that stops a run.
+    pub fn leave_room(&self, used: &Totals, next: WorstCase) -> bool {
+        Guard::new(*self, used.clone()).reserve(next.tokens, next.cost).is_ok()
+    }
+}
+
+/// The most a request can use: its prompt and the longest reply it allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorstCase {
+    pub tokens: u64,
+    /// `None` if unpriced.
+    pub cost: Option<Micros>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("token budget would be exceeded ({needed} needed, {remaining} remaining)")]
@@ -205,6 +220,16 @@ mod tests {
         let r = g.reserve(100, Some(100)).unwrap();
         g.release(r);
         assert_eq!(g.spent().calls, 1);
+    }
+
+    #[test]
+    fn room_is_what_the_guard_allows() {
+        let used = Totals { tokens: 900, cost: 400, cost_unknown: false, calls: 2 };
+        let next = WorstCase { tokens: 100, cost: Some(100) };
+        assert!(limits(1_000, 500).leave_room(&used, next));
+        assert!(!limits(999, 500).leave_room(&used, next));
+        assert!(!limits(1_000, 499).leave_room(&used, next));
+        assert!(Limits::default().leave_room(&used, next), "no limits");
     }
 
     #[test]

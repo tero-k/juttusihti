@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use juttusihti_ai::{Approval, Control, Progress, RunSummary};
 use juttusihti_core::SessionStatus;
 use juttusihti_core::analysis::{AnalysisConfig, Task};
+use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::Estimate;
 use juttusihti_core::places::KEY_PLACE_LOOKUPS;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd};
@@ -38,18 +39,33 @@ fn lock_run(shared: &Mutex<Store>, session: i64) -> Result<Option<RunLock>, Stri
     }
 }
 
+/// Shown when the run is no longer what the user saw when they pressed the button.
+const CHANGED_ELSEWHERE: &str = "This run has changed since it was shown here, so nothing was sent.";
+
+/// Saves the limits the run was approved with. The run's lock is held, so no other window runs it.
+fn approve_limits(shared: &Mutex<Store>, id: i64, shown: &Limits, new: &Limits) -> Result<(), String> {
+    let store = shared.lock().map_err(|_| "database lock poisoned".to_string())?;
+    match store.approve_limits(id, shown, new) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CHANGED_ELSEWHERE.into()),
+        Err(e) => Err(format!("The limits could not be saved, so nothing was sent: {e}")),
+    }
+}
+
 /// Runs an approved session with the stored credentials for its billing
 /// (and the OpenAI API key for a clickbait check paid with API credit),
-/// streaming progress. The caller has already obtained the user's consent.
+/// streaming progress. The caller has already obtained the user's consent, for `config` with
+/// `limits`; those are saved with the run first if they are new.
 pub fn run_session(
     shared: std::sync::Arc<std::sync::Mutex<juttusihti_core::store::Store>>,
     catalog: Catalog,
     id: i64,
     config: &AnalysisConfig,
+    limits: Limits,
     control: Control,
 ) -> impl iced::futures::Stream<Item = RunEvent> + use<> {
     let clients = clients(config, shared.clone());
-    run_with(shared, catalog, id, config, control, clients)
+    run_with(shared, catalog, id, config, limits, control, clients)
 }
 
 /// The run's client, and one for a clickbait check paid with API credit.
@@ -80,11 +96,13 @@ fn run_with<C: Future<Output = Result<Clients, String>>>(
     catalog: Catalog,
     id: i64,
     config: &AnalysisConfig,
+    limits: Limits,
     control: Control,
     clients: C,
 ) -> impl iced::futures::Stream<Item = RunEvent> + use<C> {
     let model = model_to_send(&config.model);
     let entities = config.tasks.contains(&Task::Entities);
+    let shown = config.limits;
     iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<RunEvent>| {
         use iced::futures::SinkExt;
         let lock = match model.and_then(|_| lock_run(&shared, id)) {
@@ -94,7 +112,12 @@ fn run_with<C: Future<Output = Result<Clients, String>>>(
                 return;
             }
         };
-        let (client, check_client) = match clients.await {
+        let clients = match clients.await {
+            // Last of all, so that limits are never raised for a run that then does not start.
+            Ok(c) => approve_limits(&shared, id, &shown, &limits).map(|()| c),
+            Err(e) => Err(e),
+        };
+        let (client, check_client) = match clients {
             Ok(c) => c,
             Err(e) => {
                 drop(lock);
@@ -466,7 +489,8 @@ mod tests {
         let id = store.create_session(&serde_json::to_value(&config).unwrap(), &[]).unwrap();
         let shared = Arc::new(Mutex::new(store));
         let run = || async {
-            let stream = run_session(shared.clone(), Catalog::builtin(), id, &config, Control::default());
+            let stream =
+                run_session(shared.clone(), Catalog::builtin(), id, &config, config.limits, Control::default());
             let events: Vec<RunEvent> = stream.collect().await;
             match &events[..] {
                 [RunEvent::Finished(Err(e))] => e.clone(),
@@ -564,8 +588,15 @@ mod tests {
             let policy = juttusihti_ai::RetryPolicy::for_provider(endpoint.provider);
             let client = juttusihti_ai::Client::new(endpoint, policy).unwrap();
             let clients = async move { Ok((client, None)) };
-            let mut stream =
-                Box::pin(run_with(shared.clone(), Catalog::builtin(), id, &config, Control::default(), clients));
+            let mut stream = Box::pin(run_with(
+                shared.clone(),
+                Catalog::builtin(),
+                id,
+                &config,
+                config.limits,
+                Control::default(),
+                clients,
+            ));
             loop {
                 tokio::select! {
                     r = &mut is_asked => break r.unwrap(),
@@ -606,6 +637,70 @@ mod tests {
             let session = shared.lock().unwrap().session(id).unwrap();
             assert_eq!(session.status, SessionStatus::Completed, "{:?}", session.error);
         }
+    }
+
+    #[tokio::test]
+    async fn new_limits_are_saved_only_for_a_run_that_starts() {
+        use iced::futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("juttusihti.db");
+        let mut store = Store::open(&path).unwrap();
+        let d = juttusihti_core::ai_defaults::AiDefaults::default();
+        let config = d.quick_config(SearchQuery::default(), "All", &[Task::Labels].into_iter().collect()).unwrap();
+        let estimate = juttusihti_core::estimate::estimate(
+            &config,
+            &store.analysis_scope(&config).unwrap(),
+            0,
+            &Catalog::builtin(),
+            "2026-12-19".parse().unwrap(),
+        );
+        let id = store.save_estimated_session(&config, &[], &estimate).unwrap();
+        store.set_session_status(id, SessionStatus::Running, None).unwrap();
+        store.set_session_status(id, SessionStatus::Paused, None).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let saved = || {
+            let rec = shared.lock().unwrap().session(id).unwrap();
+            let limits = serde_json::from_value::<AnalysisConfig>(rec.config).unwrap().limits;
+            (limits, rec.status)
+        };
+        let more = Limits { max_tokens: Some(9_000_000), max_cost: None, ..config.limits };
+        let before = (config.limits, SessionStatus::Paused);
+        // No server listens there, and with no articles nothing is asked of it.
+        let client = || {
+            let endpoint = juttusihti_ai::Endpoint::server("http://127.0.0.1:9".into(), None, true);
+            let policy = juttusihti_ai::RetryPolicy::for_provider(endpoint.provider);
+            Ok((juttusihti_ai::Client::new(endpoint, policy).unwrap(), None))
+        };
+        let end = async |config: &AnalysisConfig, clients: Result<Clients, String>| {
+            let clients = async move { clients };
+            let run = run_with(shared.clone(), Catalog::builtin(), id, config, more, Control::default(), clients);
+            match run.collect::<Vec<_>>().await.pop() {
+                Some(RunEvent::Finished(r)) => r,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(end(&config, Err("no key".into())).await.unwrap_err(), "no key");
+        assert_eq!(saved(), before);
+        {
+            let _elsewhere = run_lock::hold(Some(&path), id).unwrap();
+            assert_eq!(end(&config, client()).await.unwrap_err(), RUNS_ELSEWHERE);
+            assert_eq!(saved(), before);
+        }
+        // The user saw other limits than the run has.
+        let stale = AnalysisConfig { limits: Limits { max_tokens: Some(5), ..config.limits }, ..config.clone() };
+        assert_eq!(end(&stale, client()).await.unwrap_err(), CHANGED_ELSEWHERE);
+        assert_eq!(saved(), before);
+        // A save that fails says why and starts nothing.
+        let sql = |sql: &str| shared.lock().unwrap().conn().execute_batch(sql).unwrap();
+        sql("CREATE TRIGGER full BEFORE UPDATE OF config_json ON analysis_sessions
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+        let why = end(&config, client()).await.unwrap_err();
+        assert!(why.starts_with("The limits could not be saved") && why.contains("disk full"), "{why}");
+        assert_eq!(saved(), before);
+        sql("DROP TRIGGER full");
+        // The billing of the stand-in client does not match, but by then the limits are saved.
+        let _ = end(&config, client()).await;
+        assert_eq!(saved().0, more);
     }
 
     #[test]

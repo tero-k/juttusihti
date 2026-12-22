@@ -457,8 +457,8 @@ included until you press **Change** and tick folders, feeds or labels. **Only ar
 narrows the choice to articles with certain words; it works like the [search bar](#searching).
 
 **3 How?** One line shows the provider, the model, what is sent of each article and the most the
-run may cost. It starts from your choices on **AI setup**, so you can often leave it as it is.
-**Change** opens the settings:
+run may cost, or its token limit when the run would reach that first. It starts from your choices on
+**AI setup**, so you can often leave it as it is. **Change** opens the settings:
 
 - the provider, the model and, with OpenAI, the way to pay;
 - what is sent of each article: the headline, the headline and description, or the archived text;
@@ -505,9 +505,10 @@ parts of a written summary and of an answer to your question. A run you cancelle
 Requests that were on their way when the app was closed are not counted, so a run resumed after
 that can go over its limits by what they cost.
 
-What a run has already used still counts towards its own limits, so one that reached its cost or
-token limit soon stops again. To go further, raise the limit in step 3 and send a new run. It can
-reuse earlier results, but a written summary and an answer to your question are made from the start.
+What a run has already used still counts towards its own limits. A run that stopped at its token or
+cost limit shows both there, in boxes you can change, and says how much it needs at least.
+**Resume with &lt;provider&gt;** works once the limits leave room, and saves them with the run. The app
+never raises a limit by itself.
 
 ## Check AI findings
 

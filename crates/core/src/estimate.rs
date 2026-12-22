@@ -12,6 +12,7 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{AnalysisConfig, Depth, Scope, Task};
+use crate::budget::{Limits, WorstCase};
 use crate::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 
 /// Local token approximation for one text. Calibrated loosely: ASCII text
@@ -131,6 +132,10 @@ pub struct Estimate {
     pub price_known: bool,
     pub price_source: Option<String>,
     pub warnings: Vec<String>,
+    /// Written by the run itself: the request that did not fit within its
+    /// limits, if that is what stopped it last.
+    #[serde(default)]
+    pub refused: Option<WorstCase>,
 }
 
 impl Estimate {
@@ -139,6 +144,19 @@ impl Estimate {
     }
     pub fn conservative(&self) -> &ScenarioTotals {
         &self.scenarios[&Scenario::Conservative]
+    }
+
+    /// Whether the run would reach its token limit, and before its cost limit.
+    /// Judged by the conservative scenario, as the warnings are.
+    pub fn reaches_token_limit_first(&self, limits: &Limits) -> bool {
+        let c = self.conservative();
+        let tokens = u128::from(c.usage.total());
+        let Some(max_tokens) = limits.max_tokens.map(u128::from).filter(|max| tokens > *max) else { return false };
+        match (limits.max_cost, c.cost) {
+            // The larger share of its limit runs out first.
+            (Some(max_cost), Some(cost)) => tokens * u128::from(max_cost) > u128::from(cost) * max_tokens,
+            _ => true,
+        }
     }
 }
 
@@ -531,6 +549,7 @@ pub fn estimate(
             if p.manual { format!("manual price{verified}") } else { format!("{}{verified}", p.source) }
         }),
         warnings,
+        refused: None,
     }
 }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use juttusihti_core::analysis::{
     AnalysisConfig, ClickbaitCheck, Depth, Scope, Task, cache_key, clickbait_key, pair_key,
 };
-use juttusihti_core::budget::Limits;
+use juttusihti_core::budget::{Limits, WorstCase};
 use juttusihti_core::estimate::{Scenario, Stage, approx_tokens, estimate};
 use juttusihti_core::pricing::{Billing, Catalog, Provider};
 use juttusihti_core::search::SearchQuery;
@@ -756,6 +756,80 @@ fn summary_parts_are_kept_apart_from_answer_parts() {
     // One that could not be looked up is not a missing one.
     s.conn().execute_batch("ALTER TABLE ai_result_cache RENAME TO unreadable").unwrap();
     assert!(s.summary_part(first, &ids[..2]).is_err() && s.answer_part(first, &ids[..2]).is_err());
+}
+
+#[test]
+fn limits_are_saved_only_for_the_run_that_was_shown() {
+    let mut s = seeded();
+    let cfg = config(&[Task::Labels]);
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let e = estimate(&cfg, &scope, 0, &Catalog::builtin(), today());
+    let id = s.save_estimated_session(&cfg, &scope.selected_ids, &e).unwrap();
+    s.conn()
+        .execute("UPDATE analysis_sessions SET config_json = json_set(config_json, '$.from_the_future', 1)", [])
+        .unwrap();
+    let saved = |s: &Store| serde_json::from_value::<AnalysisConfig>(s.session(id).unwrap().config).unwrap();
+    let more = Limits { max_tokens: None, max_cost: Some(5_000_000), ..cfg.limits };
+    let all = [SessionStatus::Running, SessionStatus::Paused];
+    s.set_session_status(id, all[0], None).unwrap();
+    assert!(!s.approve_limits(id, &cfg.limits, &more).unwrap(), "it is going in another window");
+    assert_eq!(saved(&s), cfg);
+    s.set_session_status(id, all[1], None).unwrap();
+    assert!(s.approve_limits(id, &cfg.limits, &cfg.limits).unwrap(), "the same limits, for any resume");
+    assert_eq!(saved(&s), cfg);
+    assert!(s.approve_limits(id, &cfg.limits, &more).unwrap());
+    assert_eq!(saved(&s), AnalysisConfig { limits: more, ..cfg.clone() }, "nothing but the limits changed");
+    assert_eq!(s.session(id).unwrap().config["from_the_future"], 1);
+    let most = Limits { max_cost: None, ..more };
+    assert!(!s.approve_limits(id, &cfg.limits, &most).unwrap(), "another window has changed them since");
+    assert!(s.approve_limits(id, &more, &most).unwrap() && s.approve_limits(id, &most, &more).unwrap());
+    s.set_session_status(id, SessionStatus::Running, None).unwrap();
+    s.set_session_status(id, SessionStatus::Completed, None).unwrap();
+    assert!(!s.approve_limits(id, &more, &most).unwrap(), "it is done");
+    assert_eq!(saved(&s).limits, more);
+}
+
+#[test]
+fn a_refused_request_is_kept_with_the_estimate() {
+    let mut s = seeded();
+    let cfg = config(&[Task::Labels]);
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let e = estimate(&cfg, &scope, 0, &Catalog::builtin(), today());
+    let id = s.save_estimated_session(&cfg, &scope.selected_ids, &e).unwrap();
+    let read = |s: &Store| -> juttusihti_core::estimate::Estimate {
+        serde_json::from_value(s.session(id).unwrap().estimate.unwrap()).unwrap()
+    };
+    let refused = Some(WorstCase { tokens: 7_000, cost: None });
+    s.set_refused_request(id, refused).unwrap();
+    assert_eq!(read(&s), juttusihti_core::estimate::Estimate { refused, ..e.clone() });
+    s.set_refused_request(id, None).unwrap();
+    assert_eq!(read(&s), e);
+    let mut old = serde_json::to_value(&e).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("refused").is_some());
+    assert_eq!(serde_json::from_value::<juttusihti_core::estimate::Estimate>(old).unwrap(), e);
+}
+
+#[test]
+fn the_token_limit_comes_first_only_when_it_would_be_reached_first() {
+    let s = ninety();
+    let cfg = config(&[Task::Labels]);
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let e = estimate(&cfg, &scope, 0, &Catalog::builtin(), today());
+    let (tokens, cost) = (e.conservative().usage.total(), e.conservative().cost.unwrap());
+    let first =
+        |max_tokens, max_cost| e.reaches_token_limit_first(&Limits { max_tokens, max_cost, ..Default::default() });
+    assert!(first(Some(tokens / 2), Some(cost)));
+    assert!(first(Some(tokens / 2), None));
+    assert!(first(Some(tokens / 4), Some(cost / 2)));
+    assert!(!first(Some(tokens / 2), Some(cost / 4)), "the cost limit stops it sooner");
+    assert!(!first(Some(tokens), Some(cost)), "neither is reached");
+    assert!(!first(Some(tokens), Some(cost / 2)));
+    assert!(!first(None, None));
+    // Without a price only the token limit can stop it.
+    let cfg = AnalysisConfig { model: "unpriced".into(), ..cfg };
+    let e = estimate(&cfg, &scope, 0, &Catalog::builtin(), today());
+    let limits = Limits { max_tokens: Some(1_000), max_cost: Some(1), ..Default::default() };
+    assert!(e.reaches_token_limit_first(&limits));
 }
 
 #[test]

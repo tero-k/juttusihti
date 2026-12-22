@@ -835,6 +835,44 @@ impl Store {
         Ok(id)
     }
 
+    /// Saves the limits approved with the press that starts or resumes a run.
+    /// `shown` are the limits the user saw. False, and nothing is changed, if
+    /// the run has others by now or cannot start: another window has run it.
+    pub fn approve_limits(&self, session: i64, shown: &budget::Limits, new: &budget::Limits) -> Result<bool> {
+        let status = self.session(session)?.status;
+        let stored: String =
+            self.conn()
+                .query_row("SELECT config_json FROM analysis_sessions WHERE id = ?1", [session], |r| r.get(0))?;
+        let config: AnalysisConfig = serde_json::from_str(&stored)?;
+        if config.limits != *shown || !status.can_become(crate::SessionStatus::Running) {
+            return Ok(false);
+        }
+        if new == shown {
+            return Ok(true);
+        }
+        // Only the limits: what this version does not know in the rest stays.
+        let mut changed: serde_json::Value = serde_json::from_str(&stored)?;
+        changed["limits"] = serde_json::to_value(new)?;
+        // Checked again in the same statement, as another window may be quicker.
+        let saved = self.conn().execute(
+            "UPDATE analysis_sessions SET config_json = ?2
+             WHERE id = ?1 AND status = ?3 AND config_json = ?4",
+            rusqlite::params![session, serde_json::to_string(&changed)?, status.as_str(), stored],
+        )?;
+        Ok(saved == 1)
+    }
+
+    /// Notes in a run's estimate which request did not fit within its limits,
+    /// or none once it goes on.
+    pub fn set_refused_request(&self, session: i64, refused: Option<budget::WorstCase>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE analysis_sessions SET estimate_json = json_set(estimate_json, '$.refused', json(?2))
+             WHERE id = ?1 AND json_valid(estimate_json)",
+            rusqlite::params![session, serde_json::to_string(&refused)?],
+        )?;
+        Ok(())
+    }
+
     /// Recent sessions, newest first.
     pub fn recent_sessions(&self, limit: u32) -> Result<Vec<SessionSummary>> {
         let mut stmt = self.conn().prepare(
