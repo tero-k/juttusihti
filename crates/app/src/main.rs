@@ -17,7 +17,6 @@ mod fact_check;
 mod feeds_menu;
 mod format;
 mod full_article;
-mod graph_view;
 mod help;
 mod icons;
 mod labels;
@@ -38,8 +37,8 @@ mod secrets;
 mod servers_setup;
 mod settings;
 mod startup;
-#[allow(dead_code)] // Until the page uses it, in the next commit.
 mod story_row;
+mod story_view;
 mod style;
 mod timeline_grid;
 mod timeline_panel;

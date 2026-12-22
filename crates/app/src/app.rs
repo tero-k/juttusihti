@@ -99,7 +99,7 @@ pub enum Screen {
     Labels,
     Organise,
     Review,
-    Graph,
+    Stories,
     Timeline,
     Map,
     Providers,
@@ -490,7 +490,7 @@ pub enum Message {
     Labels(crate::labels::Msg),
     Organise(crate::organise::Msg),
     Review(crate::review::Msg),
-    Graph(crate::graph_view::Msg),
+    Stories(crate::story_view::Msg),
     Timeline(crate::timeline_view::Msg),
     Map(crate::map_view::Msg),
     MapArticle,
@@ -626,7 +626,7 @@ pub struct App {
     labels: crate::labels::State,
     organise: crate::organise::State,
     review: crate::review::State,
-    graph: crate::graph_view::State,
+    stories: crate::story_view::State,
     timeline: crate::timeline_view::State,
     map: crate::map_view::State,
     hide_dismissed: bool,
@@ -654,7 +654,7 @@ impl App {
             organise: crate::organise::State::new(db.clone()),
             categories: category_sidebar::State::new(db.clone()),
             review: crate::review::State::new(db.clone()),
-            graph: crate::graph_view::State::new(db.clone()),
+            stories: crate::story_view::State::new(db.clone()),
             timeline: crate::timeline_view::State::new(db.clone()),
             map: crate::map_view::State::new(
                 db.clone(),
@@ -1504,7 +1504,7 @@ impl App {
                     Screen::Labels => self.labels.load().map(Message::Labels),
                     Screen::Organise => self.organise.load().map(Message::Organise),
                     Screen::Review => self.review.load().map(Message::Review),
-                    Screen::Graph => self.graph.load().map(Message::Graph),
+                    Screen::Stories => self.stories.load().map(Message::Stories),
                     Screen::Timeline => self.timeline.show().map(Message::Timeline),
                     Screen::Map => self.map.load().map(Message::Map),
                     Screen::Providers => self.providers.open().map(Message::Providers),
@@ -1542,13 +1542,16 @@ impl App {
             }
             Message::Review(crate::review::Msg::OpenScreen(screen)) => self.update(Message::ShowScreen(screen)),
             Message::Review(msg) => self.review.update(msg).map(Message::Review),
-            Message::Graph(crate::graph_view::Msg::OpenArticle(id))
+            Message::Stories(crate::story_view::Msg::OpenArticle(id))
             | Message::Timeline(crate::timeline_view::Msg::OpenArticle(id))
             | Message::Map(crate::map_view::Msg::OpenArticle(id)) => {
                 self.screen = Screen::Reader;
                 self.update(Message::Open(id))
             }
-            Message::Graph(msg) => self.graph.update(msg).map(Message::Graph),
+            Message::Stories(crate::story_view::Msg::OpenAnalysis) => {
+                self.update(Message::ShowScreen(Screen::Research))
+            }
+            Message::Stories(msg) => self.stories.update(msg).map(Message::Stories),
             Message::Timeline(crate::timeline_view::Msg::OpenOrganise) => {
                 self.update(Message::ShowScreen(Screen::Organise))
             }
@@ -1566,9 +1569,9 @@ impl App {
             Message::Map(msg) => self.map.update(msg).map(Message::Map),
             Message::MapArticle => {
                 let Some(p) = &self.preview else { return Task::none() };
-                let (id, title) = (p.article.id, p.article.title.clone());
-                self.screen = Screen::Graph;
-                self.graph.focus_article(id, &title).map(Message::Graph)
+                let id = p.article.id;
+                self.screen = Screen::Stories;
+                self.stories.focus_article(id).map(Message::Stories)
             }
             Message::ToggleAiHeadlines => {
                 self.ai_headlines = !self.ai_headlines;
@@ -2002,7 +2005,7 @@ impl App {
             Screen::Labels => self.labels.view().map(Message::Labels),
             Screen::Organise => self.organise.view().map(Message::Organise),
             Screen::Review => self.review.view().map(Message::Review),
-            Screen::Graph => self.graph.view().map(Message::Graph),
+            Screen::Stories => self.stories.view().map(Message::Stories),
             Screen::Timeline => self.timeline.view().map(Message::Timeline),
             Screen::Map => self.map.view().map(Message::Map),
             Screen::Providers => self.providers.view().map(Message::Providers),
@@ -3134,6 +3137,17 @@ mod tests {
         assert_eq!(app.fixed_list.as_ref().unwrap().chip(), "Politics · 19.12.");
         assert_eq!(app.quick_label(), "All feeds from “Politics · 19.12.”");
         let _ = app.view();
+    }
+
+    #[test]
+    fn the_relationship_map_opens_articles_and_the_analysis() {
+        let (mut app, _) = app_with_feed();
+        let _ = app.update(Message::ShowScreen(Screen::Stories));
+        assert_eq!(app.screen, Screen::Stories);
+        let _ = app.update(Message::Stories(crate::story_view::Msg::OpenArticle(1)));
+        assert_eq!(app.screen, Screen::Reader);
+        let _ = app.update(Message::Stories(crate::story_view::Msg::OpenAnalysis));
+        assert_eq!(app.screen, Screen::Research);
     }
 
     #[test]

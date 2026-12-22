@@ -2,9 +2,18 @@
 
 use std::ops::Range;
 
-use iced::Size;
+use iced::widget::canvas::{self, LineDash, Path, Stroke};
+use iced::widget::{Space, button, canvas as canvas_widget, column, container, row, text, tooltip};
+use iced::{Border, Center, Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse};
+use juttusihti_core::stories::{Card, StoryLink};
+use juttusihti_core::{ArticleId, FeedId, Status};
 
-use crate::style::SPACE;
+use crate::feeds_menu::shorten;
+use crate::format;
+use crate::review::kind_label;
+use crate::story_view::{Msg, Row};
+use crate::style::{self, SIZE_SMALL, SPACE};
+use crate::timeline_view::article_count;
 
 /// Every part has a fixed height, so that a row's place on the page is known without drawing it.
 pub const CARD: Size = Size::new(236.0, 92.0);
@@ -17,8 +26,13 @@ const HEADING: f32 = 30.0;
 pub const TEXT_LINE: f32 = 26.0;
 /// Why two articles are linked.
 pub const REASON: f32 = 140.0;
-/// Above and below a row's content, and the rule between rows.
-const EDGES: f32 = 2.0 * SPACE[2] + 1.0;
+/// Between two rows.
+pub const RULE: f32 = 1.0;
+/// Above and below a row's content.
+const EDGES: f32 = 2.0 * SPACE[2] + RULE;
+/// As many characters as fill three lines of a card.
+const CARD_TITLE: usize = 84;
+const LINE_TITLE: usize = 90;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
@@ -76,6 +90,200 @@ pub fn visible(heights: &[f32], top: f32, view: f32) -> Range<usize> {
         y += h;
     }
     start.saturating_sub(1)..(end + 1).min(heights.len())
+}
+
+/// The line between two cards.
+struct Line {
+    /// None when the cards are not linked, only next to each other in time.
+    status: Option<Status>,
+}
+
+impl canvas::Program<Msg> for Line {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let y = bounds.height / 2.0;
+        let path = Path::line(Point::new(SPACE[0], y), Point::new(bounds.width - SPACE[0], y));
+        let (color, width) = match self.status {
+            Some(_) => (style::data_colors(theme).sage, 2.0),
+            None => (style::tokens(theme).faint, 1.0),
+        };
+        let line_dash = match self.status {
+            Some(s) if s != Status::Confirmed => LineDash { segments: &[6.0, 4.0], offset: 0 },
+            _ => LineDash::default(),
+        };
+        frame.stroke(&path, Stroke { line_dash, ..Stroke::default().with_color(color).with_width(width) });
+        vec![frame.into_geometry()]
+    }
+}
+
+/// How two neighbouring cards are linked, and how much later the second one came.
+fn view_line<'a>(link: Option<&StoryLink>, later: Option<String>) -> Element<'a, Msg> {
+    let kind = link.map_or("", |l| kind_label(l.kind));
+    let line = canvas_widget(Line { status: link.map(|l| l.status) }).width(Fill).height(8.0);
+    let content = column![style::note(kind), line, style::note(later.unwrap_or_default())].align_x(Center);
+    container(content).width(LINE_WIDTH).height(CARD.height).align_y(Center).into()
+}
+
+/// The colour of a source: its place among the row's sources.
+fn source_color(theme: &Theme, source: usize) -> Color {
+    let c = style::data_colors(theme);
+    [c.amber, c.slate, c.sage, c.clay][source % 4]
+}
+
+fn card_button(marked: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let t = style::tokens(theme);
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(if hovered || marked { t.selection } else { t.pane }.into()),
+            text_color: t.text,
+            border: Border { color: if marked { t.accent } else { t.line }, width: 1.0, radius: 6.0.into() },
+            ..button::Style::default()
+        }
+    }
+}
+
+fn plain(title: &str) -> String {
+    let title = title.replace('\u{ad}', "");
+    if title.trim().is_empty() { "Untitled".into() } else { title }
+}
+
+fn view_card<'a>(r: &'a Row, card: &Card, sources: &[FeedId], marked: Option<ArticleId>) -> Element<'a, Msg> {
+    let first = &r.story.articles[card[0]];
+    let time = format::day_time(first.at);
+    let time = if first.dated { time } else { format!("fetched {time}") };
+    let color = sources.iter().position(|f| *f == first.feed).unwrap_or(0);
+    let (from, press) = if card.len() > 1 {
+        let mut feeds: Vec<FeedId> = card.iter().map(|i| r.story.articles[*i].feed).collect();
+        feeds.sort_unstable();
+        feeds.dedup();
+        (format!("{} sources", feeds.len()), Msg::Toggle(r.key()))
+    } else {
+        (first.feed_title.clone(), Msg::OpenArticle(first.id))
+    };
+    let title = plain(&first.title);
+    let content = column![
+        style::note(shorten(&format!("{time} · {from}"), 34)),
+        text(shorten(&title, CARD_TITLE)).size(SIZE_SMALL).height(Fill),
+    ]
+    .spacing(SPACE[0]);
+    let edge = container(Space::new().width(3.0).height(Fill))
+        .style(move |theme: &Theme| container::Style::default().background(source_color(theme, color)));
+    let is_marked = card.iter().any(|i| Some(r.story.articles[*i].id) == marked);
+    let card = button(row![edge, content].spacing(SPACE[1]))
+        .padding(SPACE[1])
+        .width(CARD.width)
+        .height(CARD.height)
+        .clip(true)
+        .style(card_button(is_marked))
+        .on_press(press);
+    let tip = container(text(format!("{title}\n{}", first.feed_title)).size(SIZE_SMALL))
+        .padding([SPACE[1], SPACE[2]])
+        .max_width(380.0)
+        .style(style::popover);
+    tooltip(card, tip, tooltip::Position::Bottom).gap(SPACE[0]).into()
+}
+
+fn view_more<'a>(r: &Row, cards: &[Card]) -> Element<'a, Msg> {
+    let hidden: usize = cards.iter().map(Vec::len).sum();
+    let label = container(text(format!("+ {hidden} more")).size(SIZE_SMALL)).center(Fill);
+    button(label).width(CARD.width).height(CARD.height).style(style::quiet).on_press(Msg::Toggle(r.key())).into()
+}
+
+fn text_line<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
+    container(content).height(TEXT_LINE).align_y(Center).clip(true).into()
+}
+
+fn link_button<'a>(label: String, msg: Msg) -> Element<'a, Msg> {
+    button(text(label).size(SIZE_SMALL)).padding([2.0, SPACE[0]]).style(style::row).on_press(msg).into()
+}
+
+/// A story: its name, its cards with lines between them, and where its other links lead.
+/// [`height`] knows how tall this is; keep the two in step.
+pub fn view_row(r: &Row, width: f32, open: bool, marked: Option<ArticleId>) -> Element<'_, Msg> {
+    let story = &r.story;
+    let fit = fit(width);
+    let last = story.articles.last().map_or(0, |a| a.at);
+    let about =
+        format!("{} · {}", article_count(story.articles.len() as u64), format::date_range(story.articles[0].at, last));
+    let toggle = r.can_open(fit).then(|| {
+        style::quiet_button(None, if open { "Show less" } else { "Show all" }, style::quiet, Some(Msg::Toggle(r.key())))
+    });
+    let heading = row![style::heading(shorten(&plain(&story.name), LINE_TITLE)), style::note(about)]
+        .push(toggle)
+        .spacing(SPACE[2])
+        .align_y(Center);
+
+    let apart: Vec<Card> = if open { (0..story.articles.len()).map(|i| vec![i]).collect() } else { Vec::new() };
+    let cards = if open { &apart } else { &r.cards };
+    let slots = if open { (0..cards.len()).map(Slot::Card).collect() } else { fold(cards.len(), fit) };
+    let mut sources: Vec<FeedId> = Vec::new();
+    for a in &story.articles {
+        if !sources.contains(&a.feed) {
+            sources.push(a.feed);
+        }
+    }
+    let mut lines = column![].spacing(CARD_GAP);
+    for (n, chunk) in slots.chunks(fit).enumerate() {
+        let mut line = row![];
+        for (i, slot) in chunk.iter().enumerate() {
+            line = line.push(match slot {
+                Slot::Card(c) => view_card(r, &cards[*c], &sources, marked),
+                Slot::More(hidden) => view_more(r, &cards[1..=*hidden]),
+            });
+            line = match (slot, slots.get(n * fit + i + 1)) {
+                (_, None) => line,
+                (Slot::Card(a), Some(Slot::Card(b))) => {
+                    let (a, b) = (&cards[*a], &cards[*b]);
+                    let later = format::later(story.articles[b[0]].at - story.articles[a[0]].at);
+                    line.push(view_line(story.links_between(a, b).first().copied(), Some(later)))
+                }
+                _ => line.push(view_line(None, None)),
+            };
+        }
+        lines = lines.push(line);
+    }
+
+    let mut col = column![container(heading).height(HEADING), lines];
+    let (shown, more) = r.related_shown(open);
+    for line in &story.related[..shown] {
+        let kind = kind_label(line.links[0].kind);
+        let (label, msg) = match &line.story {
+            Some((name, n)) => {
+                let name = shorten(&plain(name), LINE_TITLE);
+                (format!("{kind}: {name} · {} ›", article_count(*n as u64)), Msg::GoTo(line.other.id))
+            }
+            None => {
+                let title = shorten(&plain(&line.other.title), LINE_TITLE);
+                (format!("{kind}: {title} · {}", line.other.feed_title), Msg::OpenArticle(line.other.id))
+            }
+        };
+        col = col.push(text_line(link_button(label, msg)));
+    }
+    if more > 0 {
+        col = col.push(text_line(link_button(format!("+ {more} more"), Msg::Toggle(r.key()))));
+    }
+    if open {
+        for i in &r.others {
+            let l = &story.links[*i];
+            let title = |id| {
+                let a = story.articles.iter().find(|a| a.id == id);
+                shorten(&plain(a.map_or("", |a| &a.title)), LINE_TITLE / 2)
+            };
+            let label = format!("{}: {} — {}", kind_label(l.kind), title(l.a), title(l.b));
+            col = col.push(text_line(style::note(label)));
+        }
+    }
+    col.into()
 }
 
 #[cfg(test)]

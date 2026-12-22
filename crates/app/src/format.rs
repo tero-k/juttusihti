@@ -51,8 +51,27 @@ pub fn period_dates(p: &Period) -> String {
     format!("{} – {}", day(p.days[0]), day(end.yesterday().unwrap_or(end)))
 }
 
+/// "16.11.", with the year when it is not this one.
+fn day(d: &ZonedDateTime) -> String {
+    let format = if d.year() == ZonedDateTime::now().year() { "%-d.%-m." } else { "%-d.%-m.%Y" };
+    d.strftime(format).to_string()
+}
+
+/// "16.11. 18:32", with the year when it is not this one.
+pub fn day_time(ts: i64) -> String {
+    local(ts).map(|d| format!("{} {}", day(&d), d.strftime("%H:%M"))).unwrap_or_default()
+}
+
+/// "16.11.–21.12.", or one date when both are the same day.
+pub fn date_range(first: i64, last: i64) -> String {
+    match (local(first), local(last)) {
+        (Some(a), Some(b)) if a.date() != b.date() => format!("{}–{}", day(&a), day(&b)),
+        (Some(a), _) => day(&a),
+        _ => String::new(),
+    }
+}
+
 /// How long after an article the next one came: "19 h later".
-#[allow(dead_code)] // Until the page uses it, in the next commit.
 pub fn later(secs: i64) -> String {
     const HOUR: i64 = 3_600;
     match secs {
@@ -90,6 +109,16 @@ pub fn snippet_segments(snippet: &str) -> Vec<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_say_the_year_only_when_it_differs() {
+        let now = ZonedDateTime::now().timestamp().as_second();
+        let this_year = date_range(now, now);
+        assert!(this_year.ends_with('.') && !this_year.contains('–'), "{this_year}");
+        assert!(day_time(now).starts_with(&format!("{this_year} ")));
+        // 1.6.2020 and 3.6.2020, at noon UTC.
+        assert_eq!(date_range(1_591_012_800, 1_591_185_600), "1.6.2020–3.6.2020");
+    }
 
     #[test]
     fn how_much_later() {

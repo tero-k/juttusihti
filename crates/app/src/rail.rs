@@ -37,7 +37,7 @@ pub fn view<'a>(place: Place, screen: Screen) -> Element<'a, Message> {
         tool(Icon::Review, "Check AI findings", Screen::Review),
         tool(Icon::Timeline, "Timeline", Screen::Timeline),
         tool(Icon::Map, "Map", Screen::Map),
-        tool(Icon::Connections, "Relationship map", Screen::Graph),
+        tool(Icon::Connections, "Relationship map", Screen::Stories),
         tool(Icon::Analysis, "AI analysis", Screen::Research),
     ];
     let bottom = [
