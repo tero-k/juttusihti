@@ -331,6 +331,7 @@ not pending AI suggestions); it works with or without search text, and **Clear**
 | `m` | mark read or unread |
 | `n` / `p` | next / previous page |
 | `/` or `Ctrl+F` | search |
+| `c` | show or hide the categories sidebar |
 | `Ctrl+R` | refresh all feeds |
 | `Esc` | close menus and panels |
 | `F1` | help |
@@ -365,8 +366,8 @@ spending limits.
 a fast, cheap classifier (OpenAI's Decisions API, `gpt-6-luna`) rates how likely each headline
 is clickbait, in batches, and only those at or above the threshold (70% by default) are sent
 to the rewriting model. Ratings are cached, so a new threshold costs nothing. Turn the check off
-or change the threshold on **AI setup → Default AI and limits**. With Claude or Gemini, headlines are rewritten in one
-step without the check.
+or change the threshold on **AI setup → Default AI and limits**. With any other
+provider or your own server, headlines are rewritten in one step without the check.
 
 **Ways to pay with OpenAI.** There are three, under **Pay with** on **AI setup → Default AI and
 limits** and under **3 How?** → **Change** in **AI analysis**:
@@ -411,6 +412,8 @@ made the default with **Use as default**, and removing one that is not in use fo
   the server, even those made at its old address.
 - Fact check is not available on a server, because there is no web search (see
   [Fact check](#fact-check)).
+
+![Your own servers on AI setup](screenshots/ai-servers.png)
 
 **Choosing models.** The model pickers on **AI setup → Default AI and limits** and in **AI
 analysis** list the models the provider itself reports. The list is fetched when you open AI setup,
@@ -496,6 +499,8 @@ in; if the question itself asks for a language ("answer in Swedish"), you get th
 answer in [Check AI findings](#check-ai-findings), on the **Answer** tab;
 **Read the answer** takes you there when the run is done.
 
+![The answer to a question: the arguments for and against, each with its articles](screenshots/answer.png)
+
 ### What is sent, and when
 
 Articles are sent only when you press **Send N articles to &lt;provider&gt;**, or **Start** or
@@ -545,6 +550,8 @@ these notes either way. Look here when something seems wrong.
 | **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Takes them out of the story on the timeline and separates them on the relationship map |
 | **Answer** | The AI's answer to your own question, with the articles behind each point; only for runs that have one | Nothing to decide | |
 | **Summary** | The AI's overview of the run | Nothing to decide | |
+
+![Check AI findings: linked stories, each with Correct and Wrong](screenshots/findings.png)
 
 - Click a name to see its articles and decide them one by one.
 - **Undo** at the bottom takes back your latest choice, also after **Mark all correct** or
@@ -615,6 +622,10 @@ week or month buckets, and export any report as CSV.
   - Only articles that AI analysis has linked are here, with **Linked stories** on. Articles in a
     hidden category are left out.
 
+![Timeline: news by category and day, with the headlines of one square](screenshots/timeline.png)
+![Map: one marker per place, and the stories behind one of them](screenshots/map.png)
+![Relationship map: a story from its first article to the latest, with the reason for a link](screenshots/relationship-map.png)
+
 ### Where map data comes from
 
 - **The AI** finds the places when you run an analysis with **People & places** on. It reads
@@ -652,9 +663,6 @@ days. Each place says where its coordinates came from: **Wikidata** (with a link
 item), **Country list (from Wikidata)**, **Placed by you**, **Not found on Wikidata**,
 **Not placed (cleared)** or **Not placed**. The map's credit strip always shows
 "Places: Wikidata".
-
-![Timeline](screenshots/timeline.png)
-![Map](screenshots/map.png)
 
 ## Settings and your data
 

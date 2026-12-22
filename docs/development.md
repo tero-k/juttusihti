@@ -8,7 +8,7 @@ Notes for people building and changing Juttusihti. To use the app, see the [READ
 | --- | --- | --- | --- |
 | `crates/core` (`juttusihti-core`) | Domain model, SQLite schema + migrations, FTS5 search, feed parsing, OPML, discovery, research data model | no | no |
 | `crates/fetch` (`juttusihti-fetch`) | HTTP fetching: conditional requests, timeouts, bounded retries, size limits, discovery | yes | no |
-| `crates/ai` (`juttusihti-ai`) | OpenAI / Anthropic / Gemini clients, prompts and output validation, the approved-session runner | yes, only for approved runs | yes |
+| `crates/ai` (`juttusihti-ai`) | OpenAI / Anthropic / Gemini / Mistral / OpenAI-compatible server clients, prompts and output validation, the approved-session runner | yes, only for approved runs | yes |
 | `crates/analytics` (`juttusihti-analytics`) | DuckDB reports over a consistent SQLite snapshot, on a bounded, cancellable worker | no | no |
 | `crates/app` (`juttusihti`) | Iced 0.14 desktop UI | via `fetch` | no |
 | `crates/article` (`juttusihti-article`) | Messages between the app and its browser engine, picture re-encoding | no | no |
@@ -35,9 +35,11 @@ Settings → CPU renderer uses far less memory (see BENCHMARKS.md).
 
 ## Demo data and screenshots
 
-The screenshots use made-up news only. `crates/core/examples/demo_data.rs` writes a small
+The screenshots use made-up news only. `crates/core/examples/demo_data/` writes a small
 database of invented feeds and stories (on the reserved `.example` domain) with groups,
-categories, a feed default and a feed in a group:
+categories, a feed default and a feed in a group. It also writes what AI would have found: places,
+linked stories, rewritten headlines, a fact check, and a finished run with a summary and an answer.
+Nothing is sent to an AI:
 
 ```sh
 cargo run -p juttusihti-core --example demo_data -- /tmp/juttusihti-demo
@@ -48,6 +50,11 @@ The demo is at the Simple detail level, so News (six categories) is over its lim
 `simplify` after the directory to also store a Simplify proposal for News, written by the
 example rather than an AI: the Categories screen then opens on its preview (`simplify.png`).
 The Categories screenshots are the left part of the window (820 and 1000 pixels wide).
+
+AI setup, ✨ and AI analysis show Mistral as connected only when the secret store has a key for it.
+The pictures can be taken on a virtual display (Xvfb in a Linux container, with no network and a
+made-up key in the container's own secret store), so that no window opens on your desktop. Only the
+picture of the map needs the network, for its tiles.
 
 Never take screenshots from your own database: they would show what you read.
 
@@ -145,14 +152,12 @@ tokenizer, or AI-assisted query expansion.
   delete, accept/reject all pending suggestions) and label chips in the article preview (add,
   remove, confirm or reject a suggestion). Entities, Events and Relationships screens are not
   built yet.
-- **M3 Research interface**: done. The New Analysis screen covers: inclusive local-date range
-  (stored as half-open UTC), quick ranges, feeds/folders/labels/query scope, an option to
-  exclude undated articles, provider and model, content depth, tasks, relevance topic, limits
-  (articles, tokens, USD), cache reuse, and accepting unknown pricing. Provider batch APIs are
-  not supported yet: runs and estimates both use standard prices. It previews
-  locally (matched, distinct, cached, to process, candidate pairs, requests per stage) and saves
-  sessions as `awaiting_approval` with their article snapshot and estimate. There is a session
-  list.
+- **M3 Research interface**: done. The AI analysis page (`crates/app/src/research/`) asks what to
+  get (tasks or the user's own question), which articles (dates, feeds, folders, labels, words)
+  and how (provider, model, content depth, limits, reuse). The number of articles and the cost are
+  worked out locally after every change, and the button that names the provider is the consent.
+  Earlier runs are listed below the form and can be resumed. Provider batch APIs are not supported
+  yet: runs and estimates both use standard prices.
 - **M5 Token estimator**: the offline parts are done.
   - Pricing catalog: `crates/core/pricing/catalog.json`, integer micro-USD, prices with
     validity dates (Gemini has scheduled increases), long-context tiers, batch multipliers,
@@ -173,7 +178,8 @@ tokenizer, or AI-assisted query expansion.
     - Anthropic Messages API (`anthropic-version: 2026-10-21`, `output_config.format`).
     - OpenAI Responses API (`text.format` with a strict JSON schema; `store: false`).
     - Gemini `generateContent` (`responseMimeType` + `responseJsonSchema`).
-    - Provider token counting is implemented for all three.
+    - Chat Completions for Mistral and for self-hosted OpenAI-compatible servers.
+    - Provider token counting is implemented for the first three.
   - Runner, per approved session:
     - Tasks: label, entity (with location roles) and relevance extraction in batches of 20;
       validation of locally generated story pairs; a hierarchical summary with cited article ids.
@@ -192,10 +198,10 @@ tokenizer, or AI-assisted query expansion.
       tokens, cost) and one "Send N articles to <provider>" button, which is the consent for
       that run. Results show up in the list while the run goes on. Provider, Fast/Quality
       model and per-run limits come from the AI defaults on the AI setup screen; until they
-      are saved, the provider follows what is connected (ChatGPT sign-in first). The custom
-      analysis screen starts from the same defaults.
-    - Recommended models: Fast — GPT-6 Luna, Claude Haiku 5.5, Gemini 3.5 Flash-Lite;
-      Quality — GPT-6.1 Sol, Claude Sonnet 5.5, Gemini 3.8 Flash. Extraction and pair checks
+      are saved, the provider follows what is connected (ChatGPT sign-in first). The AI
+      analysis page starts from the same defaults.
+    - Recommended models: Fast — GPT-6 Luna, Claude Haiku 5.5, Gemini 3.5 Flash-Lite, Mistral
+      Small 4; Quality — GPT-6.2 Sol, Claude Sonnet 5.5, Gemini 3.8 Flash, Mistral Small 4. Extraction and pair checks
       ask OpenAI models for low reasoning effort (dropped automatically if a model rejects
       it); Flash-Lite thinks minimally by default and Haiku runs without extended thinking.
     - Up to 4 requests run in parallel. Each call reserves budget before it is sent, and
@@ -211,7 +217,7 @@ tokenizer, or AI-assisted query expansion.
     - Entities must occur in the article, and evidence quotes must appear in the text.
     - Summary points need valid citations.
   - API keys live in the OS secret store (Windows Credential Manager, or the Secret Service on
-    GNOME/KDE), set on the AI Providers screen. The screen also explains, step by step, how to
+    GNOME/KDE), set on AI setup → Sign-in and API keys. The tab also explains, step by step, how to
     create a Claude key (Claude Console) and a Gemini key (Google AI Studio), including Gemini's
     free-tier data use.
   - OpenAI runs can instead be charged to a ChatGPT Plus/Pro plan with Sign in with ChatGPT
@@ -226,7 +232,7 @@ tokenizer, or AI-assisted query expansion.
     yet**, and structured JSON output on a plan is not documented by OpenAI.
   - Claude and Gemini have no such option: Anthropic's terms forbid third-party apps from
     using Claude subscription sign-in, and Google's sign-in would still bill a Cloud project.
-  - Starting a run requires a consent checkbox naming the provider and the content depth.
+  - The button that starts a run names the provider and is the consent; a line by it says what is sent.
   - Live API tests are opt-in and ignored by default (`crates/ai/tests/live.rs`). **Not run
     yet.** The Gemini `responseJsonSchema` field in particular still needs live confirmation.
   - Linux builds of the secret store need `libdbus-1-dev` (Debian/Ubuntu) or `dbus-devel`
@@ -306,13 +312,13 @@ tokenizer, or AI-assisted query expansion.
     - Markers, labels and the attribution strip are drawn in a layer above the tiles, and
       tiles are clipped to the map area with the CPU renderer too.
 - **Full articles**: done on Windows. The built-in browser engine (`juttusihti-browser`, Servo
-  0.8 with no window) fetches one article per click with a throwaway profile, EasyList/EasyPrivacy blocking,
+  0.9 with no window) fetches one article per click with a throwaway profile, EasyList/EasyPrivacy blocking,
   DuckDuckGo autoconsent rules and Readability.js. Checked against Ilta-Sanomat (3 of 3 free
   articles in full) and Helsingin Sanomat (2 of 3; the third is subscriber-only and keeps its
   public opening). Servo does not expose HTTP status codes, so a refusing site shows up as "no
   article text". Released in 0.4.0 (signed on Windows); the Linux packages are built and tested
   in CI but not yet tried on a desktop machine. 0.7.0 moved it to Servo 0.8 and builds patched
-  copies of four crates Servo pins; the next release moves it to Servo 0.9, which needs only three
+  copies of four crates Servo pins; 0.8.2 moved it to Servo 0.9, which needs only three
   of them (see crates/browser/vendor/README.md).
 - **Fact check**: done. One extraction call picks up to 8 claims and judges four JSN points; one
   call per claim searches with the provider's own web search, Wikipedia and (with a key) Google
@@ -328,7 +334,7 @@ tokenizer, or AI-assisted query expansion.
   default category). From 0.7.0 a refresh also created a category once a name was on two articles;
   that is gone, because feeds with many publisher categories produced hundreds of categories. The database is copied before
   every schema upgrade.
-- **✨ Compare with AI**: not released yet. It replaces Suggest categories: one blind request
+- **✨ Compare with AI**: done. It replaces Suggest categories: one blind request
   (publisher terms with feed names, up to 150 headlines from feeds without terms, group names;
   never category names), then pairing is local, by shared terms with a name fallback
   (`crates/core/src/category_compare.rs`, UI in `crates/app/src/organise_compare.rs`). The draft
@@ -336,7 +342,7 @@ tokenizer, or AI-assisted query expansion.
   recomputed on open, and Apply fixes each row's pairing and choice as shown) and Apply is one
   transaction. It is covered by tests against fake servers only, not yet tried against a real
   provider.
-- **Category limits, Simplify and History**: not released yet. Schema version 14
+- **Category limits, Simplify and History**: done. Schema version 14
   (`0014_category_limits.sql`: `category_groups.category_limit` and the `category_history` table).
   The detail level and the check every limited path makes live in
   `crates/core/src/category_limits.rs`; merges and their undo in

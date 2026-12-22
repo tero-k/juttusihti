@@ -84,7 +84,7 @@ local settings and whether a Google key is stored. It shows:
 - what goes where, for example "Sends the article to OpenAI, its claims to Google Fact Check and
   searches to Wikipedia." (the Google part appears only when a key is stored);
 - the estimate: "About $0.05, at most about $0.40", "On your ChatGPT plan", or "Cost unknown";
-- "Web searches can run slightly over the limit." for OpenAI and Gemini, or a note that the check
+- "Web searches can run slightly over the limit." for OpenAI, Gemini and Mistral, or a note that the check
   runs without web search when the model's search price is unknown;
 - the limit, "Limit $1.00 per check" on an API key; on a ChatGPT plan, "Your ChatGPT plan's usage
   limits apply." instead, since a plan check costs no money;
@@ -377,7 +377,7 @@ A budget `Guard` enforces the limit by **reserve, then settle**:
    claims.
 
 The limit can be exceeded slightly: Gemini cannot cap its searches, and a provider may report more
-usage than reserved. The panel says so for OpenAI and Gemini.
+usage than reserved. The panel says so for OpenAI, Gemini and Mistral.
 
 ### The ledger
 

@@ -26,6 +26,8 @@ opposite.
   sometimes by accident and sometimes on purpose. So Juttusihti has a fact check: one button
   has an AI check an article's factual claims against other sources and show you what it
   found, with links.
+- **Your news can answer questions.** Ask what the papers disagree about, or what changed in a
+  story, and get an answer from the articles you chose, each point with its sources.
 - **Your reading stays yours.** Everything is stored in one database on your own computer.
   There is no account, no ads and no tracking of what you read.
 
@@ -51,13 +53,20 @@ The name is Finnish: *juttu* is a story, *sihti* a sieve.
 - **Check a claim.** One button has an AI check an article's factual claims against web
   sources, Wikipedia and published fact checks, and shows its sources.
   ([How it works](docs/fact-check.md))
-- **Step back and see the picture.** Labels, people and places, linked stories, a timeline by category, a
-  map and reports of what your sources write about.
+- **Ask your own question.** AI analysis goes through many articles at once: a written summary,
+  every article on a topic, or the answer to a question of yours, in the articles' language or in
+  English.
+- **Follow a story.** The relationship map shows each story as a row, from its first article to the
+  latest, with how the articles are linked and why.
+- **Step back and see the picture.** A timeline of how much news each category got and when, a map
+  of the places in the news with the stories behind each, and reports of what your sources write
+  about.
 
 | | |
 | --- | --- |
-| ![Organising categories](docs/screenshots/categories.png) | ![A fact check result (fictional example)](docs/screenshots/fact-check.png) |
-| ![Reports](docs/screenshots/reports.png) | ![Timeline](docs/screenshots/timeline.png) |
+| ![Relationship map: each story as a row of linked articles](docs/screenshots/relationship-map.png) | ![Map: places in the news and the stories behind one](docs/screenshots/map.png) |
+| ![Timeline: news by category and day](docs/screenshots/timeline.png) | ![The answer to a question, with the articles behind each point](docs/screenshots/answer.png) |
+| ![A fact check result](docs/screenshots/fact-check.png) | ![Organising categories](docs/screenshots/categories.png) |
 
 Screenshots use made-up demo news.
 
@@ -74,7 +83,9 @@ Juttusihti talks to the network only when it has to, and only for what you asked
   but no articles are sent, and each list is kept for a day unless you press Refresh. With a
   ChatGPT plan, your sign-in goes instead of a key: each time AI setup opens, and in AI analysis
   only when you press "Load my plan's models".
-- **Map tiles**: off until you turn them on.
+- **Map tiles**: off until you turn them on; the tile server then sees which area you view.
+- **Places on the map**: off until you turn it on. Names of places that AI found are then looked up
+  on Wikidata: only the name and the language to search in are sent, never article text.
 - **New versions**: once a day it asks GitHub for the newest release, to show a small notice
   when there is one. GitHub sees your IP address; nothing else is sent. Turn it off under
   Settings → Updates.
