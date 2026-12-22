@@ -92,8 +92,8 @@ impl Row {
     }
 
     /// Whether opening it shows more than the folded row.
-    pub fn can_open(&self, fit: usize) -> bool {
-        self.cards.len() > fit.max(2)
+    pub fn can_open(&self, width: f32) -> bool {
+        self.cards.len() > fit(width)
             || self.cards.len() < self.story.articles.len()
             || !self.others.is_empty()
             || self.story.related.len() > RELATED_SHOWN
@@ -317,7 +317,7 @@ impl State {
             return Cmd::none();
         };
         let r = &self.rows[i];
-        let slots = fold(r.cards.len(), fit(self.width()));
+        let slots = fold(r.cards.len(), self.width());
         let place = r.story.articles.iter().position(|a| a.id == id);
         let seen = match place {
             Some(place) => slots.iter().any(|s| matches!(s, Slot::Card(c) if r.cards[*c].contains(&place))),

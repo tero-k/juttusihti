@@ -5,6 +5,7 @@ use std::ops::Range;
 use iced::widget::canvas::{self, LineDash, Path, Stroke};
 use iced::widget::{Space, button, canvas as canvas_widget, column, container, row, scrollable, text, tooltip};
 use iced::{Border, Center, Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse};
+use juttusihti_core::normalize::normalize_text;
 use juttusihti_core::stories::{Card, StoryLink};
 use juttusihti_core::{ArticleId, FeedId, Status};
 
@@ -19,6 +20,8 @@ use crate::timeline_view::article_count;
 pub const CARD: Size = Size::new(236.0, 92.0);
 /// The line after a card, with its text.
 pub const LINE_WIDTH: f32 = 96.0;
+/// The narrow card in place of those folded away.
+const MORE_WIDTH: f32 = 90.0;
 /// Between two lines of cards.
 pub const CARD_GAP: f32 = SPACE[2];
 const HEADING: f32 = 30.0;
@@ -41,21 +44,30 @@ pub enum Slot {
     More(usize),
 }
 
+/// The first card and those folded away, with a line between them.
+const FOLDED_MIN: f32 = CARD.width + LINE_WIDTH + MORE_WIDTH;
+
 /// How many cards, each with its line, fit beside each other: at least 1.
 pub fn fit(width: f32) -> usize {
     ((width / (CARD.width + LINE_WIDTH)) as usize).max(1)
 }
 
-/// The cards of a folded row: the first, and as many of the last as fit.
-pub fn fold(cards: usize, fit: usize) -> Vec<Slot> {
-    let room = fit.max(2);
-    if cards <= room {
+/// The cards of a folded row: the first, and as many of the last as fit on its line.
+pub fn fold(cards: usize, width: f32) -> Vec<Slot> {
+    if cards <= fit(width) {
         return (0..cards).map(Slot::Card).collect();
     }
-    let last = room - 2;
+    let last = ((width - FOLDED_MIN).max(0.0) / (LINE_WIDTH + CARD.width)) as usize;
     let mut slots = vec![Slot::Card(0), Slot::More(cards - 1 - last)];
     slots.extend((cards - last..cards).map(Slot::Card));
     slots
+}
+
+/// How many slots of a row go on one line.
+fn per_line(cards: usize, open: bool, width: f32) -> usize {
+    let fit = fit(width);
+    // A folded row is one line, unless not even its first card and the folded ones fit.
+    if open || cards <= fit || width < FOLDED_MIN { fit } else { cards }
 }
 
 /// How many characters of a title fit when `other` pixels are kept for what follows it.
@@ -73,9 +85,8 @@ pub struct RowShape {
 }
 
 pub fn height(shape: &RowShape, width: f32) -> f32 {
-    let fit = fit(width);
-    let slots = if shape.open { shape.cards } else { shape.cards.min(fit.max(2)) };
-    let lines = slots.div_ceil(fit) as f32;
+    let slots = if shape.open { shape.cards } else { fold(shape.cards, width).len() };
+    let lines = slots.div_ceil(per_line(shape.cards, shape.open, width)) as f32;
     let cards = lines * CARD.height + (lines - 1.0).max(0.0) * CARD_GAP;
     let reason = if shape.reason { REASON } else { 0.0 };
     EDGES + HEADING + cards + shape.text_lines as f32 * TEXT_LINE + reason
@@ -201,6 +212,17 @@ fn plain(title: &str) -> String {
     if title.trim().is_empty() { "Untitled".into() } else { title }
 }
 
+/// A headline without the prefix that its story is named after.
+fn card_title(title: &str, story: &str) -> String {
+    let title = plain(title);
+    match title.split_once(" | ") {
+        Some((prefix, rest)) if !rest.trim().is_empty() && normalize_text(prefix) == normalize_text(story) => {
+            rest.trim().to_string()
+        }
+        _ => title,
+    }
+}
+
 fn view_card<'a>(r: &'a Row, card: &Card, sources: &[FeedId], marked: Option<ArticleId>) -> Element<'a, Msg> {
     let first = &r.story.articles[card[0]];
     let time = format::day_time(first.at);
@@ -216,8 +238,8 @@ fn view_card<'a>(r: &'a Row, card: &Card, sources: &[FeedId], marked: Option<Art
     };
     let title = plain(&first.title);
     let content = column![
-        style::note(shorten(&format!("{time} · {from}"), 34)),
-        text(shorten(&title, CARD_TITLE)).size(SIZE_SMALL).height(Fill),
+        style::note(shorten(&format!("{time} · {from}"), 38)),
+        text(shorten(&card_title(&first.title, &r.story.name), CARD_TITLE)).size(SIZE_SMALL).height(Fill),
     ]
     .spacing(SPACE[0]);
     let edge = container(Space::new().width(3.0).height(Fill))
@@ -240,7 +262,7 @@ fn view_card<'a>(r: &'a Row, card: &Card, sources: &[FeedId], marked: Option<Art
 fn view_more<'a>(r: &Row, cards: &[Card]) -> Element<'a, Msg> {
     let hidden: usize = cards.iter().map(Vec::len).sum();
     let label = container(text(format!("+ {hidden} more")).size(SIZE_SMALL)).center(Fill);
-    button(label).width(CARD.width).height(CARD.height).style(style::quiet).on_press(Msg::Toggle(r.key())).into()
+    button(label).width(MORE_WIDTH).height(CARD.height).style(style::quiet).on_press(Msg::Toggle(r.key())).into()
 }
 
 fn text_line<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
@@ -261,11 +283,10 @@ pub fn view_row<'a>(
     reasons: &[&'a StoryLink],
 ) -> Element<'a, Msg> {
     let story = &r.story;
-    let fit = fit(width);
     let last = story.articles.last().map_or(0, |a| a.at);
     let about =
         format!("{} · {}", article_count(story.articles.len() as u64), format::date_range(story.articles[0].at, last));
-    let toggle = r.can_open(fit).then(|| {
+    let toggle = r.can_open(width).then(|| {
         style::quiet_button(None, if open { "Show less" } else { "Show all" }, style::quiet, Some(Msg::Toggle(r.key())))
     });
     let heading = row![style::heading(shorten(&plain(&story.name), room(width, 240.0, 7.5))), style::note(about)]
@@ -275,7 +296,8 @@ pub fn view_row<'a>(
 
     let apart: Vec<Card> = if open { (0..story.articles.len()).map(|i| vec![i]).collect() } else { Vec::new() };
     let cards = if open { &apart } else { &r.cards };
-    let slots = if open { (0..cards.len()).map(Slot::Card).collect() } else { fold(cards.len(), fit) };
+    let slots = if open { (0..cards.len()).map(Slot::Card).collect() } else { fold(cards.len(), width) };
+    let per_line = per_line(cards.len(), open, width);
     let mut sources: Vec<FeedId> = Vec::new();
     for a in &story.articles {
         if !sources.contains(&a.feed) {
@@ -283,14 +305,14 @@ pub fn view_row<'a>(
         }
     }
     let mut lines = column![].spacing(CARD_GAP);
-    for (n, chunk) in slots.chunks(fit).enumerate() {
+    for (n, chunk) in slots.chunks(per_line).enumerate() {
         let mut line = row![];
         for (i, slot) in chunk.iter().enumerate() {
             line = line.push(match slot {
                 Slot::Card(c) => view_card(r, &cards[*c], &sources, marked),
                 Slot::More(hidden) => view_more(r, &cards[1..=*hidden]),
             });
-            line = match (slot, slots.get(n * fit + i + 1)) {
+            line = match (slot, slots.get(n * per_line + i + 1)) {
                 (_, None) => line,
                 (Slot::Card(a), Some(Slot::Card(b))) => {
                     let (a, b) = (&cards[*a], &cards[*b]);
@@ -355,12 +377,28 @@ mod tests {
     #[test]
     fn long_stories_fold_in_the_middle() {
         use Slot::{Card, More};
-        assert_eq!(fold(3, 3), [Card(0), Card(1), Card(2)]);
-        assert_eq!(fold(14, 4), [Card(0), More(11), Card(12), Card(13)]);
-        assert_eq!(fold(5, 2), [Card(0), More(4)]);
-        assert_eq!(fold(5, 1), [Card(0), More(4)]);
-        assert_eq!(fold(1, 1), [Card(0)]);
-        assert_eq!(fold(2, 1), [Card(0), Card(1)]);
+        assert_eq!(fold(3, 1000.0), [Card(0), Card(1), Card(2)]);
+        assert_eq!(fold(14, 1188.0), [Card(0), More(11), Card(12), Card(13)]);
+        assert_eq!(fold(5, 816.0), [Card(0), More(3), Card(4)], "the smallest window still shows the newest");
+        assert_eq!(fold(5, 700.0), [Card(0), More(4)]);
+        assert_eq!(fold(5, 100.0), [Card(0), More(4)]);
+        assert_eq!(fold(1, 100.0), [Card(0)]);
+        // One line of them never gets wider than the page.
+        for width in 422..3_000 {
+            let width = width as f32;
+            let slots = fold(40, width);
+            let cards = (slots.len() - 1) as f32 * CARD.width + MORE_WIDTH;
+            assert!(cards + (slots.len() - 1) as f32 * LINE_WIDTH <= width, "{width}: {slots:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_does_not_repeat_the_name_of_its_story() {
+        assert_eq!(card_title("Karfien pako\u{ad}matka | Poliisi sai", "Karfien pakomatka"), "Poliisi sai");
+        assert_eq!(card_title("Lahti | Poliisi sai", "Karfien pakomatka"), "Lahti | Poliisi sai");
+        assert_eq!(card_title("Bussi ojassa", "Bussi ojassa"), "Bussi ojassa");
+        assert_eq!(card_title("Karfit | ", "Karfit"), "Karfit | ");
+        assert_eq!(card_title(" ", "x"), "Untitled");
     }
 
     #[test]
