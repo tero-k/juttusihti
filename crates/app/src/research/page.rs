@@ -3,7 +3,7 @@
 use iced::widget::{Column, button, column, container, pick_list, row, scrollable, text, text_editor, text_input};
 use iced::{Center, Element, Fill};
 use juttusihti_core::ai_defaults::{PayWith, Tier, recommended};
-use juttusihti_core::analysis::{Depth, Task};
+use juttusihti_core::analysis::{Depth, Task, WriteIn};
 use juttusihti_core::pricing::{Billing, Micros, Provider};
 
 use super::figures::{view_details, view_progress};
@@ -99,7 +99,19 @@ impl State {
                 col = col.push(container(field).padding(iced::padding::left(INDENT)));
             }
         }
-        col.push(at_field(problem, &[Field::Results])).push(self.view_question(problem)).into()
+        col = col.push(at_field(problem, &[Field::Results])).push(self.view_question(problem));
+        if self.form.writes_text() {
+            let languages = WriteIn::ALL.map(|w| (w, w.label()));
+            col = col.push(
+                row![
+                    text("Write in").size(SIZE_BODY),
+                    style::segmented(languages, self.form.write_in, |w| edit(Edit::WriteIn(w))),
+                ]
+                .spacing(SPACE[1])
+                .align_y(Center),
+            );
+        }
+        col.into()
     }
 
     /// The user's own question: one row, or its box with examples.

@@ -472,6 +472,7 @@ fn quiet(label: &str, msg: Msg) -> Element<'_, Msg> {
 #[cfg(test)]
 mod tests {
     use juttusihti_ai::RunSummary;
+    use juttusihti_core::analysis::WriteIn;
     use juttusihti_core::store::Store;
 
     use super::*;
@@ -644,6 +645,19 @@ mod tests {
         let done = panel(&db, &[Task::Labels]);
         assert_eq!(done.to_send(), Err("All 3 articles already have these results.".into()));
         assert!(!done.can_send());
+    }
+
+    #[test]
+    fn a_summary_is_written_in_the_language_of_ai_setup() {
+        let db = db_with(&STORIES);
+        for write_in in WriteIn::ALL {
+            let mut st = panel(&db, &[Task::Summary]);
+            let d = AiDefaults { write_in, ..st.defaults.clone().unwrap() };
+            let _ = st.update(Msg::Loaded(Ok(Box::new((d, Ok(()), None, false)))));
+            deliver(&mut st);
+            let _ = st.update(Msg::Start);
+            assert_eq!(st.starting.as_ref().unwrap().0.write_in, Some(write_in));
+        }
     }
 
     #[test]

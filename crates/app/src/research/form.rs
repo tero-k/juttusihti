@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use iced::widget::text_editor;
 use jiff::{ToSpan, ZonedDateTime, civil::Date, tz::TimeZone};
 use juttusihti_core::ai_defaults::{AiDefaults, PayWith, Tier, recommended};
-use juttusihti_core::analysis::{AnalysisConfig, Depth, Task};
+use juttusihti_core::analysis::{AnalysisConfig, Depth, Task, WriteIn};
 use juttusihti_core::budget::Limits;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 use juttusihti_core::search::{SearchQuery, parse_query};
@@ -99,6 +99,8 @@ pub struct Form {
     /// The topic for [`Task::Relevance`].
     pub criteria: String,
     pub question: text_editor::Content,
+    /// The language of the summary and the answer.
+    pub write_in: WriteIn,
     pub max_articles: String,
     pub max_tokens: String,
     pub max_cost: String,
@@ -129,6 +131,7 @@ impl Form {
             tasks: [Task::Labels, Task::Related].into_iter().collect(),
             criteria: String::new(),
             question: text_editor::Content::new(),
+            write_in: WriteIn::default(),
             max_articles: "500".into(),
             max_tokens: MAX_TOKENS.into(),
             max_cost: MAX_COST.into(),
@@ -227,11 +230,17 @@ impl Form {
             clickbait,
             parallel_requests,
             question: (!question.is_empty()).then_some(question),
+            write_in: Some(self.write_in),
         })
     }
 
-    /// Fills step 3 from the AI defaults the first time and whenever they have changed; true if
-    /// it did. Their tasks are taken only the first time: the ✨ panel saves its own there on
+    /// Whether the run writes a summary or an answer, so that its language can be chosen.
+    pub fn writes_text(&self) -> bool {
+        self.tasks.contains(&Task::Summary) || !self.question.text().trim().is_empty()
+    }
+
+    /// Fills step 3 and the language from the AI defaults the first time and whenever they have
+    /// changed; true if it did. Their tasks are taken only the first time: the ✨ panel saves its own there on
     /// every run. Maximum articles is not taken, as theirs is meant for ✨.
     pub fn apply_defaults(&mut self, d: &AiDefaults) -> bool {
         let new = AiDefaults { tasks: BTreeSet::new(), ..d.clone() };
@@ -241,6 +250,7 @@ impl Form {
         if self.applied.is_none() {
             self.tasks = d.tasks.clone();
         }
+        self.write_in = d.write_in;
         self.provider = d.provider;
         self.pay_with = d.pay_with();
         self.server = d.server;
@@ -642,6 +652,30 @@ mod tests {
         assert_eq!((f.max_cost.as_str(), f.max_tokens.as_str()), ("1.00", "2000000"));
         assert_eq!(f.tasks, [Task::Entities].into_iter().collect());
         assert!(!f.accept_unknown_cost);
+    }
+
+    #[test]
+    fn the_language_can_be_chosen_when_something_is_written() {
+        let with = |tasks: &[Task], question: &str| Form { tasks: tasks.iter().copied().collect(), ..asking(question) };
+        assert!(!with(&[Task::Labels, Task::Headlines], "").writes_text());
+        assert!(!with(&[Task::Labels], " \n ").writes_text(), "a blank question asks nothing");
+        assert!(with(&[Task::Summary], "").writes_text());
+        assert!(with(&[], "Why?").writes_text());
+    }
+
+    #[test]
+    fn the_language_starts_from_ai_setup_and_goes_with_the_run() {
+        let mut f = Form { write_in: WriteIn::English, ..asking("Miksi?") };
+        assert_eq!(config(&f).unwrap().write_in, Some(WriteIn::English));
+        let d = AiDefaults::default();
+        assert!(f.apply_defaults(&d));
+        assert_eq!(config(&f).unwrap().write_in, Some(WriteIn::Articles));
+        f.write_in = WriteIn::English;
+        assert!(!f.apply_defaults(&d));
+        assert_eq!(f.write_in, WriteIn::English, "chosen for this run");
+        f.write_in = WriteIn::Articles;
+        assert!(f.apply_defaults(&AiDefaults { write_in: WriteIn::English, ..d }));
+        assert_eq!(config(&f).unwrap().write_in, Some(WriteIn::English));
     }
 
     #[test]

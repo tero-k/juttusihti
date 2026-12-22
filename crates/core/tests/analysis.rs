@@ -100,6 +100,7 @@ fn config(tasks: &[Task]) -> AnalysisConfig {
         clickbait: juttusihti_core::analysis::ClickbaitCheck::off(),
         parallel_requests: 4,
         question: None,
+        write_in: None,
     }
 }
 

@@ -10,7 +10,7 @@ use iced::Task as Cmd;
 use iced::widget::text_editor;
 use juttusihti_ai::{Control, Progress};
 use juttusihti_core::ai_defaults::{AiDefaults, PayWith};
-use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task};
+use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task, WriteIn};
 use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::Estimate;
 use juttusihti_core::pricing::{Billing, Catalog, Provider};
@@ -86,6 +86,7 @@ pub enum Edit {
     Topic(String),
     /// Replaces the whole question.
     Question(String),
+    WriteIn(WriteIn),
     MaxArticles(String),
     MaxTokens(String),
     MaxCost(String),
@@ -565,6 +566,7 @@ impl State {
             Edit::Task(t, false) => drop(f.tasks.remove(&t)),
             Edit::Topic(s) => f.criteria = s,
             Edit::Question(s) => f.question = text_editor::Content::with_text(&s),
+            Edit::WriteIn(w) => f.write_in = w,
             Edit::MaxArticles(s) => f.max_articles = s,
             Edit::MaxTokens(s) => f.max_tokens = s,
             Edit::MaxCost(s) => f.max_cost = s,
@@ -1043,6 +1045,7 @@ mod tests {
             Edit::Task(Task::Entities, true),
             Edit::Topic("energy".into()),
             Edit::Question("Why?".into()),
+            Edit::WriteIn(WriteIn::English),
             Edit::MaxArticles("10".into()),
             Edit::MaxTokens("10000".into()),
             Edit::MaxCost("2".into()),
@@ -1643,6 +1646,14 @@ mod tests {
         assert!(st.ready.is_none() && st.credentials.is_none());
         assert_eq!(st.form.provider, Provider::Mistral);
 
+        let mut st = ready_page(&db);
+        let mut changed = lists(&db);
+        changed.defaults.write_in = WriteIn::English;
+        let _ = st.update(Msg::Loaded(st.loads, Ok(changed)));
+        assert!(st.ready.is_none());
+        deliver(&mut st);
+        assert_eq!(st.ready.as_ref().unwrap().0.write_in, Some(WriteIn::English));
+
         let server = |id| Server { id, name: "S".into(), base_url: "http://192.168.1.50:11434".into(), home: false };
         let with = |servers| Lists { servers, ..lists(&db) };
         let mut st = page(&db);
@@ -1741,6 +1752,7 @@ mod tests {
                     let _ = st.update(Msg::Edit(Edit::Range(None)));
                     let _ = st.update(Msg::Edit(Edit::Task(Task::Relevance, true)));
                     let _ = st.update(Msg::Edit(Edit::Topic("energy".into())));
+                    let _ = st.update(Msg::Edit(Edit::Task(Task::Summary, true)));
                 }
                 make(&mut st);
                 let shown = match name {

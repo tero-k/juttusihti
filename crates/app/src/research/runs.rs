@@ -99,6 +99,13 @@ fn asked_for(s: &SessionSummary) -> String {
     }
 }
 
+/// The language chosen for the summary and the answer; none if the run has neither, or is from
+/// before there was a choice.
+fn language_text(config: &AnalysisConfig) -> Option<String> {
+    let writes = config.tasks.contains(&Task::Summary) || config.question().is_some();
+    config.write_in.filter(|_| writes).map(|w| format!("Write in: {}", w.label()))
+}
+
 /// Where a run's results are, for each thing it was asked for and has.
 pub fn links(id: i64, config: &AnalysisConfig, counts: ReviewCounts) -> Vec<(&'static str, Msg)> {
     let asked = |t| config.tasks.contains(&t);
@@ -198,6 +205,9 @@ impl State {
         if let Some(topic) = c.relevance_criteria.as_deref().filter(|_| c.tasks.contains(&Task::Relevance)) {
             col = col.push(style::note(format!("Topic: {topic}")));
         }
+        if let Some(language) = language_text(c) {
+            col = col.push(style::note(language));
+        }
         col = col.push(style::note(format!("Articles: {}", c.range_label))).push(style::note(format!(
             "Content sent: {} · {} · {}",
             c.depth,
@@ -253,6 +263,7 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use juttusihti_core::analysis::WriteIn;
     use juttusihti_core::store::Store;
     use serde_json::json;
 
@@ -325,6 +336,17 @@ mod tests {
         assert_eq!(labels(json!({}), answer("perhaps")), Vec::<&str>::new());
         assert_eq!(labels(summary, answer("no")), ["Read the answer", "Read the summary"]);
         assert_eq!(labels(json!([]), json!({"answered": "yes"})), Vec::<&str>::new(), "the latest counts");
+    }
+
+    #[test]
+    fn the_language_is_named_for_runs_that_write() {
+        let line =
+            |tasks: &[Task], question, write_in| language_text(&AnalysisConfig { write_in, ..config(tasks, question) });
+        let english = Some(WriteIn::English);
+        assert_eq!(line(&[Task::Summary], None, english).as_deref(), Some("Write in: English"));
+        assert_eq!(line(&[], Some("Why?"), Some(WriteIn::Articles)).as_deref(), Some("Write in: Same as the articles"));
+        assert_eq!(line(&[Task::Labels], None, english), None, "nothing is written");
+        assert_eq!(line(&[Task::Summary], Some("Why?"), None), None, "a run from before the choice");
     }
 
     #[test]

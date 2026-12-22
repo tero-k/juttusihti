@@ -118,6 +118,27 @@ impl Task {
     }
 }
 
+/// The language that summaries and answers are written in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteIn {
+    /// The language most of the run's articles are in.
+    #[default]
+    Articles,
+    English,
+}
+
+impl WriteIn {
+    pub const ALL: [WriteIn; 2] = [WriteIn::Articles, WriteIn::English];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WriteIn::Articles => "Same as the articles",
+            WriteIn::English => "English",
+        }
+    }
+}
+
 /// Everything the user chose on the New Analysis screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisConfig {
@@ -158,6 +179,10 @@ pub struct AnalysisConfig {
     /// it with [`AnalysisConfig::question`].
     #[serde(default)]
     pub question: Option<String>,
+    /// The language of the summary and the answer. Sessions saved before it
+    /// could be chosen have none, and keep the prompts they were approved with.
+    #[serde(default)]
+    pub write_in: Option<WriteIn>,
 }
 
 /// A stored question, trimmed; a blank one asks nothing.

@@ -36,6 +36,10 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   nothing else: each point names its articles, and the answer says when they answer the question
   only partly or not at all. It is on a new Answer tab in Check AI findings. Your question is sent
   with each article's source and date.
+- Choose the language of written summaries and of answers to your own question: the same as the
+  articles, or always English. Set it under Write in on AI setup, which ✨ follows, or for one run
+  in AI analysis. A question can still ask for another language. Runs saved before this go on as
+  they were.
 
 ### Changed
 

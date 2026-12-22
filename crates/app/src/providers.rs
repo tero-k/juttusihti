@@ -5,6 +5,7 @@
 use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Task as Cmd};
 use juttusihti_core::ai_defaults::{AiDefaults, PayWith, Tier, recommended};
+use juttusihti_core::analysis::WriteIn;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 
 use crate::db::Db;
@@ -48,6 +49,7 @@ pub enum Msg {
     SetProvider(Provider),
     SetPayWith(PayWith),
     SetTier(Tier),
+    SetWriteIn(WriteIn),
     MaxArticles(String),
     MaxCost(String),
     SetClickbait(bool),
@@ -398,6 +400,7 @@ impl State {
                     d.model = None;
                 });
             }
+            Msg::SetWriteIn(w) => return self.change(|d| d.write_in = w),
             Msg::MaxArticles(v) => {
                 self.max_articles = v;
                 if let Ok(n) = self.max_articles.trim().parse::<u32>()
@@ -702,6 +705,26 @@ impl State {
             ]
             .spacing(SPACE[1])
             .align_y(Center),
+        );
+        let mut languages = column![].spacing(SPACE[0]);
+        for w in WriteIn::ALL {
+            languages = languages.push(style::choice(w.label(), w, Some(d.write_in), Msg::SetWriteIn));
+        }
+        col = col.push(
+            row![
+                row![
+                    text("Write in").size(SIZE_BODY),
+                    style::help(
+                        "The language of written summaries, and of answers to your own questions in AI analysis, \
+                         where you can change it for one run. \"Same as the articles\" is the language most of the \
+                         articles are in. A question that asks for an answer in a certain language gets that one."
+                    ),
+                ]
+                .spacing(SPACE[0])
+                .width(120),
+                languages
+            ]
+            .spacing(SPACE[1]),
         );
         // The Decisions API needs an OpenAI API key; other runs rewrite in one stage.
         if d.provider == Provider::Openai && d.pay_with() != PayWith::ChatGptPlan {
@@ -1226,6 +1249,15 @@ mod tests {
         let _ = s.update(Msg::ToggleSteps);
         let _ = s.open();
         assert_eq!((s.tab, s.open, s.steps_open), (Tab::Use, None, false));
+    }
+
+    #[tokio::test]
+    async fn the_language_of_summaries_and_answers_is_a_default() {
+        let mut s = State::new(Db::new(Store::open_in_memory().unwrap()));
+        s.defaults = Some(AiDefaults::default());
+        let _ = s.update(Msg::SetWriteIn(WriteIn::English));
+        assert_eq!(s.defaults, Some(AiDefaults { write_in: WriteIn::English, ..Default::default() }));
+        let _ = s.view();
     }
 
     #[tokio::test]

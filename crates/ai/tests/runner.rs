@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use juttusihti_ai::chatgpt::{AuthError, PendingSignIn, Registration, Servers, Session};
 use juttusihti_ai::{AiError, Approval, Auth, Client, Control, Endpoint, Progress, RetryPolicy, RunError, Runner};
-use juttusihti_core::analysis::{AnalysisConfig, ClickbaitCheck, Depth, Task};
+use juttusihti_core::analysis::{AnalysisConfig, ClickbaitCheck, Depth, Task, WriteIn};
 use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::estimate;
 use juttusihti_core::pricing::{Billing, Catalog, Provider};
@@ -205,6 +205,7 @@ fn config(provider: Provider, tasks: &[Task]) -> AnalysisConfig {
         clickbait: juttusihti_core::analysis::ClickbaitCheck::off(),
         parallel_requests: 4,
         question: None,
+        write_in: None,
     }
 }
 
@@ -482,6 +483,50 @@ async fn a_stopped_summary_resumes_with_the_missing_group_and_the_merge() {
     let other = session(&db, &config(P, &[Task::Summary]));
     runner(&db, P, &m.base, Control::default()).run(other, YES).await.unwrap();
     assert_eq!(m.count(), 2 + 4);
+}
+
+/// What a request says of the language to write in, if anything.
+fn language_asked(r: &Recorded) -> Option<&'static str> {
+    let user = user_text(Provider::Anthropic, &r.body);
+    let (instructions, _) = user.split_once("<articles>").unwrap();
+    ["Write every text field in English", "Write every text field in the language most of the"]
+        .into_iter()
+        .find(|s| instructions.contains(s))
+}
+
+#[tokio::test]
+async fn every_group_and_the_merge_write_in_the_chosen_language() {
+    const P: Provider = Provider::Anthropic;
+    let choices = [
+        (None, None),
+        (Some(WriteIn::English), Some("Write every text field in English")),
+        (Some(WriteIn::Articles), Some("Write every text field in the language most of the")),
+    ];
+    for (write_in, asked) in choices {
+        let db = seed(48); // 50 distinct articles → groups of 40 and 10
+        let sid = session(&db, &AnalysisConfig { write_in, ..asking(P, &[Task::Summary]) });
+        let m = mock(Arc::new(good_model(P))).await;
+        let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+        assert_eq!(run.final_status, Some(SessionStatus::Completed));
+        let said: Vec<_> = m.requests().iter().map(language_asked).collect();
+        assert_eq!(said, [asked; 6], "two groups and a merge, for the answer and for the summary");
+    }
+}
+
+#[tokio::test]
+async fn a_run_paused_before_the_language_choice_resumes_with_its_own_prompts() {
+    const P: Provider = Provider::Anthropic;
+    let (db, sid) = half_a_summary().await;
+    // As an earlier version saved it.
+    let sql = "UPDATE analysis_sessions SET config_json = json_remove(config_json, '$.write_in')";
+    db.lock().unwrap().conn().execute_batch(sql).unwrap();
+    assert!(db.lock().unwrap().session(sid).unwrap().config.get("write_in").is_none());
+    let m = mock(Arc::new(good_model(P))).await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(run.final_status, Some(SessionStatus::Completed));
+    let sent: Vec<usize> = m.requests().iter().map(|r| articles_in(&user_text(P, &r.body)).len()).collect();
+    assert_eq!(sent, [10, 3], "the missing group, then the merge with the two parts made before");
+    assert!(m.requests().iter().all(|r| language_asked(r).is_none()));
 }
 
 /// The partial summaries in the last request, which merges them.

@@ -544,12 +544,13 @@ impl Runner {
         }
         let origins = self.origins(&scope.records)?;
         let today = jiff::ZonedDateTime::now().date();
-        let model = ctx.config.model.clone();
+        // Every group and the merge ask for the same language.
+        let (model, write_in) = (ctx.config.model.clone(), ctx.config.write_in);
         let (ids, groups) = groups(&scope.records);
         let stage = |requests| self.emit(Progress::Stage { name: "Your question", requests });
         let (answer, articles_used) = if groups.len() == 1 {
             stage(1);
-            let req = prompts::answer_request(&model, question, today, &groups[0], &origins, WHOLE_OUTPUT);
+            let req = prompts::answer_request(&model, question, today, &groups[0], &origins, write_in, WHOLE_OUTPUT);
             let allowed = ids[0].iter().copied().collect();
             let answer = self.call_validated(ctx, "answer", &req, |v| prompts::validate_answer(v, &allowed)).await?;
             (answer, scope.records.len())
@@ -561,7 +562,9 @@ impl Runner {
             stage(missing.len() + 1);
             let reqs: Vec<Request> = missing
                 .iter()
-                .map(|&g| prompts::answer_request(&model, question, today, &groups[g], &origins, GROUP_OUTPUT))
+                .map(|&g| {
+                    prompts::answer_request(&model, question, today, &groups[g], &origins, write_in, GROUP_OUTPUT)
+                })
                 .collect();
             let allowed: Vec<HashSet<i64>> = missing.iter().map(|&g| ids[g].iter().copied().collect()).collect();
             self.run_parallel(
@@ -584,7 +587,8 @@ impl Runner {
             let answer = if partials.is_empty() {
                 None
             } else {
-                let req = prompts::final_answer_request(&model, question, today, &partials, &origins, WHOLE_OUTPUT);
+                let req =
+                    prompts::final_answer_request(&model, question, today, &partials, &origins, write_in, WHOLE_OUTPUT);
                 // The merge sees only the cited articles, so it can cite no other.
                 let cited = prompts::cited_articles(&partials);
                 self.call_validated(ctx, "answer", &req, |v| prompts::validate_answer(v, &cited)).await?
@@ -1173,13 +1177,14 @@ impl Runner {
         if (cached && usable::<Summary>(stored).is_some()) || scope.records.is_empty() {
             return Ok(());
         }
-        let model = ctx.config.model.clone();
+        // Every group and the merge ask for the same language.
+        let (model, write_in) = (ctx.config.model.clone(), ctx.config.write_in);
         let allowed: HashSet<i64> = scope.records.iter().map(|r| r.id).collect();
         let (ids, groups) = groups(&scope.records);
         let stage = |requests| self.emit(Progress::Stage { name: "Research summary", requests });
         let summary = if groups.len() == 1 {
             stage(1);
-            let req = prompts::summary_request(&model, &groups[0], WHOLE_OUTPUT);
+            let req = prompts::summary_request(&model, &groups[0], write_in, WHOLE_OUTPUT);
             self.call_validated(ctx, "summary", &req, |v| prompts::validate_summary(v, &allowed)).await?
         } else {
             // Groups summarized before a stop are not sent again.
@@ -1188,7 +1193,7 @@ impl Runner {
             let missing: Vec<usize> = (0..groups.len()).filter(|&g| parts[g].is_none()).collect();
             stage(missing.len() + 1);
             let reqs: Vec<Request> =
-                missing.iter().map(|&g| prompts::summary_request(&model, &groups[g], GROUP_OUTPUT)).collect();
+                missing.iter().map(|&g| prompts::summary_request(&model, &groups[g], write_in, GROUP_OUTPUT)).collect();
             self.run_parallel(
                 ctx,
                 "summary_chunk",
@@ -1220,7 +1225,7 @@ impl Runner {
             if partials.is_empty() {
                 None
             } else {
-                let req = prompts::final_summary_request(&model, &partials, WHOLE_OUTPUT);
+                let req = prompts::final_summary_request(&model, &partials, write_in, WHOLE_OUTPUT);
                 self.call_validated(ctx, "summary", &req, |v| prompts::validate_summary(v, &allowed)).await?
             }
         };

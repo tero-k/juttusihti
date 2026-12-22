@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::{AnalysisConfig, ClickbaitCheck, DEFAULT_PARALLEL_REQUESTS, Depth, Task};
+use crate::analysis::{AnalysisConfig, ClickbaitCheck, DEFAULT_PARALLEL_REQUESTS, Depth, Task, WriteIn};
 use crate::budget::Limits;
 use crate::pricing::{Billing, Provider};
 use crate::search::SearchQuery;
@@ -180,6 +180,9 @@ pub struct AiDefaults {
     /// Provider requests in flight at once.
     #[serde(default = "default_parallel_requests")]
     pub parallel_requests: u32,
+    /// The language of summaries and answers.
+    #[serde(default)]
+    pub write_in: WriteIn,
 }
 
 fn default_parallel_requests() -> u32 {
@@ -200,6 +203,7 @@ impl Default for AiDefaults {
             max_tokens: Some(500_000),
             clickbait: ClickbaitCheck::default(),
             parallel_requests: DEFAULT_PARALLEL_REQUESTS,
+            write_in: WriteIn::default(),
         }
     }
 }
@@ -264,6 +268,7 @@ impl AiDefaults {
             clickbait: self.clickbait.clone(),
             parallel_requests: self.parallel_requests,
             question: None,
+            write_in: Some(self.write_in),
         })
     }
 }
@@ -340,6 +345,26 @@ mod tests {
         json.as_object_mut().unwrap().remove("server");
         let d: AiDefaults = serde_json::from_value(json).unwrap();
         assert_eq!(d.server, None);
+    }
+
+    #[test]
+    fn the_language_of_summaries_and_answers_is_kept() {
+        let mut json = serde_json::to_value(AiDefaults::default()).unwrap();
+        json.as_object_mut().unwrap().remove("write_in");
+        assert_eq!(serde_json::from_value::<AiDefaults>(json).unwrap().write_in, WriteIn::Articles);
+
+        for write_in in WriteIn::ALL {
+            let d = AiDefaults { write_in, ..Default::default() };
+            let stored = serde_json::to_string(&d).unwrap();
+            assert_eq!(serde_json::from_str::<AiDefaults>(&stored).unwrap(), d);
+            let c = d.quick_config(SearchQuery::default(), "All", &BTreeSet::from([Task::Summary])).unwrap();
+            assert_eq!(c.write_in, Some(write_in), "✨ follows AI setup");
+            let mut json = serde_json::to_value(&c).unwrap();
+            assert_eq!(serde_json::from_value::<AnalysisConfig>(json.clone()).unwrap(), c);
+            json.as_object_mut().unwrap().remove("write_in");
+            let old: AnalysisConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(old.write_in, None, "a run from before the choice has none");
+        }
     }
 
     #[test]
