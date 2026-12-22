@@ -8,6 +8,7 @@ use juttusihti_core::pricing::{Billing, Micros, Provider};
 
 use super::figures::{view_details, view_progress};
 use super::form::{EXAMPLES, Field, Problem, first_line, iana_hint, sends_text};
+use super::limits::UNPRICED;
 use super::runs::{links, task_name};
 use super::{Edit, Msg, Outcome, Section, SendArea, State, estimate_notes, plural, reused_notes, send_label};
 use crate::ai_run::{cost_text, places_note};
@@ -233,16 +234,18 @@ impl State {
 
     // ---- 3: how -----------------------------------------------------------
 
-    fn view_how<'a>(&'a self, problem: Option<&Problem>) -> Element<'a, Msg> {
+    /// Step 3 in one line.
+    pub(super) fn how_line(&self) -> String {
         let server_name = match self.form.provider {
             Provider::OpenaiCompatible => self.chosen_server().map(|s| s.name.as_str()),
             _ => None,
         };
-        let mut col = column![
-            style::heading("3  How?"),
-            self.changeable(self.form.how_text(server_name, self.tokens_first), Section::How),
-        ]
-        .spacing(SPACE[2]);
+        self.form.how_text(server_name, self.tokens_first, self.priced())
+    }
+
+    fn view_how<'a>(&'a self, problem: Option<&Problem>) -> Element<'a, Msg> {
+        let mut col =
+            column![style::heading("3  How?"), self.changeable(self.how_line(), Section::How)].spacing(SPACE[2]);
         if self.is_open(Section::How) {
             let groups =
                 column![self.view_model(problem), self.view_content(), self.view_limits(problem)].spacing(SPACE[3]);
@@ -354,14 +357,18 @@ impl State {
         let limit = |label: &'static str, field: iced::widget::TextInput<'a, Msg>| {
             column![style::note(label), field.width(130)].spacing(SPACE[0])
         };
-        column![
-            row![
-                limit("Maximum articles", input("500", &f.max_articles, Edit::MaxArticles)),
-                limit("Maximum tokens", input("No limit", &f.max_tokens, Edit::MaxTokens)),
-                limit("Maximum cost (USD)", input("No limit", &f.max_cost, Edit::MaxCost)),
-            ]
-            .spacing(SPACE[3])
+        let mut limits = row![
+            limit("Maximum articles", input("500", &f.max_articles, Edit::MaxArticles)),
+            limit("Maximum tokens", input("No limit", &f.max_tokens, Edit::MaxTokens)),
         ]
+        .spacing(SPACE[3])
+        .align_y(Center);
+        limits = if self.priced() {
+            limits.push(limit("Maximum cost (USD)", input("No limit", &f.max_cost, Edit::MaxCost)))
+        } else {
+            limits.push(style::note(UNPRICED))
+        };
+        column![limits]
         .push(at_field(problem, &[Field::Articles, Field::Tokens, Field::Cost]))
         .push(
             row![
@@ -459,7 +466,7 @@ impl State {
     /// The button with what must be accepted above it and what it sends below it.
     fn view_button<'a>(&'a self, mut col: Column<'a, Msg>, label: String, press: Option<Msg>) -> Column<'a, Msg> {
         let Ok(config) = self.config() else { return col };
-        if self.unpriced(&config) {
+        if !self.priced() {
             col = col.push(
                 style::check(self.form.accept_unknown_cost, "I accept running with unknown pricing")
                     .on_toggle(|on| edit(Edit::AcceptUnknownCost(on))),

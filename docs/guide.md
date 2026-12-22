@@ -423,7 +423,8 @@ saved, AI analysis only the provider or server chosen there.
 
 **Models without a known price.** A model whose price Juttusihti does not know can still be
 used, but only with a token limit for the run, since there is no way to turn tokens into money.
-In **AI analysis** you also tick **I accept running with unknown pricing** above the button.
+In **AI analysis** the cost limit then gives way to the token limit, which cannot be left empty, and
+you also tick **I accept running with unknown pricing** above the button.
 Its cost shows as unknown in the estimate, in the organise views and in the usage report, which
 also has a server column.
 
@@ -458,7 +459,8 @@ included until you press **Change** and tick folders, feeds or labels. **Only ar
 narrows the choice to articles with certain words; it works like the [search bar](#searching).
 
 **3 How?** One line shows the provider, the model, what is sent of each article and the most the
-run may cost, or its token limit when the run would reach that first. It starts from your choices on
+run may cost, or its token limit when the run would reach that first or the model has no known
+price. It starts from your choices on
 **AI setup**, so you can often leave it as it is. **Change** opens the settings:
 
 - the provider, the model and, with OpenAI, the way to pay;
@@ -511,7 +513,9 @@ What a run has already used still counts towards its own limits. A run that stop
 cost limit shows both there, in boxes you can change, and says how much it needs at least.
 **Resume with &lt;provider&gt;** works once the limits leave room, and saves them with the run. The app
 never raises a limit by itself. If the model's price is not known, a cost limit could not stop the
-run, so there is only the token box and it cannot be left empty. A run that an earlier version of
+run, so there is only the token box and it cannot be left empty; a run saved without a token limit
+asks for one. A run sent under a cost limit whose model has lost its known price since cannot go on:
+send a new one instead. A run that an earlier version of
 the app stopped at a limit has no boxes at first: press **Resume with &lt;provider&gt;** once, and they
 show if it stops there again.
 

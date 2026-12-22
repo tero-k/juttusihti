@@ -36,6 +36,22 @@ pub(super) fn view_progress(r: &ActiveRun) -> Element<'_, Msg> {
     .into()
 }
 
+/// The limits that hold for the run.
+pub(super) fn limits_text(config: &AnalysisConfig, e: &Estimate) -> String {
+    let limits = &config.limits;
+    if let (false, Some(tokens)) = (e.price_known, limits.max_tokens) {
+        return format!(
+            "Limit: {} tokens. Juttusihti checks it before each request; it is not a provider billing cap.",
+            thousands(tokens)
+        );
+    }
+    format!(
+        "Limits: {}, {}. Juttusihti checks them before each request; they are not provider billing caps.",
+        limits.max_tokens.map_or_else(|| "no token limit".into(), |t| format!("{} tokens", thousands(t))),
+        limits.max_cost.map_or_else(|| "no cost limit".into(), limit_usd)
+    )
+}
+
 /// The estimate in full.
 pub(super) fn view_details<'a>(config: &AnalysisConfig, e: &Estimate) -> Element<'a, Msg> {
     let s = &e.stats;
@@ -82,17 +98,12 @@ pub(super) fn view_details<'a>(config: &AnalysisConfig, e: &Estimate) -> Element
             .spacing(SPACE[1]),
         );
     }
-    let limits = &config.limits;
     let notes = column![
         style::note(format!(
             "Worst case if every call uses its full output limit: {} tokens",
             thousands(e.worst_case_tokens)
         )),
-        style::note(format!(
-            "Limits: {}, {}. Juttusihti checks them before each request; they are not provider billing caps.",
-            limits.max_tokens.map_or_else(|| "no token limit".into(), |t| format!("{} tokens", thousands(t))),
-            limits.max_cost.map_or_else(|| "no cost limit".into(), limit_usd)
-        )),
+        style::note(limits_text(config, e)),
         style::note(match &e.price_source {
             Some(src) => {
                 format!("Prices: {src}. Estimates are not invoices; token counts are local approximations.")

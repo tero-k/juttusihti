@@ -13,7 +13,7 @@ use juttusihti_core::ai_defaults::{AiDefaults, PayWith};
 use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task};
 use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::Estimate;
-use juttusihti_core::pricing::{Billing, Catalog, Provider, Usage};
+use juttusihti_core::pricing::{Billing, Catalog, Provider};
 use juttusihti_core::servers::{Server, ServerId};
 use juttusihti_core::store::Store;
 use juttusihti_core::{ArticleId, Feed, Folder, Label};
@@ -24,7 +24,8 @@ mod limits;
 mod page;
 mod runs;
 
-use self::form::{Field, Form, Problem, local_today};
+pub(crate) use self::form::local_today;
+use self::form::{Field, Form, Problem};
 use self::runs::{SessionDetail, read_run};
 use crate::ai_run::{PLACES_STAGE, RunEvent, outcome_text, place_lookups_on, run_session, starting_cost, thousands};
 use crate::ai_setup;
@@ -491,7 +492,7 @@ impl State {
 
     /// Validates the form into a configuration.
     fn config(&self) -> Result<AnalysisConfig, Problem> {
-        self.form.config(&self.defaults(), self.servers())
+        self.form.config(&self.defaults(), self.servers(), self.priced())
     }
 
     /// What was counted no longer matches the form.
@@ -645,16 +646,9 @@ impl State {
         hidden.then_some(problem)
     }
 
-    /// Whether the price is unknown, by the estimate or, until there is one, by the model.
-    fn unpriced(&self, config: &AnalysisConfig) -> bool {
-        if let Some((_, e, _)) = &self.ready {
-            return !e.price_known;
-        }
-        let sample = Usage { input: 1, output: 1, ..Default::default() };
-        self.catalog
-            .price_for(config.provider, &config.model, config.billing, local_today())
-            .and_then(|p| p.cost(&sample, false))
-            .is_none()
+    /// Whether the price of the chosen model is known.
+    fn priced(&self) -> bool {
+        self.form.priced(&self.catalog, self.servers())
     }
 
     /// Runs a saved session. Called only for a press of a button.
@@ -1128,16 +1122,16 @@ mod tests {
     fn step_three_names_the_limit_that_comes_first() {
         let db = db_with(&["One", "Two"]);
         let mut st = ready_page(&db);
-        assert!(st.form.how_text(None, st.tokens_first).ends_with("at most $0.25"));
+        assert!(st.how_line().ends_with("at most $0.25"));
         let _ = st.update(Msg::Edit(Edit::MaxTokens("100".into())));
         deliver(&mut st);
-        assert!(st.form.how_text(None, st.tokens_first).ends_with("at most 100 tokens"));
+        assert!(st.how_line().ends_with("at most 100 tokens"));
         // It does not jump back and forth while the next change is counted.
         let _ = st.update(Msg::Edit(Edit::MaxTokens("200".into())));
-        assert!(st.form.how_text(None, st.tokens_first).ends_with("at most 200 tokens"));
+        assert!(st.how_line().ends_with("at most 200 tokens"));
         let _ = st.update(Msg::Edit(Edit::MaxTokens(String::new())));
         deliver(&mut st);
-        assert!(st.form.how_text(None, st.tokens_first).ends_with("at most $0.25"));
+        assert!(st.how_line().ends_with("at most $0.25"));
     }
 
     #[test]
@@ -1458,6 +1452,53 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_a_known_price_needs_a_token_limit() {
+        let db = db_with(&["One"]);
+        let mut st = ready_page(&db);
+        let _ = st.update(Msg::Edit(Edit::Model("gpt-unpriced".into())));
+        let _ = st.update(Msg::Edit(Edit::MaxCost("1.00".into())));
+        let _ = st.update(Msg::Edit(Edit::AcceptUnknownCost(true)));
+        deliver(&mut st);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+        // Only the limit that holds is named: in step 3, by the button and in Details.
+        let how = st.how_line();
+        assert!(how.ends_with(" tokens") && !how.contains('$'), "{how}");
+        let (config, e, _) = st.ready.clone().unwrap();
+        let note = estimate_notes(&config, &e).0.unwrap();
+        assert!(note.contains(" tokens") && !note.contains('$'), "{note}");
+        let details = figures::limits_text(&config, &e);
+        assert!(details.contains(" tokens") && !details.contains('$'), "{details}");
+
+        let _ = st.update(Msg::Edit(Edit::MaxTokens(String::new())));
+        let needs = |st: &State| match st.send_area() {
+            SendArea::Invalid(p) => Some(p),
+            _ => None,
+        };
+        let problem = needs(&st).expect("nothing would stop the run");
+        assert_eq!(problem.field, Field::Tokens);
+        assert_eq!(st.hidden_problem(), Some(problem), "step 3 is closed");
+        assert!(!st.how_line().contains('$'), "{}", st.how_line());
+        assert_eq!(st.update(Msg::Send).units(), 0);
+        assert!(st.starting.is_none());
+        let _ = st.update(Msg::Toggle(Section::How));
+        assert_eq!(st.hidden_problem(), None, "it stands at the box");
+        let _ = st.view();
+        // A cost limit has no box there, so what it says cannot be a problem.
+        let _ = st.update(Msg::Edit(Edit::MaxTokens("9000".into())));
+        let _ = st.update(Msg::Edit(Edit::MaxCost("x".into())));
+        deliver(&mut st);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+
+        // A plan and a server at home have a known price of nothing.
+        let _ = st.update(Msg::Edit(Edit::PayWith(PayWith::ChatGptPlan)));
+        let _ = st.update(Msg::Edit(Edit::MaxCost("1.00".into())));
+        let _ = st.update(Msg::Edit(Edit::MaxTokens(String::new())));
+        deliver(&mut st);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+        assert!(st.how_line().ends_with("at most $1.00"), "{}", st.how_line());
+    }
+
+    #[test]
     fn a_server_is_named_everywhere() {
         let db = db_with(&["One"]);
         let rented = Server { id: 0, name: "Rented".into(), base_url: "https://gpu.example".into(), home: false };
@@ -1469,7 +1510,7 @@ mod tests {
         assert_eq!(send_label(&config, e.to_send), "Send 1 article to Rented");
         assert!(form::sends_text(&config).contains(" of each article to Rented."));
         assert!(e.warnings.iter().any(|w| w.starts_with("No price is known for m on Rented.")), "{:?}", e.warnings);
-        assert!(st.form.how_text(st.chosen_server().map(|s| s.name.as_str()), false).starts_with("Rented · m · "));
+        assert!(st.how_line().starts_with("Rented · m · "));
     }
 
     #[test]

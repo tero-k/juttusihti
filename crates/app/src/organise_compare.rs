@@ -131,7 +131,7 @@ pub(crate) fn over_limit(limits: &Limits, tokens: u64, cost: Option<Micros>, mod
     }
     match (limits.max_cost, cost) {
         // No price and no token limit: nothing bounds the run.
-        (_, None) if limits.max_tokens.is_none() => Some(unknown_price_note(model, None, limits.max_cost)),
+        (_, None) if limits.max_tokens.is_none() => Some(unknown_price_note(model, None)),
         (Some(_), None) if !limits.allow_unknown_cost => {
             Some(format!("The price of {model} is unknown, so its cost cannot be limited."))
         }
@@ -145,7 +145,7 @@ pub(crate) fn over_limit(limits: &Limits, tokens: u64, cost: Option<Micros>, mod
 /// The note for an unpriced API-key run that goes ahead under a token limit.
 pub(crate) fn unknown_note(billing: Billing, cost: Option<Micros>, model: &str, limits: &Limits) -> Option<String> {
     (billing == Billing::ApiKey && cost.is_none() && limits.max_tokens.is_some())
-        .then(|| unknown_price_note(model, limits.max_tokens, limits.max_cost))
+        .then(|| unknown_price_note(model, limits.max_tokens))
 }
 
 pub(crate) fn limit_line(billing: Billing, limits: &Limits) -> String {
@@ -1534,7 +1534,7 @@ mod tests {
         assert_eq!(with_tokens.blocker(), None);
         assert_eq!(
             unknown_note(with_tokens.billing, with_tokens.cost, "m1", &with_tokens.limits).unwrap(),
-            "No price is known for m1. This run is limited to 1000000 tokens instead of a dollar limit; cost will show as unknown."
+            "No price is known for m1. This run is limited to 1000000 tokens, not by cost; its cost will show as unknown."
         );
         assert_eq!(unknown_note(Billing::OwnServer, Some(0), "m1", &with_tokens.limits), None);
     }

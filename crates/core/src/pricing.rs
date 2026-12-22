@@ -375,6 +375,13 @@ impl Catalog {
         }
     }
 
+    /// Whether a run with `billing` has a cost that can be worked out; a plan or a server at home
+    /// costs a known nothing.
+    pub fn knows_cost(&self, provider: Provider, model: &str, billing: Billing, day: Date) -> bool {
+        let sample = Usage { input: 1, output: 1, ..Default::default() };
+        self.price_for(provider, model, billing, day).and_then(|p| p.cost(&sample, false)).is_some()
+    }
+
     pub fn models(&self, provider: Provider) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for p in self.entries.iter().filter(|p| p.provider == provider) {

@@ -330,7 +330,10 @@ async fn propose_round_trips_through_the_mock() {
     let server = mock(Arc::new(move |_, _| reply(v.clone()))).await;
     let client = client_for(server.base.clone());
     let db = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
-    let p = propose(&client, "gpt-test", &input(), None, Limits::default(), db).await.unwrap();
+    let p =
+        propose(&client, "gpt-test", &input(), None, Limits { max_tokens: Some(1_000_000), ..Default::default() }, db)
+            .await
+            .unwrap();
     assert_eq!(
         p,
         AiProposal {
@@ -363,7 +366,9 @@ async fn a_max_tokens_stop_is_a_malformed_error() {
     .await;
     let client = client_for(server.base.clone());
     let db = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
-    let r = propose(&client, "gpt-test", &input(), None, Limits::default(), db).await;
+    let r =
+        propose(&client, "gpt-test", &input(), None, Limits { max_tokens: Some(1_000_000), ..Default::default() }, db)
+            .await;
     match r {
         Err(AiError::Malformed(m)) => {
             assert!(m.contains("output limit"), "{m}");

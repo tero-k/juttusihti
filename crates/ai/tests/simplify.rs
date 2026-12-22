@@ -119,7 +119,9 @@ async fn a_max_tokens_stop_names_category_simplify() {
         Endpoint { provider: Provider::Openai, base_url: server.base.clone(), auth: Auth::ApiKey("k".into()) };
     let client = Client::new(endpoint, RetryPolicy::default()).unwrap();
     let db = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
-    match propose(&client, "gpt-test", &input(), None, Limits::default(), db).await {
+    match propose(&client, "gpt-test", &input(), None, Limits { max_tokens: Some(1_000_000), ..Default::default() }, db)
+        .await
+    {
         Err(AiError::Malformed(m)) => {
             assert!(m.starts_with("category simplify: ") && m.contains("output limit"), "{m}")
         }

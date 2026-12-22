@@ -1206,6 +1206,18 @@ async fn unknown_price_is_refused_without_acceptance() {
 }
 
 #[tokio::test]
+async fn an_unpriced_run_without_a_token_limit_sends_nothing() {
+    let db = seed(3);
+    let mut cfg = config(Provider::Openai, &[Task::Labels]);
+    cfg.model = "unpriced-model".into();
+    cfg.limits = Limits { max_tokens: None, max_cost: Some(1_000_000), max_calls: None, allow_unknown_cost: true };
+    let sid = session(&db, &cfg);
+    let m = mock(Arc::new(good_model(Provider::Openai))).await;
+    let r = runner(&db, Provider::Openai, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((r.final_status, m.count()), (Some(SessionStatus::Paused), 0));
+}
+
+#[tokio::test]
 async fn cancel_in_flight_charges_worst_case_and_stops() {
     let db = seed(3);
     let sid = session(&db, &config(Provider::Anthropic, &[Task::Labels, Task::Summary]));

@@ -213,7 +213,7 @@ impl State {
 
     /// Whether the button works: what was counted can be sent, and no run is going.
     fn can_send(&self) -> bool {
-        let priced = |(config, e, _): &Counted| e.price_known || config.limits.allow_unknown_cost;
+        let priced = |(config, e, _): &Counted| e.price_known || config.limits.allow_unpriced();
         !self.is_running()
             && !self.tasks.is_empty()
             && matches!(self.ready, Some(Ok(())))
@@ -427,17 +427,14 @@ impl State {
         ))]
         .spacing(SPACE[2]);
         if unpriced {
-            col = col.push(small(unknown_price_note(&config.model, config.limits.max_tokens, config.limits.max_cost)));
+            col = col.push(small(unknown_price_note(&config.model, config.limits.max_tokens)));
         }
         if let Some(w) = over_limit {
             col = col.push(small(format!("⚠ {w}")));
         }
-        let mut col =
-            col.push(style::main_button(send_label(config, count), self.can_send().then_some(Msg::Start))).push(
-                text("Sends the headline and description of each article. Results are suggestions you can undo.")
-                    .size(SIZE_SMALL)
-                    .style(style::faint),
-            );
+        let mut col = col
+            .push(style::main_button(send_label(config, count), self.can_send().then_some(Msg::Start)))
+            .push(text(sent_text(config)).size(SIZE_SMALL).style(style::faint));
         if let Some(note) = places_note(self.place_lookups && self.tasks.contains(&Task::Entities)) {
             col = col.push(text(note).size(SIZE_SMALL).style(style::faint));
         }
@@ -456,6 +453,11 @@ async fn save(db: Db, remembered: AiDefaults, (config, estimate, articles): Coun
 
 /// Popover width.
 pub const WIDTH: f32 = 340.0;
+
+/// What a press sends, below the button.
+fn sent_text(_config: &AnalysisConfig) -> String {
+    "Sends the headline and description of each article. Results are suggestions you can undo.".into()
+}
 
 /// A line of secondary text.
 fn small<'a>(line: impl text::IntoFragment<'a>) -> Element<'a, Msg> {

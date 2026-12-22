@@ -8,7 +8,7 @@ use jiff::{ToSpan, ZonedDateTime, civil::Date, tz::TimeZone};
 use juttusihti_core::ai_defaults::{AiDefaults, PayWith, Tier, recommended};
 use juttusihti_core::analysis::{AnalysisConfig, Depth, Task};
 use juttusihti_core::budget::Limits;
-use juttusihti_core::pricing::{Billing, Micros, Provider, format_usd, usd_to_micros};
+use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd, usd_to_micros};
 use juttusihti_core::search::{SearchQuery, parse_query};
 use juttusihti_core::servers::{Server, ServerId, ServerRef};
 use juttusihti_core::{Feed, Folder, Label};
@@ -138,8 +138,9 @@ impl Form {
         }
     }
 
-    /// Validates the form into a configuration.
-    pub fn config(&self, defaults: &AiDefaults, servers: &[Server]) -> Result<AnalysisConfig, Problem> {
+    /// Validates the form into a configuration. A model that is not `priced` runs under a token
+    /// limit, and has no cost limit, which could not hold.
+    pub fn config(&self, defaults: &AiDefaults, servers: &[Server], priced: bool) -> Result<AnalysisConfig, Problem> {
         let question = self.question.text().trim().to_string();
         if self.tasks.is_empty() && question.is_empty() {
             return Err(Problem::new(Field::Results, "Choose at least one result, or ask a question."));
@@ -176,7 +177,11 @@ impl Form {
         if max_articles == 0 || max_articles > 100_000 {
             return Err(Problem::new(Field::Articles, "Maximum articles must be between 1 and 100 000."));
         }
-        let max_cost = parse_cost_limit(&self.max_cost)?;
+        let max_cost = if priced { parse_cost_limit(&self.max_cost)? } else { None };
+        let max_tokens = parse_token_limit(&self.max_tokens)?;
+        if !priced && max_tokens.is_none() {
+            return Err(Problem::new(Field::Tokens, "The price of this model is not known. Enter a token limit."));
+        }
         // The clickbait check and parallelism follow the AI defaults.
         let mut clickbait = defaults.clickbait.clone();
         let mut billing = Billing::ApiKey;
@@ -214,12 +219,7 @@ impl Form {
             model: self.model.trim().to_string(),
             depth: self.depth,
             tasks: self.tasks.clone(),
-            limits: Limits {
-                max_tokens: parse_token_limit(&self.max_tokens)?,
-                max_cost,
-                max_calls: None,
-                allow_unknown_cost: self.accept_unknown_cost,
-            },
+            limits: Limits { max_tokens, max_cost, max_calls: None, allow_unknown_cost: self.accept_unknown_cost },
             max_articles: max_articles as u32,
             reuse_cached: self.reuse_cache,
             use_batch: false,
@@ -278,6 +278,18 @@ impl Form {
         servers.iter().find(|s| Some(s.id) == self.server)
     }
 
+    /// Whether `catalog` knows what the chosen model costs, as the run would be paid. True until
+    /// there is a model.
+    pub fn priced(&self, catalog: &Catalog, servers: &[Server]) -> bool {
+        let model = self.model.trim();
+        let billing = match self.chosen_server(servers) {
+            _ if self.on_plan() => Billing::ChatGptPlan,
+            Some(s) if self.provider == Provider::OpenaiCompatible && s.home => Billing::OwnServer,
+            _ => Billing::ApiKey,
+        };
+        model.is_empty() || catalog.knows_cost(self.provider, model, billing, local_today())
+    }
+
     /// Whether the run is paid with a ChatGPT plan.
     pub fn on_plan(&self) -> bool {
         self.provider == Provider::Openai && self.pay_with != PayWith::ApiKey
@@ -331,8 +343,9 @@ impl Form {
 
     /// "OpenAI · gpt-6-luna · headlines and descriptions · at most $1.00" (`server_name` is the
     /// chosen server's name, if the provider is a server that still exists). With `tokens_first`
-    /// the token limit stands in the cost limit's place, as the run would reach it first.
-    pub fn how_text(&self, server_name: Option<&str>, tokens_first: bool) -> String {
+    /// the token limit stands in the cost limit's place, as the run would reach it first; if the
+    /// model is not `priced` it always does, as no other limit holds.
+    pub fn how_text(&self, server_name: Option<&str>, tokens_first: bool, priced: bool) -> String {
         let provider = server_name.unwrap_or(self.provider.label());
         let model = match self.model.trim() {
             "" => "—",
@@ -344,9 +357,10 @@ impl Form {
             Depth::HeadlinesAndDescriptions => "headlines and descriptions",
             Depth::FullText => "headlines and archived text",
         };
-        let tokens = parse_token_limit(&self.max_tokens).ok().flatten().filter(|_| tokens_first);
+        let tokens = parse_token_limit(&self.max_tokens).ok().flatten().filter(|_| tokens_first || !priced);
         let limit = match (tokens, parse_cost_limit(&self.max_cost)) {
             (Some(t), _) => format!("at most {} tokens", thousands(t)),
+            (None, _) if !priced => "no token limit".into(),
             (None, Ok(Some(c))) => format!("at most {}", limit_usd(c)),
             (None, Ok(None)) => "no cost limit".into(),
             // Shown as typed; the problem itself stands at the field.
@@ -501,7 +515,7 @@ mod tests {
     }
 
     fn config(f: &Form) -> Result<AnalysisConfig, Problem> {
-        f.config(&AiDefaults::default(), &[server(1, "Spark")])
+        f.config(&AiDefaults::default(), &[server(1, "Spark")], true)
     }
 
     fn asking(question: &str) -> Form {
@@ -673,9 +687,15 @@ mod tests {
         assert_eq!(sources(&[1, 2], &[1], &[7, 8]), "3 sources · 2 labels");
 
         let openai = || Form { provider: Provider::Openai, model: "gpt-6-luna".into(), ..form() };
-        assert_eq!(openai().how_text(None, false), "OpenAI · gpt-6-luna · headlines and descriptions · at most $1.00");
+        assert_eq!(
+            openai().how_text(None, false, true),
+            "OpenAI · gpt-6-luna · headlines and descriptions · at most $1.00"
+        );
         let plan = Form { pay_with: PayWith::ChatGptPlan, max_cost: " ".into(), depth: Depth::Headlines, ..openai() };
-        assert_eq!(plan.how_text(None, false), "OpenAI · gpt-6-luna on your ChatGPT plan · headlines · no cost limit");
+        assert_eq!(
+            plan.how_text(None, false, true),
+            "OpenAI · gpt-6-luna on your ChatGPT plan · headlines · no cost limit"
+        );
         let own = Form {
             provider: Provider::OpenaiCompatible,
             server: Some(1),
@@ -685,7 +705,7 @@ mod tests {
             ..form()
         };
         assert_eq!(
-            own.how_text(Some("Spark"), false),
+            own.how_text(Some("Spark"), false, true),
             "Spark · qwen3:14b · headlines and archived text · at most $2.50"
         );
 
@@ -752,11 +772,11 @@ mod tests {
         let texts = [0, 10_000, 250_000, 1_000_000, 12_500, 2_505_000].map(limit_usd);
         assert_eq!(texts, ["$0.00", "$0.01", "$0.25", "$1.00", "$0.0125", "$2.50"]);
         let quarter = Form { max_cost: "0.25".into(), ..form() };
-        assert!(quarter.how_text(None, false).ends_with(" · at most $0.25"));
+        assert!(quarter.how_text(None, false, true).ends_with(" · at most $0.25"));
         // The token limit instead, when it would stop the run first and there is one.
-        assert!(quarter.how_text(None, true).ends_with(" · at most 2\u{202f}000\u{202f}000 tokens"));
+        assert!(quarter.how_text(None, true, true).ends_with(" · at most 2\u{202f}000\u{202f}000 tokens"));
         let unlimited = Form { max_tokens: String::new(), max_cost: "0.25".into(), ..Form::new(local_today()) };
-        assert!(unlimited.how_text(None, true).ends_with(" · at most $0.25"));
+        assert!(unlimited.how_text(None, true, true).ends_with(" · at most $0.25"));
     }
 
     #[test]

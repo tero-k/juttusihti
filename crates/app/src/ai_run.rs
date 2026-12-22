@@ -15,6 +15,7 @@ use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd};
 use juttusihti_core::servers::{Server, ServerId};
 use juttusihti_core::store::Store;
 
+use crate::research::local_today;
 use crate::run_lock::{self, RunLock};
 
 #[derive(Debug, Clone)]
@@ -41,6 +42,22 @@ fn lock_run(shared: &Mutex<Store>, session: i64) -> Result<Option<RunLock>, Stri
             Ok(None)
         }
     }
+}
+
+/// Why a run may not start or go on under `limits`, if its model has no known price: nothing could
+/// stop it without a token limit, and a cost limit it was sent with would no longer hold.
+pub fn unpriced_problem(catalog: &Catalog, config: &AnalysisConfig, limits: &Limits) -> Option<String> {
+    let model = &config.model;
+    if limits.allow_unpriced() || catalog.knows_cost(config.provider, model, config.billing, local_today()) {
+        return None;
+    }
+    Some(if limits.max_cost.is_some() && !limits.allow_unknown_cost {
+        format!(
+            "The model {model} no longer has a known price, so this run cannot go on. You can send a new run instead."
+        )
+    } else {
+        format!("No price is known for the model {model}, so this run needs a token limit.")
+    })
 }
 
 /// Shown when the run is no longer what the user saw when they pressed the button.
@@ -104,12 +121,15 @@ fn run_with<C: Future<Output = Result<Clients, String>>>(
     control: Control,
     clients: C,
 ) -> impl iced::futures::Stream<Item = RunEvent> + use<C> {
-    let model = model_to_send(&config.model);
+    let ready = match unpriced_problem(&catalog, config, &limits) {
+        Some(why) => Err(why),
+        None => model_to_send(&config.model).map(|_| ()),
+    };
     let entities = config.tasks.contains(&Task::Entities);
     let shown = config.limits;
     iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<RunEvent>| {
         use iced::futures::SinkExt;
-        let lock = match model.and_then(|_| lock_run(&shared, id)) {
+        let lock = match ready.and_then(|()| lock_run(&shared, id)) {
             Ok(lock) => lock,
             Err(e) => {
                 let _ = out.send(RunEvent::Finished(Err(e))).await;
@@ -706,6 +726,45 @@ mod tests {
         // The billing of the stand-in client does not match, but by then the limits are saved.
         let _ = end(&config, client()).await;
         assert_eq!(saved().0, more);
+    }
+
+    #[tokio::test]
+    async fn a_run_without_a_known_price_starts_only_under_a_token_limit() {
+        use iced::futures::StreamExt;
+        let mut store = Store::open_in_memory().unwrap();
+        let d = juttusihti_core::ai_defaults::AiDefaults::default();
+        let mut config = d.quick_config(SearchQuery::default(), "All", &[Task::Labels].into_iter().collect()).unwrap();
+        let known = config.clone();
+        config.model = "gpt-unpriced".into();
+        let id = store.create_session(&serde_json::to_value(&config).unwrap(), &[]).unwrap();
+        store.set_session_estimate(id, &serde_json::json!({})).unwrap();
+        store.set_session_status(id, SessionStatus::AwaitingApproval, None).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let saved = || {
+            let rec = shared.lock().unwrap().session(id).unwrap();
+            (serde_json::from_value::<AnalysisConfig>(rec.config).unwrap().limits, rec.status)
+        };
+        let before = (config.limits, SessionStatus::AwaitingApproval);
+        // Whether it gets as far as asking for the clients, which here ends it.
+        let end = async |config: &AnalysisConfig, limits: Limits| {
+            let clients = async { Err("no key".to_string()) };
+            let run = run_with(shared.clone(), Catalog::builtin(), id, config, limits, Control::default(), clients);
+            match run.collect::<Vec<_>>().await.pop() {
+                Some(RunEvent::Finished(Err(e))) => e,
+                other => panic!("{other:?}"),
+            }
+        };
+        let accepted = Limits { allow_unknown_cost: true, ..config.limits };
+        assert_eq!(end(&config, accepted).await, "no key");
+        for max_cost in [None, Some(1)] {
+            let why = end(&config, Limits { max_tokens: None, max_cost, ..accepted }).await;
+            assert!(why.contains("needs a token limit"), "{why}");
+        }
+        // Sent while its price was known, under a cost limit that could no longer hold.
+        let why = end(&config, Limits { allow_unknown_cost: false, ..accepted }).await;
+        assert!(why.contains("no longer has a known price"), "{why}");
+        assert_eq!(saved(), before);
+        assert_eq!(end(&known, Limits { max_tokens: None, ..known.limits }).await, "no key");
     }
 
     #[test]

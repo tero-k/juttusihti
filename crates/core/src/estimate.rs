@@ -163,14 +163,11 @@ impl Estimate {
 }
 
 /// Why a model without a known price may still run, or what is needed to run it.
-pub fn unknown_price_note(model: &str, max_tokens: Option<u64>, max_cost: Option<Micros>) -> String {
+pub fn unknown_price_note(model: &str, max_tokens: Option<u64>) -> String {
     match max_tokens {
-        Some(tokens) => {
-            let cost = max_cost.map(format_usd).unwrap_or_else(|| "a dollar limit".into());
-            format!(
-                "No price is known for {model}. This run is limited to {tokens} tokens instead of {cost}; cost will show as unknown."
-            )
-        }
+        Some(tokens) => format!(
+            "No price is known for {model}. This run is limited to {tokens} tokens, not by cost; its cost will show as unknown."
+        ),
         None => format!("No price is known for {model}. Set a token limit under AI setup to run it."),
     }
 }
@@ -566,15 +563,11 @@ mod tests {
     #[test]
     fn unknown_price_note_names_token_limit() {
         assert_eq!(
-            unknown_price_note("m1", Some(500_000), Some(250_000)),
-            "No price is known for m1. This run is limited to 500000 tokens instead of $0.2500; cost will show as unknown."
+            unknown_price_note("m1", Some(500_000)),
+            "No price is known for m1. This run is limited to 500000 tokens, not by cost; its cost will show as unknown."
         );
         assert_eq!(
-            unknown_price_note("m1", Some(500_000), None),
-            "No price is known for m1. This run is limited to 500000 tokens instead of a dollar limit; cost will show as unknown."
-        );
-        assert_eq!(
-            unknown_price_note("m1", None, Some(1)),
+            unknown_price_note("m1", None),
             "No price is known for m1. Set a token limit under AI setup to run it."
         );
     }
