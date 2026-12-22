@@ -2,9 +2,8 @@
 
 use std::ops::Range;
 
-use iced::widget::canvas::{self, LineDash, Path, Stroke};
-use iced::widget::{Space, button, canvas as canvas_widget, column, container, row, scrollable, text, tooltip};
-use iced::{Border, Center, Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse};
+use iced::widget::{Space, button, column, container, row, scrollable, text, tooltip};
+use iced::{Border, Center, Color, Element, Fill, Size, Theme};
 use juttusihti_core::normalize::normalize_text;
 use juttusihti_core::stories::{Card, StoryLink};
 use juttusihti_core::{ArticleId, FeedId, Status};
@@ -108,37 +107,27 @@ pub fn visible(heights: &[f32], top: f32, view: f32) -> Range<usize> {
     start.saturating_sub(1)..(end + 1).min(heights.len())
 }
 
-/// The line between two cards.
-struct Line {
-    /// None when the cards are not linked, only next to each other in time.
-    status: Option<Status>,
-}
-
-impl canvas::Program<Msg> for Line {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let y = bounds.height / 2.0;
-        let path = Path::line(Point::new(SPACE[0], y), Point::new(bounds.width - SPACE[0], y));
-        let (color, width) = match self.status {
-            Some(_) => (style::data_colors(theme).sage, 2.0),
-            None => (style::tokens(theme).faint, 1.0),
-        };
-        let line_dash = match self.status {
-            Some(s) if s != Status::Confirmed => LineDash { segments: &[6.0, 4.0], offset: 0 },
-            _ => LineDash::default(),
-        };
-        frame.stroke(&path, Stroke { line_dash, ..Stroke::default().with_color(color).with_width(width) });
-        vec![frame.into_geometry()]
-    }
+/// The line between two cards; `status` is None when they are only next to each other in time.
+/// Made of boxes: the CPU renderer does not repaint a flat canvas stroke that moved.
+fn bar<'a>(status: Option<Status>) -> Element<'a, Msg> {
+    const DASH: f32 = 6.0;
+    const GAP: f32 = 4.0;
+    let thick = if status.is_some() { 2.0 } else { 1.0 };
+    let piece = |width: f32| {
+        container(Space::new().width(width).height(thick)).style(move |theme: &Theme| {
+            let color = if status.is_some() { style::data_colors(theme).sage } else { style::tokens(theme).faint };
+            container::Style::default().background(color)
+        })
+    };
+    let length = LINE_WIDTH - 2.0 * SPACE[0];
+    let pieces = match status {
+        Some(s) if s != Status::Confirmed => {
+            let dashes = ((length + GAP) / (DASH + GAP)) as usize;
+            row((0..dashes).map(|_| piece(DASH).into())).spacing(GAP)
+        }
+        _ => row![piece(length)],
+    };
+    container(pieces).center_x(Fill).center_y(8.0).into()
 }
 
 /// How two neighbouring cards are linked, and how much later the second one came.
@@ -146,7 +135,7 @@ impl canvas::Program<Msg> for Line {
 fn view_line<'a>(r: &Row, links: &[&StoryLink], later: Option<String>) -> Element<'a, Msg> {
     let link = links.first();
     let kind = link.map_or("", |l| kind_label(l.kind));
-    let line = canvas_widget(Line { status: link.map(|l| l.status) }).width(Fill).height(8.0);
+    let line = bar(link.map(|l| l.status));
     let content = column![style::note(kind), line, style::note(later.unwrap_or_default())].align_x(Center);
     let content = container(content).width(Fill).height(Fill).align_y(Center);
     if links.is_empty() {
@@ -238,7 +227,7 @@ fn view_card<'a>(r: &'a Row, card: &Card, sources: &[FeedId], marked: Option<Art
     };
     let title = plain(&first.title);
     let content = column![
-        style::note(shorten(&format!("{time} · {from}"), 38)),
+        style::note(shorten(&format!("{time} · {from}"), 34)).wrapping(text::Wrapping::None),
         text(shorten(&card_title(&first.title, &r.story.name), CARD_TITLE)).size(SIZE_SMALL).height(Fill),
     ]
     .spacing(SPACE[0]);
