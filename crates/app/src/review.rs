@@ -5,7 +5,8 @@ use std::collections::HashSet;
 
 use iced::widget::{Column, Space, button, column, container, pick_list, row, scrollable, text};
 use iced::{Center, Element, Fill, Task as Cmd};
-use juttusihti_ai::prompts::Answered;
+use juttusihti_ai::prompts::{Answer, Answered, KeyPoint, Summary};
+use juttusihti_ai::usable;
 use juttusihti_core::analysis::SessionSummary;
 use juttusihti_core::review::{
     MentionRow, NameRow, RelationshipRow, RelevanceRow, ReviewCounts, ReviewKind, ReviewTarget, ReviewUndo,
@@ -32,7 +33,7 @@ const ABOUT_CLICKBAIT: &str = "Mark clickbait, a repeat, or an off-topic or thin
     can leave it out with \u{201c}Hide dismissed\u{201d}. Wrong takes the judgement out of the reports. Articles are \
     never deleted.";
 const ABOUT_TOPIC: &str = "The articles that fit the topic you named: first the relevant ones, then the possibly \
-    relevant. They always stay in the reading list. Wrong takes the judgement out of the reports.";
+    relevant. Correct here hides nothing from the reading list. Wrong takes the judgement out of the reports.";
 const ABOUT_NAMES: &str = "People, organisations, places and topics the AI found. They are on the relationship map \
     already. Wrong removes the name from those articles, there and in the reports. Pins on the Map are not affected.";
 const ABOUT_LINKS: &str = "Articles the AI thinks belong together. The timeline already shows them as one story, and \
@@ -219,27 +220,9 @@ impl State {
         let Some(id) = self.session else { return Cmd::none() };
         let (db, key) = (self.db.clone(), (id, self.show_all));
         let pending = !self.show_all;
-        Cmd::perform(
-            async move {
-                db.call(move |s| -> juttusihti_core::Result<Box<Data>> {
-                    let summary = s.session_summary(id)?.map(|v| summary_view(s, &v)).transpose()?;
-                    let answer = s.session_answer(id)?.map(|v| answer_view(s, &v)).transpose()?.flatten();
-                    let counts = s.review_counts(id)?;
-                    Ok(Box::new(Data {
-                        // One that cannot be shown is none.
-                        counts: ReviewCounts { has_answer: answer.is_some(), ..counts },
-                        names: s.session_names(id, pending, LIMIT)?,
-                        relationships: s.session_relationships(id, pending, LIMIT)?,
-                        flagged: s.session_flagged(id, pending, LIMIT)?,
-                        on_topic: s.session_on_topic(id, pending, LIMIT)?,
-                        summary,
-                        answer,
-                    }))
-                })
-                .await
-            },
-            move |r| Msg::Loaded(key, r),
-        )
+        Cmd::perform(async move { db.call(move |s| read_data(s, id, pending).map(Box::new)).await }, move |r| {
+            Msg::Loaded(key, r)
+        })
     }
 
     /// Saves a decision; `text` is what the screen says once it is done.
@@ -630,26 +613,44 @@ impl State {
     }
 }
 
-fn summary_view(s: &Store, v: &Value) -> juttusihti_core::Result<SummaryView> {
-    Ok(SummaryView {
-        text: string(&v["summary"]),
-        points: resolve_points(s, &v["key_points"])?,
-        open_questions: strings(&v["open_questions"]),
+/// What a run has to look at. A stored summary or answer of another shape cannot be shown, so it
+/// counts as none, as it does for the runner.
+pub fn counts(s: &Store, id: i64) -> juttusihti_core::Result<ReviewCounts> {
+    Ok(ReviewCounts {
+        has_summary: usable::<Summary>(s.session_summary(id)?).is_some(),
+        has_answer: usable::<Answer>(s.session_answer(id)?).is_some(),
+        ..s.review_counts(id)?
     })
 }
 
-/// None if the stored answer does not say whether the articles answer the question.
-fn answer_view(s: &Store, v: &Value) -> juttusihti_core::Result<Option<AnswerView>> {
-    let Ok(answered) = serde_json::from_value(v["answered"].clone()) else { return Ok(None) };
-    Ok(Some(AnswerView {
-        question: string(&v["question"]),
-        answered,
-        text: string(&v["answer"]),
-        points: resolve_points(s, &v["key_points"])?,
-        open_points: strings(&v["open_points"]),
-        used: v["articles_used"].as_u64().unwrap_or_default(),
-        total: v["articles_total"].as_u64().unwrap_or_default(),
-    }))
+fn read_data(s: &Store, id: i64, pending: bool) -> juttusihti_core::Result<Data> {
+    let summary = s.session_summary(id)?.map(|v| summary_view(s, v)).transpose()?.flatten();
+    let answer = s.session_answer(id)?.map(|v| answer_view(s, v)).transpose()?.flatten();
+    Ok(Data {
+        counts: counts(s, id)?,
+        names: s.session_names(id, pending, LIMIT)?,
+        relationships: s.session_relationships(id, pending, LIMIT)?,
+        flagged: s.session_flagged(id, pending, LIMIT)?,
+        on_topic: s.session_on_topic(id, pending, LIMIT)?,
+        summary,
+        answer,
+    })
+}
+
+/// None if the stored summary is damaged.
+fn summary_view(s: &Store, v: Value) -> juttusihti_core::Result<Option<SummaryView>> {
+    let Some(Summary { summary, key_points, open_questions }) = usable(Some(v)) else { return Ok(None) };
+    Ok(Some(SummaryView { text: summary, points: resolve_points(s, key_points)?, open_questions }))
+}
+
+/// None if the stored answer is damaged.
+fn answer_view(s: &Store, v: Value) -> juttusihti_core::Result<Option<AnswerView>> {
+    let question = v["question"].as_str().unwrap_or_default().to_string();
+    let articles = |key: &str| v[key].as_u64().unwrap_or_default();
+    let (used, total) = (articles("articles_used"), articles("articles_total"));
+    let Some(Answer { answered, answer, key_points, open_points }) = usable(Some(v)) else { return Ok(None) };
+    let points = resolve_points(s, key_points)?;
+    Ok(Some(AnswerView { question, answered, text: answer, points, open_points, used, total }))
 }
 
 /// How well the articles answer the question, when that needs saying.
@@ -662,26 +663,8 @@ fn answered_line(answered: Answered) -> Option<&'static str> {
 }
 
 /// The stored key points, with the titles of the articles they cite.
-fn resolve_points(s: &Store, points: &Value) -> juttusihti_core::Result<Vec<Point>> {
-    array(points)
-        .iter()
-        .map(|p| {
-            let ids: Vec<ArticleId> = array(&p["article_ids"]).iter().filter_map(Value::as_i64).collect();
-            Ok((string(&p["text"]), s.article_titles(&ids)?))
-        })
-        .collect()
-}
-
-fn array(v: &Value) -> &[Value] {
-    v.as_array().map(Vec::as_slice).unwrap_or_default()
-}
-
-fn string(v: &Value) -> String {
-    v.as_str().unwrap_or_default().to_string()
-}
-
-fn strings(v: &Value) -> Vec<String> {
-    array(v).iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+fn resolve_points(s: &Store, points: Vec<KeyPoint>) -> juttusihti_core::Result<Vec<Point>> {
+    points.into_iter().map(|p| Ok((p.text, s.article_titles(&p.article_ids)?))).collect()
 }
 
 /// Each point with links to its articles under it.
@@ -1146,15 +1129,42 @@ mod tests {
             "key_points": [{"text": "P", "article_ids": [article, 999]}],
             "open_points": ["Milloin?"], "articles_used": 1, "articles_total": 2,
         });
-        let a = answer_view(&store, &v).unwrap().unwrap();
+        let a = answer_view(&store, v.clone()).unwrap().unwrap();
         assert_eq!((a.question.as_str(), a.answered, a.text.as_str()), ("Miksi?", Answered::No, "Ei kerrota."));
         assert_eq!(a.points, [("P".to_string(), vec![(article, "T".to_string())])]);
         assert_eq!((a.open_points, a.used, a.total), (vec!["Milloin?".to_string()], 1, 2));
+        let with = |answered: &str| {
+            let mut v = v.clone();
+            v["answered"] = answered.into();
+            v
+        };
         for (word, answered) in [("yes", Answered::Yes), ("partly", Answered::Partly)] {
-            let v = serde_json::json!({ "answered": word });
-            assert_eq!(answer_view(&store, &v).unwrap().unwrap().answered, answered);
+            let v = with(word);
+            assert_eq!(answer_view(&store, v).unwrap().unwrap().answered, answered);
         }
-        assert!(answer_view(&store, &serde_json::json!({ "answered": "perhaps" })).unwrap().is_none());
+        assert!(answer_view(&store, with("perhaps")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_result_of_another_shape_is_no_result() {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = store.create_session(&serde_json::json!({}), &[]).unwrap();
+        for kind in ["summary", "answer"] {
+            let suggestion = juttusihti_core::research::NewSuggestion {
+                session_id: Some(id),
+                kind: kind.into(),
+                payload: serde_json::json!({ "answered": "yes" }),
+                provider: "openai".into(),
+                model: "m".into(),
+                prompt_version: "v".into(),
+                confidence: None,
+                evidence: None,
+            };
+            store.record_suggestion(&suggestion).unwrap();
+        }
+        let d = read_data(&store, id, true).unwrap();
+        assert!(d.summary.is_none() && !d.counts.has_summary, "an empty page");
+        assert!(d.answer.is_none() && !d.counts.has_answer);
     }
 
     #[test]

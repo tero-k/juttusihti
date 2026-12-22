@@ -16,7 +16,7 @@ use crate::ai_run::{cost_text, paid_with, place_lookups_on, places_note, thousan
 use crate::app::Screen;
 use crate::format;
 use crate::icons::{Icon, icon};
-use crate::review::Tab;
+use crate::review::{self, Tab};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
 /// Runs shown before "Show more".
@@ -48,7 +48,7 @@ pub fn read_run(s: &Store, id: i64) -> juttusihti_core::Result<SessionDetail> {
         config: serde_json::from_value(rec.config)?,
         estimate: rec.estimate.map(serde_json::from_value).transpose()?,
         spent: s.session_usage(id)?,
-        counts: s.review_counts(id)?,
+        counts: review::counts(s, id)?,
         place_lookups: place_lookups_on(s),
     })
 }
@@ -254,6 +254,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use juttusihti_core::store::Store;
+    use serde_json::json;
 
     use super::*;
     use crate::db::Db;
@@ -296,6 +297,34 @@ mod tests {
         assert!(!labels(&config(&Task::ALL, None), answered).contains(&"Read the summary"));
         let topic = links(7, &config(&[Task::Relevance], None), ReviewCounts::default());
         assert!(matches!(topic[..], [("Articles on a topic", Msg::OpenFindings(7, Some(Tab::Topic)))]));
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_shown_has_no_link() {
+        let mut store = Store::open_in_memory().unwrap();
+        let c = config(&[Task::Summary], Some("Why?"));
+        let id = store.create_session(&serde_json::to_value(&c).unwrap(), &[]).unwrap();
+        let labels = |summary, answer| -> Vec<&'static str> {
+            for (kind, payload) in [("summary", summary), ("answer", answer)] {
+                let suggestion = juttusihti_core::research::NewSuggestion {
+                    session_id: Some(id),
+                    kind: kind.into(),
+                    payload,
+                    provider: "openai".into(),
+                    model: "m".into(),
+                    prompt_version: "v".into(),
+                    confidence: None,
+                    evidence: None,
+                };
+                store.record_suggestion(&suggestion).unwrap();
+            }
+            links(id, &c, read_run(&store, id).unwrap().counts).into_iter().map(|(label, _)| label).collect()
+        };
+        let answer = |answered| json!({"answered": answered, "answer": "A", "key_points": [], "open_points": []});
+        let summary = json!({"summary": "S", "key_points": [], "open_questions": []});
+        assert_eq!(labels(json!({}), answer("perhaps")), Vec::<&str>::new());
+        assert_eq!(labels(summary, answer("no")), ["Read the answer", "Read the summary"]);
+        assert_eq!(labels(json!([]), json!({"answered": "yes"})), Vec::<&str>::new(), "the latest counts");
     }
 
     #[test]

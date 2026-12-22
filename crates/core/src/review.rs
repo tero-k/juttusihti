@@ -76,6 +76,8 @@ pub struct ReviewCounts {
     pub on_topic: u64,
     /// Whether the run looked for articles on a topic.
     pub has_topic: bool,
+    /// Whether there is one as JSON; only a reader that knows its shape can tell if it can be
+    /// shown. So too for the answer.
     pub has_summary: bool,
     pub has_answer: bool,
 }
