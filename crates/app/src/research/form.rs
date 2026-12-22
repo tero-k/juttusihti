@@ -11,12 +11,12 @@ use juttusihti_core::budget::Limits;
 use juttusihti_core::pricing::{Billing, Micros, Provider, format_usd, usd_to_micros};
 use juttusihti_core::search::SearchQuery;
 use juttusihti_core::servers::{Server, ServerId, ServerRef};
-use juttusihti_core::{Feed, Folder};
+use juttusihti_core::{Feed, Folder, Label};
 
 /// The longest question, in characters.
 pub const QUESTION_MAX: usize = 500;
 
-#[expect(dead_code, reason = "Task 7 shows the examples under the question box")]
+/// Questions to start from, shown under the question box.
 pub const EXAMPLES: [&str; 4] = [
     "What are the main arguments for and against the new energy tax?",
     "How do Yle and Helsingin Sanomat differ in how they cover Russia?",
@@ -58,12 +58,14 @@ pub struct Form {
     pub from: String,
     pub to: String,
     /// The date boxes are shown instead of a quick range.
-    #[expect(dead_code, reason = "Task 7 shows the date boxes only for \"Other dates\"")]
     pub other_dates: bool,
+    /// The quick range last chosen: the last so many days, or this month for 0.
+    range: u32,
     pub query: String,
     pub feeds: BTreeSet<i64>,
     pub folders: BTreeSet<i64>,
     pub labels: BTreeSet<i64>,
+    /// Counts only while the date boxes, where it is ticked, are shown.
     pub require_date: bool,
     pub provider: Provider,
     pub pay_with: PayWith,
@@ -92,6 +94,7 @@ impl Form {
             from: show_date(range_start(30, today)),
             to: show_date(today),
             other_dates: false,
+            range: 30,
             query: String::new(),
             feeds: BTreeSet::new(),
             folders: BTreeSet::new(),
@@ -177,7 +180,7 @@ impl Form {
                 label_ids: self.labels.iter().copied().collect(),
                 from: Some(from_ts),
                 to: Some(to_ts),
-                require_published_date: self.require_date,
+                require_published_date: self.require_date && self.other_dates,
                 ..Default::default()
             },
             range_label: format!("{} – {}{}", show_date(from), show_date(to), iana_hint()),
@@ -230,7 +233,7 @@ impl Form {
         self.server = d.server;
         self.set_model(d.model().unwrap_or_default());
         self.max_cost =
-            d.max_cost.map_or_else(|| MAX_COST.into(), |c| format_usd(c).trim_start_matches('$').to_string());
+            d.max_cost.map_or_else(|| MAX_COST.into(), |c| limit_usd(c).trim_start_matches('$').to_string());
         self.max_tokens = d.max_tokens.map_or_else(|| MAX_TOKENS.into(), |t| t.to_string());
         self.applied = Some(new);
         true
@@ -269,15 +272,29 @@ impl Form {
 
     /// Sets the dates to a quick range ending `today`: the last `days` days, or this month for 0.
     pub fn set_range(&mut self, days: u32, today: Date) {
+        self.other_dates = false;
+        self.range = days;
         self.from = show_date(range_start(days, today));
         self.to = show_date(today);
     }
 
-    /// The quick range ("7 days", "30 days" or "This month") the dates match, if any.
-    pub fn current_range(&self, today: Date) -> Option<u32> {
-        [7, 30, 0]
-            .into_iter()
-            .find(|&days| self.from == show_date(range_start(days, today)) && self.to == show_date(today))
+    /// The quick range in use; none while other dates are typed.
+    pub fn current_range(&self) -> Option<u32> {
+        (!self.other_dates).then_some(self.range)
+    }
+
+    /// Moves a quick range chosen on an earlier day to end `today`.
+    pub fn refresh_range(&mut self, today: Date) {
+        if let Some(days) = self.current_range() {
+            self.set_range(days, today);
+        }
+    }
+
+    /// Drops chosen feeds, folders and labels that no longer exist.
+    pub fn keep_existing(&mut self, feeds: &[Feed], folders: &[Folder], labels: &[Label]) {
+        self.feeds.retain(|id| feeds.iter().any(|f| f.id == *id));
+        self.folders.retain(|id| folders.iter().any(|f| f.id == *id));
+        self.labels.retain(|id| labels.iter().any(|l| l.id == *id));
     }
 
     /// "All sources", "Yle.fi | Tuoreimmat" or "3 sources · 2 labels".
@@ -314,7 +331,7 @@ impl Form {
             Depth::FullText => "headlines and archived text",
         };
         let cost = match self.cost_limit() {
-            Ok(Some(c)) => format!("at most {}", format_usd(c)),
+            Ok(Some(c)) => format!("at most {}", limit_usd(c)),
             Ok(None) => "no cost limit".into(),
             // Shown as typed; the problem itself stands at the field.
             Err(_) => format!("at most {}", self.max_cost.trim()),
@@ -323,7 +340,6 @@ impl Form {
     }
 
     /// `d` with the provider, model and way to pay chosen here, for `ai_setup::readiness`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 7 checks the credentials before offering to send"))]
     pub fn as_defaults(&self, d: &AiDefaults) -> AiDefaults {
         let model = self.model.trim();
         let mut d = AiDefaults {
@@ -344,8 +360,7 @@ pub fn sends_text(config: &AnalysisConfig) -> String {
         Depth::HeadlinesAndDescriptions => "the headline and description",
         Depth::FullText => "the headline and archived text",
     };
-    let to = config.server.as_ref().map_or(config.provider.label(), |s| &s.name);
-    let mut text = format!("Sends {content} of each article to {to}.");
+    let mut text = format!("Sends {content} of each article to {}.", config.sent_to());
     if config.question().is_some() {
         text.push_str(" Your question goes too, with each article's source and date.");
     }
@@ -355,6 +370,22 @@ pub fn sends_text(config: &AnalysisConfig) -> String {
         text.push_str(" Uses your ChatGPT plan.");
     }
     text
+}
+
+/// The first line of a question, for showing it in one row.
+pub fn first_line(question: &str) -> String {
+    const SHOWN: usize = 80;
+    let line = question.trim().lines().next().unwrap_or_default();
+    if line.chars().count() <= SHOWN {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(SHOWN).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// A cost limit: two decimals when it is whole cents, else as costs are shown.
+pub fn limit_usd(limit: Micros) -> String {
+    if limit.is_multiple_of(10_000) { format!("${:.2}", limit as f64 / 1_000_000.0) } else { format_usd(limit) }
 }
 
 /// The provider's recommended fast model; empty for a self-hosted server, whose model is picked.
@@ -489,7 +520,7 @@ mod tests {
         let mut f = form();
         let d = AiDefaults::default();
         assert!(f.apply_defaults(&d));
-        assert_eq!((f.provider, f.model.as_str(), f.max_cost.as_str()), (Provider::Openai, "gpt-6-luna", "0.2500"));
+        assert_eq!((f.provider, f.model.as_str(), f.max_cost.as_str()), (Provider::Openai, "gpt-6-luna", "0.25"));
         assert_eq!(f.tasks, d.tasks);
         assert_eq!((f.max_articles.as_str(), f.max_tokens.as_str()), ("500", "500000"));
 
@@ -581,6 +612,38 @@ mod tests {
             "Sends the headline and description of each article to OpenAI. Your question goes too, with each \
              article's source and date. Uses your ChatGPT plan, and API credit for the clickbait check."
         );
+    }
+
+    #[test]
+    fn whole_cents_show_two_decimals() {
+        let texts = [0, 10_000, 250_000, 1_000_000, 12_500, 2_505_000].map(limit_usd);
+        assert_eq!(texts, ["$0.00", "$0.01", "$0.25", "$1.00", "$0.0125", "$2.50"]);
+        let quarter = Form { max_cost: "0.25".into(), ..form() };
+        assert!(quarter.how_text(None).ends_with(" · at most $0.25"));
+    }
+
+    #[test]
+    fn a_question_shows_as_one_line() {
+        assert_eq!(first_line(" Why?\nAnd how? "), "Why?");
+        assert_eq!(first_line(&"ä".repeat(80)), "ä".repeat(80));
+        assert_eq!(first_line(&"ä".repeat(81)), format!("{}…", "ä".repeat(80)));
+    }
+
+    #[test]
+    fn a_quick_range_follows_the_day() {
+        let mut f = form();
+        assert_eq!(f.current_range(), Some(30));
+        f.set_range(7, today());
+        f.refresh_range(today().tomorrow().unwrap());
+        assert_eq!((f.from.as_str(), f.to.as_str()), ("17.12.2026", "23.12.2026"));
+        f.other_dates = true;
+        f.require_date = true;
+        f.refresh_range(today());
+        assert_eq!((f.current_range(), f.to.as_str()), (None, "23.12.2026"));
+        assert!(config(&f).unwrap().scope.require_published_date);
+        // Its box is out of sight with a quick range, so it does not count.
+        f.set_range(30, today());
+        assert!(!config(&f).unwrap().scope.require_published_date);
     }
 
     #[test]

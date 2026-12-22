@@ -14,7 +14,7 @@ use juttusihti_core::estimate::{Estimate, unknown_price_note};
 use juttusihti_core::pricing::{Billing, Catalog, Provider};
 use juttusihti_core::search::SearchQuery;
 
-use crate::ai_run::{RunEvent, cost_text, places_note, run_session, thousands};
+use crate::ai_run::{RunEvent, cost_text, outcome_text, places_note, run_session, thousands};
 use crate::ai_setup;
 use crate::db::Db;
 use crate::icons::{Icon, icon};
@@ -281,38 +281,8 @@ impl State {
             Msg::Run(RunEvent::Finished(result)) => {
                 let session = self.run.take().map(|r| r.session);
                 let billing = self.estimate.as_ref().map(|(c, _)| c.billing);
-                self.result = Some((
-                    result.map(|s| {
-                        let status = s.final_status.map(|st| st.as_str()).unwrap_or("finished");
-                        // The reason a run stopped, as a sentence, and where to resume it.
-                        let why = s.stop_reason.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(|w| {
-                            let end = if w.ends_with('.') { "" } else { "." };
-                            let resume = if status == "paused" { " Resume it under Custom analysis." } else { "" };
-                            format!("{w}{end}{resume} So far")
-                        });
-                        let what = match (status, why) {
-                            ("completed", _) => "Done".to_string(),
-                            (_, Some(why)) => format!("Stopped ({status}). {why}"),
-                            (_, None) => format!("Stopped ({status})"),
-                        };
-                        let mut line = format!(
-                            "{what}: {} results from {} requests, {} tokens, {}.",
-                            s.suggestions,
-                            s.calls,
-                            thousands(s.usage.total()),
-                            cost_text(billing, s.cost)
-                        );
-                        let h = &s.headlines;
-                        if h.considered > 0 {
-                            line.push_str(&format!(
-                                " {} of {} headlines looked like clickbait; {} kept as they are.",
-                                h.clickbait, h.considered, h.rewrites_avoided
-                            ));
-                        }
-                        line
-                    }),
-                    session,
-                ));
+                self.result =
+                    Some((result.map(|s| outcome_text(&s, billing, " Resume it under Custom analysis.")), session));
                 self.finished_unseen = !self.open;
                 // Articles are now cached for these tasks: refresh the numbers.
                 return self.estimate();

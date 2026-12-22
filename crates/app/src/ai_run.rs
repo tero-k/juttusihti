@@ -318,6 +318,37 @@ pub fn cost_text(billing: Option<Billing>, cost: Option<Micros>) -> String {
     }
 }
 
+/// How a run ended, in one line. `resume` says where a paused run is resumed, if that is not at hand.
+pub fn outcome_text(s: &RunSummary, billing: Option<Billing>, resume: &str) -> String {
+    let status = s.final_status.map(|st| st.as_str()).unwrap_or("finished");
+    // The reason a run stopped, as a sentence, and where to resume it.
+    let why = s.stop_reason.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(|w| {
+        let end = if w.ends_with('.') { "" } else { "." };
+        let resume = if status == "paused" { resume } else { "" };
+        format!("{w}{end}{resume} So far")
+    });
+    let what = match (status, why) {
+        ("completed", _) => "Done".to_string(),
+        (_, Some(why)) => format!("Stopped ({status}). {why}"),
+        (_, None) => format!("Stopped ({status})"),
+    };
+    let mut line = format!(
+        "{what}: {} results from {} requests, {} tokens, {}.",
+        s.suggestions,
+        s.calls,
+        thousands(s.usage.total()),
+        cost_text(billing, s.cost)
+    );
+    let h = &s.headlines;
+    if h.considered > 0 {
+        line.push_str(&format!(
+            " {} of {} headlines looked like clickbait; {} kept as they are.",
+            h.clickbait, h.considered, h.rewrites_avoided
+        ));
+    }
+    line
+}
+
 pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -462,6 +493,27 @@ mod tests {
         assert_eq!(cost_text(Some(Billing::ApiKey), Some(1_200)), "$0.0012");
         assert_eq!(cost_text(Some(Billing::ApiKey), None), "cost unknown");
         assert_eq!(cost_text(Some(Billing::OwnServer), Some(0)), "$0 (your server)");
+    }
+
+    #[test]
+    fn the_outcome_says_how_a_run_ended() {
+        let paused = RunSummary {
+            final_status: Some(SessionStatus::Paused),
+            stop_reason: Some("cost budget would be exceeded".into()),
+            suggestions: 3,
+            calls: 2,
+            cost: Some(1_200),
+            ..Default::default()
+        };
+        let end = "So far: 3 results from 2 requests, 0 tokens, $0.0012.";
+        let text = |resume| outcome_text(&paused, Some(Billing::ApiKey), resume);
+        assert_eq!(text(""), format!("Stopped (paused). cost budget would be exceeded. {end}"));
+        assert_eq!(
+            text(" Resume it under Custom analysis."),
+            format!("Stopped (paused). cost budget would be exceeded. Resume it under Custom analysis. {end}")
+        );
+        let done = RunSummary { final_status: Some(SessionStatus::Completed), ..paused };
+        assert!(outcome_text(&done, Some(Billing::ApiKey), " Resume.").starts_with("Done: 3 results"));
     }
 
     #[test]

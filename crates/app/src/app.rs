@@ -1513,11 +1513,17 @@ impl App {
                 }
             }
             Message::Reports(msg) => self.reports.update(msg).map(Message::Reports),
-            Message::Research(crate::research::Msg::ReviewSession(id)) => {
+            Message::Research(crate::research::Msg::OpenFindings(id, tab)) => {
                 self.screen = Screen::Review;
-                self.review.open(id, None).map(Message::Review)
+                self.review.open(id, tab).map(Message::Review)
             }
-            Message::Research(msg) => self.research.update(msg).map(Message::Research),
+            Message::Research(crate::research::Msg::OpenScreen(screen)) => self.update(Message::ShowScreen(screen)),
+            Message::Research(msg) => {
+                // A finished run may have rewritten headlines and added labels and categories.
+                let finished = matches!(msg, crate::research::Msg::Run(crate::ai_run::RunEvent::Finished(_)));
+                let task = self.research.update(msg).map(Message::Research);
+                if finished { Task::batch([task, self.load_list(), self.load_categories()]) } else { task }
+            }
             Message::Labels(msg) => {
                 // Creates, renames, merges and deletes change the label filter's choices.
                 let changed = matches!(msg, crate::labels::Msg::Done(_));
@@ -3787,6 +3793,19 @@ mod tests {
             let _ = app.update(Message::Review(crate::review::Msg::OpenScreen(screen)));
             assert_eq!(app.screen, screen);
         }
+    }
+
+    #[test]
+    fn custom_analysis_opens_the_screens_it_links_to() {
+        let (mut app, _) = app_with_feed();
+        for screen in [Screen::Providers, Screen::Map, Screen::Labels, Screen::Reader] {
+            let _ = app.update(Message::ShowScreen(Screen::Research));
+            let _ = app.update(Message::Research(crate::research::Msg::OpenScreen(screen)));
+            assert_eq!(app.screen, screen);
+        }
+        let tab = Some(crate::review::Tab::Answer);
+        let _ = app.update(Message::Research(crate::research::Msg::OpenFindings(7, tab)));
+        assert_eq!(app.screen, Screen::Review);
     }
 
     #[test]

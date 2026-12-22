@@ -348,6 +348,23 @@ pub fn text_input(theme: &Theme, status: ti::Status) -> ti::Style {
     }
 }
 
+/// A text field of several lines, looking like [`text_input`].
+pub fn text_area(theme: &Theme, status: te::Status) -> te::Style {
+    let t = tokens(theme);
+    let edge = match status {
+        te::Status::Active | te::Status::Disabled => t.line,
+        te::Status::Hovered => t.muted,
+        te::Status::Focused { .. } => t.accent,
+    };
+    te::Style {
+        background: Background::Color(t.pane),
+        border: border::rounded(RADIUS).width(1.0).color(edge),
+        placeholder: t.faint,
+        value: if status == te::Status::Disabled { t.faint } else { t.text },
+        selection: Color { a: 0.35, ..t.accent },
+    }
+}
+
 /// The article body: read-only text that looks like plain body text but can be selected.
 pub fn reader_text(theme: &Theme, _status: te::Status) -> te::Style {
     let t = tokens(theme);
@@ -684,6 +701,8 @@ mod tests {
             ("app.rs", include_str!("app.rs")),
             ("reports.rs", include_str!("reports.rs")),
             ("research.rs", include_str!("research.rs")),
+            ("research/page.rs", include_str!("research/page.rs")),
+            ("research/runs.rs", include_str!("research/runs.rs")),
             ("review.rs", include_str!("review.rs")),
             ("labels.rs", include_str!("labels.rs")),
             ("organise.rs", include_str!("organise.rs")),

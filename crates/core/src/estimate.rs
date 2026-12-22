@@ -485,7 +485,8 @@ pub fn estimate(
     match price {
         None => warnings.push(format!(
             "No price is known for {} on {}. Cost is unknown; you must accept that before a paid run.",
-            config.model, config.provider
+            config.model,
+            config.sent_to()
         )),
         Some(p) if expected_cost.is_none() => {
             warnings.push(format!("Pricing for {} is incomplete; cost is unknown.", p.model))

@@ -191,6 +191,11 @@ impl AnalysisConfig {
         asked(self.question.as_deref())
     }
 
+    /// Who the articles are sent to: the self-hosted server's name, else the provider's.
+    pub fn sent_to(&self) -> &str {
+        self.server.as_ref().map_or(self.provider.label(), |s| &s.name)
+    }
+
     /// Requests in flight at once (at least one).
     pub fn parallel_requests(&self) -> usize {
         self.parallel_requests.clamp(1, 32) as usize
