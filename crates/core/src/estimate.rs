@@ -6,7 +6,7 @@
 //! counting can refine them later with the user's consent. Results are
 //! estimates with a range, never invoices.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,10 @@ pub struct StageTotals {
 pub struct Estimate {
     pub stats: crate::analysis::ScopeStats,
     pub candidate_pairs: u64,
+    /// Distinct articles whose text would be sent. Estimates saved before it
+    /// was counted have 0.
+    #[serde(default)]
+    pub to_send: u64,
     pub stages: Vec<StageTotals>,
     pub requests: u64,
     pub scenarios: BTreeMap<Scenario, ScenarioTotals>,
@@ -321,6 +325,17 @@ fn scenario_totals(
     }
 }
 
+/// How many distinct articles have their text sent in a run over `scope`.
+fn articles_to_send(config: &AnalysisConfig, scope: &Scope) -> u64 {
+    // The summary reads every article, whatever is stored about it.
+    if config.tasks.contains(&Task::Summary) {
+        return scope.records.len() as u64;
+    }
+    let mut ids: BTreeSet<i64> = scope.needs_processing.iter().copied().collect();
+    ids.extend(scope.candidates.iter().flat_map(|c| [c.a, c.b]));
+    ids.len() as u64
+}
+
 /// Estimates a run. `today` selects dated prices.
 pub fn estimate(
     config: &AnalysisConfig,
@@ -483,6 +498,7 @@ pub fn estimate(
     Estimate {
         stats: scope.stats.clone(),
         candidate_pairs: scope.candidates.len() as u64,
+        to_send: articles_to_send(config, scope),
         stages,
         requests: requests.len() as u64,
         scenarios,

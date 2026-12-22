@@ -15,7 +15,7 @@ use crate::normalize::{normalize_text, sha256_hex};
 use crate::pricing::{Billing, Provider};
 use crate::search::{SearchQuery, build_where};
 use crate::store::Store;
-use crate::{ArticleId, Result};
+use crate::{ArticleId, Error, Result};
 
 /// Bumped whenever a task's prompt changes, so cached results are not reused
 /// across incompatible prompts.
@@ -280,6 +280,10 @@ pub struct ScopeStats {
     pub truncated: u64,
     /// Duplicate pairs found locally (no AI needed).
     pub local_duplicates: u64,
+    /// Candidate story pairs left out because they were compared earlier.
+    /// Estimates saved before it was counted have none.
+    #[serde(default)]
+    pub pairs_reused: u64,
 }
 
 /// The locally prepared scope for an analysis.
@@ -292,6 +296,7 @@ pub struct Scope {
     pub needs_processing: Vec<ArticleId>,
     /// Every selected id, including duplicates (the session snapshot).
     pub selected_ids: Vec<ArticleId>,
+    /// Pairs still to compare.
     pub candidates: Vec<Candidate>,
 }
 
@@ -314,9 +319,20 @@ pub struct SessionSummary {
     pub model: String,
 }
 
+/// Which stored results count as done. `session` is the run being started or
+/// resumed. Made by [`Store::reuse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reuse {
+    /// Results stored at this time or later are done.
+    since: i64,
+    session: Option<i64>,
+}
+
 /// Cache key for one article and task.
 /// A self-hosted server's results are kept apart per server; for the cloud
-/// providers the key is what it always was.
+/// providers the key is what it always was. Relevance is judged against a
+/// topic, so its key always names one, also when it is empty; results from
+/// before that never match.
 pub fn cache_key(
     content_hash: &str,
     provider: Provider,
@@ -324,12 +340,25 @@ pub fn cache_key(
     model: &str,
     task: Task,
     depth: Depth,
+    topic: Option<&str>,
 ) -> String {
     let provider = match server {
         Some(id) => format!("openai_compatible:{id}"),
         None => serde_json::to_string(&provider).unwrap_or_default(),
     };
-    sha256_hex(&format!("{content_hash}|{provider}|{model}|{}|{PROMPT_VERSION}|{}", task.key(), depth.key()))
+    let mut key = format!("{content_hash}|{provider}|{model}|{}|{PROMPT_VERSION}|{}", task.key(), depth.key());
+    if task == Task::Relevance {
+        key.push_str(&format!("|topic:{}", topic.unwrap_or_default().trim().to_lowercase()));
+    }
+    sha256_hex(&key)
+}
+
+/// Cache key for one compared pair of articles.
+pub fn pair_key(a: &ArticleRecord, b: &ArticleRecord, config: &AnalysisConfig) -> String {
+    sha256_hex(&format!(
+        "pair|{}|{}|{:?}|{}|{PROMPT_VERSION}|{:?}",
+        a.content_hash, b.content_hash, config.provider, config.model, config.depth
+    ))
 }
 
 /// Cache key for one article's clickbait probability. The threshold is not
@@ -469,7 +498,7 @@ impl Store {
     /// lookup and candidate generation. Read-only.
     pub fn analysis_scope(&self, config: &AnalysisConfig) -> Result<Scope> {
         let (from_where, params, _) = build_where(&config.scope)?;
-        self.scope_from(config, &from_where, params)
+        self.scope_from(config, self.reuse(config, None)?, &from_where, params)
     }
 
     /// Rebuilds the scope of a saved session from its article snapshot, so a
@@ -477,10 +506,16 @@ impl Store {
     pub fn session_scope(&self, session_id: i64, config: &AnalysisConfig) -> Result<Scope> {
         let from_where =
             " FROM articles a JOIN analysis_session_articles s ON s.article_id = a.id WHERE s.session_id = ?";
-        self.scope_from(config, from_where, vec![Value::Integer(session_id)])
+        self.scope_from(config, self.reuse(config, Some(session_id))?, from_where, vec![Value::Integer(session_id)])
     }
 
-    fn scope_from(&self, config: &AnalysisConfig, from_where: &str, mut params: Vec<Value>) -> Result<Scope> {
+    fn scope_from(
+        &self,
+        config: &AnalysisConfig,
+        reuse: Reuse,
+        from_where: &str,
+        mut params: Vec<Value>,
+    ) -> Result<Scope> {
         let conn = self.conn();
         let matched: i64 =
             conn.query_row(&format!("SELECT count(*){from_where}"), params_from_iter(params.iter()), |r| r.get(0))?;
@@ -545,7 +580,7 @@ impl Store {
         let mut needs_processing = Vec::new();
         if config.tasks.iter().any(|t| t.per_article()) {
             for r in &records {
-                if self.open_tasks(config, r, config.reuse_cached)?.is_empty() {
+                if self.open_tasks(config, r, reuse)?.is_empty() {
                     stats.cached += 1;
                 } else {
                     needs_processing.push(r.id);
@@ -554,22 +589,44 @@ impl Store {
         }
         stats.to_process = needs_processing.len() as u64;
 
-        let candidates = if config.tasks.contains(&Task::Related) {
-            candidate_pairs(&records, 7 * 86_400, 5, 5_000)
-        } else {
-            Vec::new()
-        };
+        let mut candidates = Vec::new();
+        if config.tasks.contains(&Task::Related) {
+            let by_id: HashMap<ArticleId, &ArticleRecord> = records.iter().map(|r| (r.id, r)).collect();
+            for c in candidate_pairs(&records, 7 * 86_400, 5, 5_000) {
+                if self.is_reusable(&pair_key(by_id[&c.a], by_id[&c.b], config), reuse)? {
+                    stats.pairs_reused += 1;
+                } else {
+                    candidates.push(c);
+                }
+            }
+        }
         Ok(Scope { stats, records, needs_processing, selected_ids, candidates })
     }
 
-    /// The per-article tasks still to do for one article. With `reuse`, a
-    /// task with a cached result is done. Under the clickbait check, the
-    /// headline task is also done when no rewrite could be grounded (no
-    /// article text) or a cached probability is below the threshold; an
-    /// unclassified headline stays open, to be classified first.
-    pub fn open_tasks(&self, config: &AnalysisConfig, r: &ArticleRecord, reuse: bool) -> Result<BTreeSet<Task>> {
+    /// The stored results that count for a run: every one if the user reuses
+    /// earlier results, otherwise only those stored since `session` was
+    /// created, so resuming it never repeats its own work.
+    pub fn reuse(&self, config: &AnalysisConfig, session: Option<i64>) -> Result<Reuse> {
+        let since = match session {
+            _ if config.reuse_cached => i64::MIN,
+            None => i64::MAX,
+            Some(id) => self
+                .conn()
+                .query_row("SELECT created_at FROM analysis_sessions WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .ok_or(Error::NotFound)?,
+        };
+        Ok(Reuse { since, session })
+    }
+
+    /// The per-article tasks still to do for one article. A task with a
+    /// reusable result is done. So is relevance that `reuse`'s session has
+    /// already judged, whatever key its result was stored under. Under the
+    /// clickbait check, the headline task is also done when no rewrite could
+    /// be grounded (no article text) or a reusable probability is below the
+    /// threshold; an unclassified headline stays open, to be classified first.
+    pub fn open_tasks(&self, config: &AnalysisConfig, r: &ArticleRecord, reuse: Reuse) -> Result<BTreeSet<Task>> {
         let mut open = BTreeSet::new();
-        let mut cached = self.conn().prepare_cached("SELECT 1 FROM ai_result_cache WHERE cache_key = ?1")?;
         for t in config.tasks.iter().copied().filter(|t| t.per_article()) {
             let key = cache_key(
                 &r.content_hash,
@@ -578,8 +635,11 @@ impl Store {
                 &config.model,
                 t,
                 config.depth,
+                config.relevance_criteria.as_deref(),
             );
-            if !(reuse && cached.exists([key])?) {
+            let done =
+                self.is_reusable(&key, reuse)? || (t == Task::Relevance && self.has_relevance(r.id, reuse.session)?);
+            if !done {
                 open.insert(t);
             }
         }
@@ -587,10 +647,9 @@ impl Store {
             && open.contains(&Task::Headlines)
         {
             let settled = r.body.trim().is_empty()
-                || (reuse
-                    && self
-                        .cached_clickbait(&clickbait_key(&r.content_hash, check, config.depth))?
-                        .is_some_and(|p| !check.is_clickbait(p)));
+                || self
+                    .cached_clickbait(&clickbait_key(&r.content_hash, check, config.depth), reuse)?
+                    .is_some_and(|p| !check.is_clickbait(p));
             if settled {
                 open.remove(&Task::Headlines);
             }
@@ -598,12 +657,21 @@ impl Store {
         Ok(open)
     }
 
-    /// A cached clickbait probability.
-    pub fn cached_clickbait(&self, key: &str) -> Result<Option<f64>> {
+    /// Whether the session has judged the article's relevance.
+    fn has_relevance(&self, article: ArticleId, session: Option<i64>) -> Result<bool> {
+        let Some(session) = session else { return Ok(false) };
+        Ok(self
+            .conn()
+            .prepare_cached("SELECT 1 FROM article_relevance WHERE article_id = ?1 AND session_id = ?2")?
+            .exists([article, session])?)
+    }
+
+    /// A reusable clickbait probability.
+    pub fn cached_clickbait(&self, key: &str, reuse: Reuse) -> Result<Option<f64>> {
         let json: Option<String> = self
             .conn()
-            .prepare_cached("SELECT result_json FROM ai_result_cache WHERE cache_key = ?1")?
-            .query_row([key], |r| r.get(0))
+            .prepare_cached("SELECT result_json FROM ai_result_cache WHERE cache_key = ?1 AND created_at >= ?2")?
+            .query_row(rusqlite::params![key, reuse.since], |r| r.get(0))
             .optional()?;
         Ok(json
             .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
@@ -611,25 +679,26 @@ impl Store {
             .filter(|p| (0.0..=1.0).contains(p)))
     }
 
-    /// Stores a per-article AI result for reuse by later runs.
+    /// Stores an AI result for reuse by later runs. A repeated result counts
+    /// as stored by the run that repeated it.
     pub fn cache_result(&self, key: &str, article: ArticleId, task: Task, result: &serde_json::Value) -> Result<()> {
         self.conn().execute(
             "INSERT INTO ai_result_cache(cache_key, article_id, task, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(cache_key) DO UPDATE SET result_json = excluded.result_json",
+             ON CONFLICT(cache_key) DO UPDATE SET result_json = excluded.result_json, created_at = excluded.created_at",
             rusqlite::params![key, article, task.key(), serde_json::to_string(result)?, crate::now()],
         )?;
         Ok(())
     }
 
-    /// Records an estimated session with its article snapshot and moves it
-    /// to `awaiting_approval`. Running still needs an explicit approval step.
+    /// Records an estimated session with a snapshot of `articles` and moves
+    /// it to `awaiting_approval`. Running still needs an explicit approval step.
     pub fn save_estimated_session(
         &mut self,
         config: &AnalysisConfig,
-        scope: &Scope,
+        articles: &[ArticleId],
         estimate: &crate::estimate::Estimate,
     ) -> Result<i64> {
-        let id = self.create_session(&serde_json::to_value(config)?, &scope.selected_ids)?;
+        let id = self.create_session(&serde_json::to_value(config)?, articles)?;
         self.set_session_estimate(id, &serde_json::to_value(estimate)?)?;
         self.set_session_status(id, crate::SessionStatus::AwaitingApproval, None)?;
         Ok(id)
@@ -655,6 +724,15 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether a stored result counts as done for this run.
+    pub fn is_reusable(&self, key: &str, reuse: Reuse) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached("SELECT 1 FROM ai_result_cache WHERE cache_key = ?1 AND created_at >= ?2")?
+            .exists(rusqlite::params![key, reuse.since])?)
+    }
+
+    /// Whether a result is stored at all, for keys that belong to one session.
     pub fn is_cached(&self, key: &str) -> Result<bool> {
         Ok(self.conn().prepare_cached("SELECT 1 FROM ai_result_cache WHERE cache_key = ?1")?.exists([key])?)
     }
@@ -773,24 +851,28 @@ mod tests {
 
     #[test]
     fn cache_key_depends_on_every_input() {
-        let base = cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines);
-        assert_ne!(base, cache_key("h2", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines));
-        assert_ne!(base, cache_key("h", Provider::Openai, None, "m", Task::Labels, Depth::Headlines));
-        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m2", Task::Labels, Depth::Headlines));
-        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m", Task::Entities, Depth::Headlines));
-        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::FullText));
+        let base = cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines, None);
+        assert_ne!(base, cache_key("h2", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines, None));
+        assert_ne!(base, cache_key("h", Provider::Openai, None, "m", Task::Labels, Depth::Headlines, None));
+        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m2", Task::Labels, Depth::Headlines, None));
+        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m", Task::Entities, Depth::Headlines, None));
+        assert_ne!(base, cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::FullText, None));
+        let about = |topic| cache_key("h", Provider::Anthropic, None, "m", Task::Relevance, Depth::Headlines, topic);
+        assert_ne!(about(Some("energia")), about(Some("vaalit")));
+        assert_eq!(about(Some("energia")), about(Some(" Energia ")));
+        assert_eq!(about(None), about(Some(" ")));
     }
 
     #[test]
     fn cache_key_for_servers_differs_and_cloud_keys_unchanged() {
         assert_eq!(
-            cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines),
+            cache_key("h", Provider::Anthropic, None, "m", Task::Labels, Depth::Headlines, None),
             "6009af300d16a7b8fae0ab36b5db380e2db73fa6bd36e0baeeb2c29e22114109",
             "keys of existing providers must not change"
         );
-        let one = cache_key("h", Provider::OpenaiCompatible, Some(1), "m", Task::Labels, Depth::Headlines);
-        let two = cache_key("h", Provider::OpenaiCompatible, Some(2), "m", Task::Labels, Depth::Headlines);
+        let one = cache_key("h", Provider::OpenaiCompatible, Some(1), "m", Task::Labels, Depth::Headlines, None);
+        let two = cache_key("h", Provider::OpenaiCompatible, Some(2), "m", Task::Labels, Depth::Headlines, None);
         assert_ne!(one, two);
-        assert_ne!(one, cache_key("h", Provider::OpenaiCompatible, None, "m", Task::Labels, Depth::Headlines));
+        assert_ne!(one, cache_key("h", Provider::OpenaiCompatible, None, "m", Task::Labels, Depth::Headlines, None));
     }
 }

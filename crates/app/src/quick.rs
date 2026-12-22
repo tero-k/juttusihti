@@ -240,7 +240,7 @@ impl State {
                             s.set_ai_defaults(&remembered)?;
                             // Rebuild the scope so the snapshot matches the data now.
                             let scope = s.analysis_scope(&config)?;
-                            s.save_estimated_session(&config, &scope, &estimate)
+                            s.save_estimated_session(&config, &scope.selected_ids, &estimate)
                         })
                         .await
                     },

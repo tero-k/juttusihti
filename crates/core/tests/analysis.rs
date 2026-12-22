@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use juttusihti_core::analysis::{AnalysisConfig, ClickbaitCheck, Depth, Task, cache_key, clickbait_key};
+use juttusihti_core::analysis::{
+    AnalysisConfig, ClickbaitCheck, Depth, Scope, Task, cache_key, clickbait_key, pair_key,
+};
 use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::{Scenario, Stage, estimate};
 use juttusihti_core::pricing::{Billing, Catalog, Provider};
@@ -131,7 +133,7 @@ fn cached_results_are_not_counted_again() {
     let scope = s.analysis_scope(&cfg).unwrap();
     let first = &scope.records[0];
     for t in [Task::Labels, Task::Entities] {
-        let key = cache_key(&first.content_hash, cfg.provider, None, &cfg.model, t, cfg.depth);
+        let key = cache_key(&first.content_hash, cfg.provider, None, &cfg.model, t, cfg.depth, None);
         s.cache_result(&key, first.id, t, &serde_json::json!({"ok": true})).unwrap();
     }
     let again = s.analysis_scope(&cfg).unwrap();
@@ -176,13 +178,16 @@ fn clickbait_check_plans_its_own_stage_and_settles_headlines() {
     let key = |r: &juttusihti_core::analysis::ArticleRecord| clickbait_key(&r.content_hash, &cfg.clickbait, cfg.depth);
     s.cache_result(&key(low), low.id, Task::Headlines, &serde_json::json!({"probability": 0.2})).unwrap();
     s.cache_result(&key(high), high.id, Task::Headlines, &serde_json::json!({"probability": 0.7})).unwrap();
-    assert_eq!(s.cached_clickbait(&key(low)).unwrap(), Some(0.2));
-    assert!(s.open_tasks(&cfg, low, true).unwrap().is_empty());
-    assert!(s.open_tasks(&cfg, high, true).unwrap().contains(&Task::Headlines));
-    assert!(s.open_tasks(&cfg, low, false).unwrap().contains(&Task::Headlines), "reuse can be turned off");
+    let any = s.reuse(&cfg, None).unwrap();
+    let none = s.reuse(&AnalysisConfig { reuse_cached: false, ..cfg.clone() }, None).unwrap();
+    assert_eq!(s.cached_clickbait(&key(low), any).unwrap(), Some(0.2));
+    assert_eq!(s.cached_clickbait(&key(low), none).unwrap(), None);
+    assert!(s.open_tasks(&cfg, low, any).unwrap().is_empty());
+    assert!(s.open_tasks(&cfg, high, any).unwrap().contains(&Task::Headlines));
+    assert!(s.open_tasks(&cfg, low, none).unwrap().contains(&Task::Headlines), "reuse can be turned off");
     let mut strict = cfg.clone();
     strict.clickbait.threshold_percent = 15;
-    assert!(s.open_tasks(&strict, low, true).unwrap().contains(&Task::Headlines));
+    assert!(s.open_tasks(&strict, low, any).unwrap().contains(&Task::Headlines));
     assert_eq!(s.analysis_scope(&cfg).unwrap().needs_processing.len(), 2);
 
     // Not on other providers, on a ChatGPT plan, or with headlines only.
@@ -364,7 +369,7 @@ fn estimated_session_snapshots_scope_and_awaits_approval() {
     let cfg = config(&[Task::Labels]);
     let scope = s.analysis_scope(&cfg).unwrap();
     let e = estimate(&cfg, &scope, 0, &Catalog::builtin(), today());
-    let id = s.save_estimated_session(&cfg, &scope, &e).unwrap();
+    let id = s.save_estimated_session(&cfg, &scope.selected_ids, &e).unwrap();
     let rec = s.session(id).unwrap();
     assert_eq!(rec.status, SessionStatus::AwaitingApproval);
     let back: AnalysisConfig = serde_json::from_value(rec.config).unwrap();
@@ -400,7 +405,7 @@ fn fulltext_depth_uses_fetched_text_and_new_cache_key() {
     let before = s.analysis_scope(&cfg).unwrap();
     let first = before.records[0].clone();
     assert!(!first.body.contains("Arkistoitu"));
-    let key = cache_key(&first.content_hash, cfg.provider, None, &cfg.model, Task::Labels, cfg.depth);
+    let key = cache_key(&first.content_hash, cfg.provider, None, &cfg.model, Task::Labels, cfg.depth, None);
     s.cache_result(&key, first.id, Task::Labels, &serde_json::json!({"ok": true})).unwrap();
     assert_eq!(s.analysis_scope(&cfg).unwrap().stats.cached, 1);
 
@@ -419,4 +424,149 @@ fn fulltext_depth_uses_fetched_text_and_new_cache_key() {
     let hd_rec = hd_scope.records.iter().find(|r| r.id == first.id).unwrap();
     assert_eq!(hd_rec.content_hash, first.content_hash);
     assert!(!hd_rec.body.contains("Arkistoitu"));
+}
+
+/// Stores a result of `task` for every record of the scope, as a run would.
+fn cache_all(s: &Store, cfg: &AnalysisConfig, scope: &Scope, task: Task) {
+    for r in &scope.records {
+        let topic = cfg.relevance_criteria.as_deref();
+        let key = cache_key(&r.content_hash, cfg.provider, None, &cfg.model, task, cfg.depth, topic);
+        s.cache_result(&key, r.id, task, &serde_json::json!({"ok": true})).unwrap();
+    }
+}
+
+/// The distinct articles in the scope's candidate pairs.
+fn articles_in_pairs(scope: &Scope) -> u64 {
+    scope.candidates.iter().flat_map(|c| [c.a, c.b]).collect::<BTreeSet<_>>().len() as u64
+}
+
+#[test]
+fn a_new_topic_is_not_already_done() {
+    let s = seeded();
+    let about = |topic: &str| AnalysisConfig { relevance_criteria: Some(topic.into()), ..config(&[Task::Relevance]) };
+    let cfg = about("energia");
+    let scope = s.analysis_scope(&cfg).unwrap();
+    cache_all(&s, &cfg, &scope, Task::Relevance);
+    assert_eq!(s.analysis_scope(&cfg).unwrap().stats.to_process, 0);
+    assert_eq!(s.analysis_scope(&about(" Energia ")).unwrap().stats.to_process, 0, "the same topic");
+    assert_eq!(s.analysis_scope(&about("vaalit")).unwrap().stats.to_process, scope.stats.distinct);
+
+    // Before the topic was part of it, the relevance key was built like the
+    // other tasks' keys. Such a result never matches, with a topic or without.
+    let s = seeded();
+    let without_topic = |hash: &str, task: &str| {
+        let version = juttusihti_core::analysis::PROMPT_VERSION;
+        juttusihti_core::normalize::sha256_hex(&format!("{hash}|\"anthropic\"|{}|{task}|{version}|hd", cfg.model))
+    };
+    assert_eq!(
+        without_topic("h", "labels"),
+        cache_key("h", cfg.provider, None, &cfg.model, Task::Labels, cfg.depth, Some("energia")),
+        "other tasks' keys are unchanged and ignore the topic"
+    );
+    for r in &scope.records {
+        let before = without_topic(&r.content_hash, "relevance");
+        s.cache_result(&before, r.id, Task::Relevance, &serde_json::json!({"ok": true})).unwrap();
+    }
+    for cfg in [cfg, config(&[Task::Relevance])] {
+        assert_eq!(s.analysis_scope(&cfg).unwrap().stats.to_process, scope.stats.distinct);
+    }
+}
+
+#[test]
+fn reuse_off_ignores_earlier_results_but_not_the_runs_own() {
+    let mut s = seeded();
+    let mut cfg = config(&[Task::Labels]);
+    let scope = s.analysis_scope(&cfg).unwrap();
+    cache_all(&s, &cfg, &scope, Task::Labels);
+    s.conn().execute("UPDATE ai_result_cache SET created_at = created_at - 100", []).unwrap();
+    assert_eq!(s.analysis_scope(&cfg).unwrap().stats.to_process, 0);
+
+    cfg.reuse_cached = false;
+    let fresh = s.analysis_scope(&cfg).unwrap();
+    assert_eq!(fresh.stats.to_process, scope.stats.distinct);
+    let e = estimate(&cfg, &fresh, 0, &Catalog::builtin(), today());
+    let id = s.save_estimated_session(&cfg, &fresh.selected_ids, &e).unwrap();
+    assert_eq!(s.session_scope(id, &cfg).unwrap().stats.to_process, scope.stats.distinct);
+
+    // The run repeats one result: done for this run, not for the next one.
+    let first = &scope.records[0];
+    let key = cache_key(&first.content_hash, cfg.provider, None, &cfg.model, Task::Labels, cfg.depth, None);
+    s.cache_result(&key, first.id, Task::Labels, &serde_json::json!({"ok": true})).unwrap();
+    let resumed = s.session_scope(id, &cfg).unwrap();
+    assert_eq!(resumed.stats.to_process, scope.stats.distinct - 1);
+    assert!(!resumed.needs_processing.contains(&first.id));
+    assert_eq!(s.analysis_scope(&cfg).unwrap().stats.to_process, scope.stats.distinct);
+}
+
+#[test]
+fn compared_pairs_leave_the_estimate() {
+    let s = seeded();
+    let cfg = config(&[Task::Related]);
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let n = scope.candidates.len();
+    assert!(n > 0);
+    assert_eq!(scope.stats.pairs_reused, 0);
+    let find = |id| scope.records.iter().find(|r| r.id == id).unwrap();
+    let c = scope.candidates[0];
+    let key = pair_key(find(c.a), find(c.b), &cfg);
+    s.cache_result(&key, c.a, Task::Related, &serde_json::json!({"suggestion": 1})).unwrap();
+
+    let again = s.analysis_scope(&cfg).unwrap();
+    assert_eq!(again.candidates.len(), n - 1);
+    assert_eq!(again.stats.pairs_reused, 1);
+    let e = estimate(&cfg, &again, 0, &Catalog::builtin(), today());
+    assert_eq!(e.candidate_pairs, n as u64 - 1);
+
+    let fresh = AnalysisConfig { reuse_cached: false, ..cfg };
+    let all = s.analysis_scope(&fresh).unwrap();
+    assert_eq!((all.candidates.len(), all.stats.pairs_reused), (n, 0), "reuse can be turned off");
+}
+
+#[test]
+fn to_send_counts_articles_for_every_kind_of_task() {
+    let s = seeded();
+    let to_send = |tasks: &[Task]| {
+        let cfg = config(tasks);
+        let scope = s.analysis_scope(&cfg).unwrap();
+        (estimate(&cfg, &scope, 0, &Catalog::builtin(), today()).to_send, scope)
+    };
+    let (n, scope) = to_send(&[Task::Related]);
+    assert!(n > 0);
+    assert_eq!(n, articles_in_pairs(&scope));
+    let (n, scope) = to_send(&[Task::Summary]);
+    assert_eq!(n, scope.stats.distinct);
+    let (n, scope) = to_send(&[Task::Labels, Task::Related]);
+    assert_eq!(n, scope.stats.distinct, "an article in both is counted once");
+
+    cache_all(&s, &config(&[Task::Labels]), &scope, Task::Labels);
+    assert_eq!(to_send(&[Task::Labels]).0, 0);
+    let (n, scope) = to_send(&[Task::Labels, Task::Related]);
+    assert!(n > 0);
+    assert_eq!(n, articles_in_pairs(&scope));
+    let (n, scope) = to_send(&[Task::Labels, Task::Summary]);
+    assert_eq!(n, scope.stats.distinct, "a summary reads every article again");
+}
+
+#[test]
+fn a_deleted_article_does_not_stop_the_save() {
+    let mut s = seeded();
+    let cfg = config(&[Task::Labels]);
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let e = estimate(&cfg, &scope, 0, &Catalog::builtin(), today());
+    let mut ids = scope.selected_ids.clone();
+    ids.push(999_999);
+    let id = s.save_estimated_session(&cfg, &ids, &e).unwrap();
+    assert_eq!(s.session_articles(id).unwrap().len(), scope.selected_ids.len());
+}
+
+#[test]
+fn estimates_saved_before_to_send_still_load() {
+    let s = seeded();
+    let cfg = config(&[Task::Labels]);
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let mut v = serde_json::to_value(estimate(&cfg, &scope, 0, &Catalog::builtin(), today())).unwrap();
+    assert!(v.as_object_mut().unwrap().remove("to_send").is_some());
+    assert!(v["stats"].as_object_mut().unwrap().remove("pairs_reused").is_some());
+    let old: juttusihti_core::estimate::Estimate = serde_json::from_value(v).unwrap();
+    assert_eq!((old.to_send, old.stats.pairs_reused), (0, 0));
 }

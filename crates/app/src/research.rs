@@ -608,7 +608,7 @@ impl State {
                         db.call(move |s| {
                             // Rebuild the scope so the snapshot matches the data at save time.
                             let scope = s.analysis_scope(&config)?;
-                            s.save_estimated_session(&config, &scope, &estimate)
+                            s.save_estimated_session(&config, &scope.selected_ids, &estimate)
                         })
                         .await
                     },

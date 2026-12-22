@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use juttusihti_core::analysis::{
-    AnalysisConfig, ArticleRecord, ClickbaitCheck, PROMPT_VERSION, Scope, Task, cache_key as article_cache_key,
-    clickbait_key,
+    AnalysisConfig, ArticleRecord, ClickbaitCheck, PROMPT_VERSION, Reuse, Scope, Task, cache_key as article_cache_key,
+    clickbait_key, pair_key,
 };
 use juttusihti_core::budget::{Guard, Refusal, Reservation};
 use juttusihti_core::normalize::sha256_hex;
@@ -191,6 +191,8 @@ pub struct Runner {
 struct Ctx {
     session: i64,
     config: AnalysisConfig,
+    /// The stored results this run does not repeat.
+    reuse: Reuse,
     price: Option<Price>,
     /// Price of the clickbait check's model.
     check_price: Option<Price>,
@@ -254,6 +256,7 @@ impl Runner {
             .clickbait_check()
             .and_then(|c| self.catalog.price_for(config.provider, &c.model, Billing::ApiKey, today));
         let spent = self.db(|s| s.session_usage(session))?;
+        let reuse = self.db(|s| s.reuse(&config, Some(session)))?;
         let guard = Guard::new(config.limits, spent);
         self.control.reset();
         self.db(|s| s.set_session_status(session, SessionStatus::Running, None))?;
@@ -262,6 +265,7 @@ impl Runner {
         let mut ctx = Ctx {
             session,
             config,
+            reuse,
             price,
             check_price,
             guard,
@@ -481,12 +485,12 @@ impl Runner {
     async fn extraction(&self, ctx: &mut Ctx, scope: &Scope, tasks: &BTreeSet<Task>) -> Result<(), Stop> {
         // Re-check the cache: a resumed run skips work finished earlier. Each
         // article gets only its open tasks.
-        let config = ctx.config.clone();
+        let (config, reuse) = (ctx.config.clone(), ctx.reuse);
         let mut open: Vec<(&ArticleRecord, BTreeSet<Task>)> = scope
             .records
             .iter()
             .filter(|r| scope.needs_processing.contains(&r.id))
-            .map(|r| (r, self.db(|s| s.open_tasks(&config, r, true)).unwrap_or_else(|_| tasks.clone())))
+            .map(|r| (r, self.db(|s| s.open_tasks(&config, r, reuse)).unwrap_or_else(|_| tasks.clone())))
             .filter(|(_, t)| !t.is_empty())
             .collect();
         if let Some(check) = config.clickbait_check() {
@@ -556,15 +560,15 @@ impl Runner {
     // ---- stage 0: clickbait check ------------------------------------------------
 
     /// Rates the open headlines with the Decisions API and closes the
-    /// headline task of those below the threshold. Cached probabilities are
-    /// reused, and articles with the same content are rated once.
+    /// headline task of those below the threshold. Reusable probabilities
+    /// are not asked for again, and articles with the same content are rated once.
     async fn filter_clickbait(
         &self,
         ctx: &mut Ctx,
         check: &ClickbaitCheck,
         open: &mut Vec<(&ArticleRecord, BTreeSet<Task>)>,
     ) -> Result<(), Stop> {
-        let depth = ctx.config.depth;
+        let (depth, reuse) = (ctx.config.depth, ctx.reuse);
         let mut probability: HashMap<&str, f64> = HashMap::new();
         let mut to_rate: Vec<&ArticleRecord> = Vec::new();
         let mut considered = 0;
@@ -574,7 +578,7 @@ impl Runner {
             if probability.contains_key(hash) || to_rate.iter().any(|x| x.content_hash == hash) {
                 continue;
             }
-            match self.db(|s| s.cached_clickbait(&clickbait_key(hash, check, depth))) {
+            match self.db(|s| s.cached_clickbait(&clickbait_key(hash, check, depth), reuse)) {
                 Ok(Some(p)) => {
                     probability.insert(hash, p);
                     ctx.summary.headlines.cached += 1;
@@ -927,6 +931,7 @@ impl Runner {
                     &config.model,
                     *t,
                     config.depth,
+                    config.relevance_criteria.as_deref(),
                 );
                 s.cache_result(&key, rec.id, *t, &payload)?;
             }
@@ -940,20 +945,13 @@ impl Runner {
 
     // ---- stage 2: related stories ----------------------------------------------------
 
-    fn pair_key(ctx: &Ctx, a: &ArticleRecord, b: &ArticleRecord) -> String {
-        sha256_hex(&format!(
-            "pair|{}|{}|{:?}|{}|{PROMPT_VERSION}|{:?}",
-            a.content_hash, b.content_hash, ctx.config.provider, ctx.config.model, ctx.config.depth
-        ))
-    }
-
     async fn related(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
         let find = |id: i64| scope.records.iter().find(|r| r.id == id);
         let pairs: Vec<(&ArticleRecord, &ArticleRecord)> = scope
             .candidates
             .iter()
             .filter_map(|c| Some((find(c.a)?, find(c.b)?)))
-            .filter(|(a, b)| !self.db(|s| s.is_cached(&Self::pair_key(ctx, a, b))).unwrap_or(false))
+            .filter(|(a, b)| !self.db(|s| s.is_reusable(&pair_key(a, b, &ctx.config), ctx.reuse)).unwrap_or(false))
             .collect();
         let batches: Vec<&[(&ArticleRecord, &ArticleRecord)]> = pairs.chunks(PAIR_BATCH).collect();
         self.emit(Progress::Stage { name: "Related-story validation", requests: batches.len() });
@@ -988,7 +986,7 @@ impl Runner {
             Some(v.confidence),
             v.evidence.clone(),
         );
-        let key = Self::pair_key(ctx, a, b);
+        let key = pair_key(a, b, &ctx.config);
         let stored = self.db(|s| {
             let sid = s.record_suggestion(&suggestion)?;
             if let Some(kind) = v.kind {

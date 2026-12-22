@@ -198,7 +198,7 @@ fn session(db: &Arc<Mutex<Store>>, cfg: &AnalysisConfig) -> i64 {
     let mut s = db.lock().unwrap();
     let scope = s.analysis_scope(cfg).unwrap();
     let e = estimate(cfg, &scope, 0, &Catalog::builtin(), "2026-10-25".parse().unwrap());
-    s.save_estimated_session(cfg, &scope, &e).unwrap()
+    s.save_estimated_session(cfg, &scope.selected_ids, &e).unwrap()
 }
 
 fn fast() -> RetryPolicy {
@@ -328,6 +328,62 @@ async fn cached_results_are_reused_by_later_sessions() {
     assert_eq!(r.final_status, Some(SessionStatus::Completed));
     assert_eq!(m.count(), 1, "no new provider calls");
     assert_eq!(r.calls, 0);
+}
+
+#[tokio::test]
+async fn reuse_off_sends_again_and_resume_does_not_repeat() {
+    let db = seed(30); // 32 distinct articles → 2 extraction batches
+    let mut cfg = config(Provider::Anthropic, &[Task::Labels]);
+    let sid = session(&db, &cfg);
+    let m = mock(Arc::new(good_model(Provider::Anthropic))).await;
+    runner(&db, Provider::Anthropic, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    db.lock().unwrap().conn().execute("UPDATE ai_result_cache SET created_at = created_at - 100", []).unwrap();
+
+    cfg.reuse_cached = false;
+    let sid = session(&db, &cfg);
+    let good = good_model(Provider::Anthropic);
+    // Batches are sent in parallel, so fail the second batch by its size, not arrival order.
+    let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if articles_in(&user_text(Provider::Anthropic, &r.body)).len() == 20 {
+            good(r, n)
+        } else {
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        }
+    }))
+    .await;
+    let first = runner(&db, Provider::Anthropic, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(first.final_status, Some(SessionStatus::Failed));
+    let mut sent: Vec<usize> =
+        failing.requests().iter().map(|r| articles_in(&user_text(Provider::Anthropic, &r.body)).len()).collect();
+    sent.sort();
+    assert_eq!(sent, [12, 20], "the earlier results are not reused");
+
+    let m = mock(Arc::new(good_model(Provider::Anthropic))).await;
+    let second = runner(&db, Provider::Anthropic, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(second.final_status, Some(SessionStatus::Completed));
+    assert_eq!(m.count(), 1, "what this run finished is not sent again");
+    assert_eq!(articles_in(&user_text(Provider::Anthropic, &m.requests()[0].body)).len(), 12);
+}
+
+#[tokio::test]
+async fn a_relevance_run_paused_before_the_update_resumes_for_free() {
+    let db = seed(3);
+    let sid = session(&db, &config(Provider::Anthropic, &[Task::Relevance]));
+    let m = mock(Arc::new(good_model(Provider::Anthropic))).await;
+    runner(&db, Provider::Anthropic, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(m.count(), 1);
+    // As an earlier version left it: results stored under keys that no longer match.
+    db.lock()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "UPDATE ai_result_cache SET cache_key = 'old-' || cache_key;
+             UPDATE analysis_sessions SET status = 'paused';",
+        )
+        .unwrap();
+    let r = runner(&db, Provider::Anthropic, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(r.final_status, Some(SessionStatus::Completed));
+    assert_eq!((r.calls, m.count()), (0, 1), "nothing is paid for twice");
 }
 
 #[tokio::test]

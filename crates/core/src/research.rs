@@ -622,6 +622,7 @@ impl Store {
     // ---- analysis sessions ---------------------------------------------
 
     /// Creates a draft session with a stable snapshot of its article ids.
+    /// Articles deleted since they were chosen are left out.
     pub fn create_session(&mut self, config: &serde_json::Value, articles: &[ArticleId]) -> Result<i64> {
         let tx = self.conn_mut().transaction()?;
         tx.execute(
@@ -630,8 +631,10 @@ impl Store {
         )?;
         let id = tx.last_insert_rowid();
         {
-            let mut ins =
-                tx.prepare("INSERT OR IGNORE INTO analysis_session_articles(session_id, article_id) VALUES (?1, ?2)")?;
+            let mut ins = tx.prepare(
+                "INSERT OR IGNORE INTO analysis_session_articles(session_id, article_id)
+                 SELECT ?1, id FROM articles WHERE id = ?2",
+            )?;
             for a in articles {
                 ins.execute(params![id, a])?;
             }
