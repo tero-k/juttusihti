@@ -396,11 +396,16 @@ pub fn clickbait_key(content_hash: &str, check: &ClickbaitCheck, depth: Depth) -
     sha256_hex(&format!("{content_hash}|clickbait|{}|{CLICKBAIT_PROMPT_VERSION}|{}", check.model, depth.key()))
 }
 
-/// Cache key for the partial answer of one group of articles. It belongs to
-/// one session: answers are not reused between runs.
-fn answer_part_key(session: i64, articles: &[ArticleId]) -> String {
+/// What the parts of a run are merged into, as named in their cache keys and
+/// in the cache's `task` column.
+const ANSWER: &str = "answer";
+const SUMMARY_PART: &str = "summary_part";
+
+/// Cache key for the part of `whole` made from one group of articles. It
+/// belongs to one session: parts are not reused between runs.
+fn part_key(whole: &str, session: i64, articles: &[ArticleId]) -> String {
     let ids: Vec<String> = articles.iter().map(ToString::to_string).collect();
-    sha256_hex(&format!("answer|{session}|{}", ids.join(",")))
+    sha256_hex(&format!("{whole}|{session}|{}", ids.join(",")))
 }
 
 fn cut(s: &str, max: usize) -> (String, bool) {
@@ -724,17 +729,37 @@ impl Store {
     /// Stores the partial answer to a run's question for one group of its
     /// articles, so resuming the run does not ask for it again.
     pub fn cache_answer_part(&self, session: i64, articles: &[ArticleId], part: &serde_json::Value) -> Result<()> {
-        self.store_result(&answer_part_key(session, articles), articles.first().copied(), "answer", part)
+        self.store_part(ANSWER, session, articles, part)
     }
 
     /// The stored partial answer for exactly this group of a run's articles.
     pub fn answer_part(&self, session: i64, articles: &[ArticleId]) -> Result<Option<serde_json::Value>> {
+        self.part(ANSWER, session, articles)
+    }
+
+    /// Stores the partial summary of one group of a run's articles, as
+    /// [`Store::cache_answer_part`] does for an answer.
+    pub fn cache_summary_part(&self, session: i64, articles: &[ArticleId], part: &serde_json::Value) -> Result<()> {
+        self.store_part(SUMMARY_PART, session, articles, part)
+    }
+
+    /// The stored partial summary for exactly this group of a run's articles.
+    pub fn summary_part(&self, session: i64, articles: &[ArticleId]) -> Result<Option<serde_json::Value>> {
+        self.part(SUMMARY_PART, session, articles)
+    }
+
+    fn store_part(&self, whole: &str, session: i64, articles: &[ArticleId], part: &serde_json::Value) -> Result<()> {
+        self.store_result(&part_key(whole, session, articles), articles.first().copied(), whole, part)
+    }
+
+    /// A part that cannot be read is an error: it was paid for, so it is not missing.
+    fn part(&self, whole: &str, session: i64, articles: &[ArticleId]) -> Result<Option<serde_json::Value>> {
         let json: Option<String> = self
             .conn()
             .prepare_cached("SELECT result_json FROM ai_result_cache WHERE cache_key = ?1")?
-            .query_row([answer_part_key(session, articles)], |r| r.get(0))
+            .query_row([part_key(whole, session, articles)], |r| r.get(0))
             .optional()?;
-        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
     }
 
     fn store_result(

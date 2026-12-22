@@ -538,11 +538,8 @@ impl Runner {
             (answer, records.len())
         } else {
             // Groups answered before a stop are not asked again.
-            let mut parts: Vec<Option<Answer>> = Vec::with_capacity(groups.len());
-            for ids in &ids {
-                let saved = self.db(|s| s.answer_part(session, ids)).map_err(unreadable)?;
-                parts.push(saved.and_then(|v| serde_json::from_value(v).ok()));
-            }
+            let mut parts: Vec<Option<Answer>> =
+                self.saved_parts(&ids, |s, ids| s.answer_part(session, ids)).map_err(unreadable)?;
             let missing: Vec<usize> = (0..groups.len()).filter(|&g| parts[g].is_none()).collect();
             stage(missing.len() + 1);
             let reqs: Vec<Request> = missing
@@ -594,6 +591,16 @@ impl Runner {
             .map_err(|e| Stop::Failed(format!("could not store the answer: {e}")))?;
         ctx.summary.suggestions += 1;
         Ok(None)
+    }
+
+    /// The stored part of each group, if there is one. A part that cannot be
+    /// read is an error, never a missing one.
+    fn saved_parts<T: serde::de::DeserializeOwned>(
+        &self,
+        groups: &[Vec<i64>],
+        load: impl Fn(&Store, &[i64]) -> juttusihti_core::Result<Option<serde_json::Value>>,
+    ) -> juttusihti_core::Result<Vec<Option<T>>> {
+        self.db(|s| groups.iter().map(|ids| Ok(load(s, ids)?.map(serde_json::from_value).transpose()?)).collect())
     }
 
     /// Each article's source name and local date.
@@ -1132,36 +1139,61 @@ impl Runner {
 
     // ---- stage 3: summary -------------------------------------------------------------
 
+    /// Summarizes every article, in groups that are then merged.
     async fn summarize(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
-        let key = sha256_hex(&format!("summary|session|{}|{PROMPT_VERSION}", ctx.session));
-        if self.db(|s| s.is_cached(&key)).unwrap_or(false) || scope.records.is_empty() {
+        let session = ctx.session;
+        // Paid work that cannot be read is not missing: never ask for it again.
+        let unreadable = |e| Stop::Failed(format!("could not read the saved summary: {e}"));
+        let key = sha256_hex(&format!("summary|session|{session}|{PROMPT_VERSION}"));
+        if self.db(|s| s.is_cached(&key)).map_err(unreadable)? || scope.records.is_empty() {
             return Ok(());
         }
-        let records: Vec<&ArticleRecord> = scope.records.iter().collect();
+        let model = ctx.config.model.clone();
+        let mut records: Vec<&ArticleRecord> = scope.records.iter().collect();
         let allowed: HashSet<i64> = records.iter().map(|r| r.id).collect();
-        let chunks: Vec<&[&ArticleRecord]> = records.chunks(SUMMARY_CHUNK).collect();
-        self.emit(Progress::Stage { name: "Research summary", requests: chunks.len() + usize::from(chunks.len() > 1) });
-        let summary = if chunks.len() == 1 {
-            let req = prompts::summary_request(&ctx.config.model, chunks[0], WHOLE_OUTPUT);
+        // Grouped by id, not by date, so that an updated article shifts no
+        // group (see `answer`). Newest first, as the articles are read.
+        records.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
+        let ids: Vec<Vec<i64>> = records.chunks(SUMMARY_CHUNK).map(|g| g.iter().map(|r| r.id).collect()).collect();
+        // The AI is told no dates, so within a group the order is by date.
+        for group in records.chunks_mut(SUMMARY_CHUNK) {
+            group.sort_unstable_by_key(|r| std::cmp::Reverse((r.effective_at, r.id)));
+        }
+        let groups: Vec<&[&ArticleRecord]> = records.chunks(SUMMARY_CHUNK).collect();
+        let stage = |requests| self.emit(Progress::Stage { name: "Research summary", requests });
+        let summary = if groups.len() == 1 {
+            stage(1);
+            let req = prompts::summary_request(&model, groups[0], WHOLE_OUTPUT);
             self.call_validated(ctx, "summary", &req, |v| prompts::validate_summary(v, &allowed)).await?
         } else {
+            // Groups summarized before a stop are not sent again.
+            let mut parts: Vec<Option<Summary>> =
+                self.saved_parts(&ids, |s, ids| s.summary_part(session, ids)).map_err(unreadable)?;
+            let missing: Vec<usize> = (0..groups.len()).filter(|&g| parts[g].is_none()).collect();
+            stage(missing.len() + 1);
             let reqs: Vec<Request> =
-                chunks.iter().map(|chunk| prompts::summary_request(&ctx.config.model, chunk, GROUP_OUTPUT)).collect();
-            let mut parts: Vec<Option<Summary>> = vec![None; reqs.len()];
+                missing.iter().map(|&g| prompts::summary_request(&model, groups[g], GROUP_OUTPUT)).collect();
             self.run_parallel(
                 ctx,
                 "summary_chunk",
                 &reqs,
                 |_, v| prompts::validate_summary(v, &allowed),
-                |_, _, i, p| parts[i] = Some(p),
+                |this, _, i, part| {
+                    let g = missing[i];
+                    let payload = serde_json::to_value(&part).unwrap_or_default();
+                    if let Err(e) = this.db(|s| s.cache_summary_part(session, &ids[g], &payload)) {
+                        tracing::error!(error = %e, "could not store a partial summary");
+                    }
+                    parts[g] = Some(part);
+                },
             )
             .await?;
-            // Partials stay in chronological chunk order.
+            // Partials stay in group order.
             let partials: Vec<Summary> = parts.into_iter().flatten().collect();
             if partials.is_empty() {
                 None
             } else {
-                let req = prompts::final_summary_request(&ctx.config.model, &partials, WHOLE_OUTPUT);
+                let req = prompts::final_summary_request(&model, &partials, WHOLE_OUTPUT);
                 self.call_validated(ctx, "summary", &req, |v| prompts::validate_summary(v, &allowed)).await?
             }
         };

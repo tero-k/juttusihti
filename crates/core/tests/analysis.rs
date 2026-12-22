@@ -685,6 +685,28 @@ fn answer_parts_belong_to_a_run_and_its_articles() {
 }
 
 #[test]
+fn summary_parts_are_kept_apart_from_answer_parts() {
+    let mut s = seeded();
+    let ids = s.analysis_scope(&config(&[])).unwrap().selected_ids;
+    let first = s.create_session(&serde_json::json!({}), &ids).unwrap();
+    let second = s.create_session(&serde_json::json!({}), &ids).unwrap();
+    let (summary, answer) = (serde_json::json!({"summary": "S"}), serde_json::json!({"answer": "A"}));
+    s.cache_summary_part(first, &ids[..2], &summary).unwrap();
+    assert_eq!(s.answer_part(first, &ids[..2]).unwrap(), None);
+    s.cache_answer_part(first, &ids[..2], &answer).unwrap();
+    assert_eq!(s.summary_part(first, &ids[..2]).unwrap(), Some(summary));
+    assert_eq!(s.answer_part(first, &ids[..2]).unwrap(), Some(answer));
+    assert_eq!(s.summary_part(second, &ids[..2]).unwrap(), None);
+    assert_eq!(s.summary_part(first, &ids[..3]).unwrap(), None);
+    // The keys of parts already stored must not change.
+    let key = juttusihti_core::normalize::sha256_hex(&format!("answer|{first}|{},{}", ids[0], ids[1]));
+    assert!(s.is_cached(&key).unwrap());
+    // A part that is not readable is not a missing one.
+    s.conn().execute("UPDATE ai_result_cache SET result_json = 'not json'", []).unwrap();
+    assert!(s.summary_part(first, &ids[..2]).is_err() && s.answer_part(first, &ids[..2]).is_err());
+}
+
+#[test]
 fn the_session_list_says_what_was_asked() {
     let mut s = seeded();
     let cfg = asking(&[Task::Labels, Task::Summary], " Why? ");

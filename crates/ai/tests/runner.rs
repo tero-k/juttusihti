@@ -428,6 +428,79 @@ async fn an_article_updated_before_a_resume_does_not_repeat_finished_groups() {
     assert_eq!(sent, [10, 3], "only the missing group and the merge");
 }
 
+/// A run of 90 articles whose written summary stopped with two of its three
+/// groups done: the one with ten articles failed.
+async fn half_a_summary() -> (Arc<Mutex<Store>>, i64) {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(88);
+    let sid = session(&db, &config(P, &[Task::Summary]));
+    let good = good_model(P);
+    let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if articles_in(&user_text(P, &r.body)).len() == 10 {
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        } else {
+            good(r, n)
+        }
+    }))
+    .await;
+    let run = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((run.final_status, failing.count()), (Some(SessionStatus::Failed), 3));
+    (db, sid)
+}
+
+#[tokio::test]
+async fn a_stopped_summary_resumes_with_the_missing_group_and_the_merge() {
+    const P: Provider = Provider::Anthropic;
+    let (db, sid) = half_a_summary().await;
+    // The publisher rewrites the oldest story, which makes it the newest.
+    {
+        let mut s = db.lock().unwrap();
+        let feed = s.feeds().unwrap()[0].id;
+        let updated = NewArticle {
+            guid: "g0".into(),
+            url: Some("https://f.example/0".into()),
+            title: "Uutinen 0 kertoo säästä".into(),
+            summary: Some("Päivitetty kuvaus.".into()),
+            content: None,
+            author: None,
+            published_at: Some(OCT1 + 10 * DAY),
+            terms: vec![],
+        };
+        assert_eq!(s.ingest(feed, &[updated]).unwrap().updated, 1);
+    }
+    let m = mock(Arc::new(good_model(P))).await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((run.final_status, run.suggestions), (Some(SessionStatus::Completed), 1));
+    let sent: Vec<Vec<Value>> = m.requests().iter().map(|r| articles_in(&user_text(P, &r.body))).collect();
+    let sizes: Vec<usize> = sent.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [10, 3], "the missing group, then the merge of all three parts");
+    assert_eq!(sent[0][0]["text"], "Päivitetty kuvaus.", "a group still reads newest first");
+    let operations: Vec<String> = ledger_rows(&db).into_iter().map(|(op, _)| op).collect();
+    assert_eq!(operations, ["summary_chunk", "summary_chunk", "summary_chunk", "summary"]);
+
+    // Another run of the same articles makes its own summary.
+    let other = session(&db, &config(P, &[Task::Summary]));
+    runner(&db, P, &m.base, Control::default()).run(other, YES).await.unwrap();
+    assert_eq!(m.count(), 2 + 4);
+}
+
+#[tokio::test]
+async fn unreadable_saved_summaries_stop_the_run_before_sending() {
+    const P: Provider = Provider::Anthropic;
+    for (case, sql) in [
+        ("whether it is done", "ALTER TABLE ai_result_cache RENAME TO unreadable"),
+        ("a group's part", "UPDATE ai_result_cache SET result_json = x'00'"),
+        ("a part of another shape", "UPDATE ai_result_cache SET result_json = '{}'"),
+    ] {
+        let (db, sid) = half_a_summary().await;
+        db.lock().unwrap().conn().execute_batch(sql).unwrap();
+        let m = mock(Arc::new(good_model(P))).await;
+        let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+        assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Failed), 0), "{case}");
+        assert!(run.stop_reason.unwrap().starts_with("could not read the saved summary"), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn unreadable_saved_answers_stop_the_run_before_sending() {
     const P: Provider = Provider::Anthropic;
