@@ -24,8 +24,8 @@ mod limits;
 mod page;
 mod runs;
 
-pub(crate) use self::form::local_today;
 use self::form::{Field, Form, Problem};
+pub(crate) use self::form::{local_today, sends_text};
 use self::runs::{SessionDetail, read_run};
 use crate::ai_run::{PLACES_STAGE, RunEvent, outcome_text, place_lookups_on, run_session, starting_cost, thousands};
 use crate::ai_setup;

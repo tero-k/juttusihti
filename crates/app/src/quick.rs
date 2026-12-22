@@ -18,7 +18,7 @@ use crate::ai_run::{RunEvent, cost_text, outcome_text, places_note, run_session,
 use crate::ai_setup;
 use crate::db::Db;
 use crate::icons::{Icon, icon};
-use crate::research::{Counted, count_now, nothing_to_send, plural, send_label};
+use crate::research::{Counted, count_now, nothing_to_send, plural, send_label, sends_text};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
 /// Tasks offered in the panel; relevance needs a topic and lives on the AI
@@ -455,8 +455,8 @@ async fn save(db: Db, remembered: AiDefaults, (config, estimate, articles): Coun
 pub const WIDTH: f32 = 340.0;
 
 /// What a press sends, below the button.
-fn sent_text(_config: &AnalysisConfig) -> String {
-    "Sends the headline and description of each article. Results are suggestions you can undo.".into()
+fn sent_text(config: &AnalysisConfig) -> String {
+    format!("{} Results are suggestions you can undo.", sends_text(config))
 }
 
 /// A line of secondary text.
@@ -543,6 +543,23 @@ mod tests {
         let text = st.result.as_ref().map(|(r, _)| r.clone().unwrap()).unwrap();
         assert!(text.contains(" Resume it under AI analysis. "), "{text}");
         assert!(said.is_some());
+    }
+
+    #[test]
+    fn the_line_below_the_button_names_all_that_is_sent() {
+        let line = |tasks: &[Task]| {
+            let tasks = tasks.iter().copied().collect();
+            sent_text(&AiDefaults::default().quick_config(Default::default(), "", &tasks).unwrap())
+        };
+        assert_eq!(
+            line(&[Task::Labels]),
+            "Sends the headline and description of each article to OpenAI. The names of your labels go too. Results \
+             are suggestions you can undo."
+        );
+        assert_eq!(
+            line(&[Task::Summary]),
+            "Sends the headline and description of each article to OpenAI. Results are suggestions you can undo."
+        );
     }
 
     /// A database with one feed of `titles`, each with a description.
