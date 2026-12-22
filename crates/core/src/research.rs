@@ -670,6 +670,13 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Sessions whose status is "running", also when their run was cut off.
+    pub fn running_sessions(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn().prepare("SELECT id FROM analysis_sessions WHERE status = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([SessionStatus::Running], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Moves a session to a new status, enforcing the lifecycle.
     pub fn set_session_status(&self, id: i64, next: SessionStatus, error: Option<&str>) -> Result<()> {
         let current = self.session(id)?.status;

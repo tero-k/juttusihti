@@ -33,6 +33,7 @@ mod rail;
 mod reports;
 mod research;
 mod review;
+mod run_lock;
 mod secrets;
 mod servers_setup;
 mod settings;
@@ -73,6 +74,14 @@ fn main() -> iced::Result {
         Err(e) => startup::fail(&startup::open_text(&db_path, &e)),
     };
     tracing::info!(path = %db_path.display(), "database opened");
+    // The database's own path, as runs use it for their locks; it can differ from `db_path` by a link.
+    if let Some(path) = store.conn().path() {
+        match run_lock::recover(&store, std::path::Path::new(path)) {
+            Ok(0) => {}
+            Ok(runs) => tracing::info!(runs, "runs cut off by closing the app can be resumed"),
+            Err(e) => tracing::warn!(error = %e, "could not look for runs cut off by closing the app"),
+        }
+    }
     // The renderer is chosen before the window exists. An explicit
     // ICED_BACKEND from the environment wins over the setting.
     if std::env::var_os("ICED_BACKEND").is_none() && settings::read(&store).is_ok_and(|v| v.cpu_renderer) {

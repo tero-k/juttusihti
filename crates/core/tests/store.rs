@@ -371,7 +371,9 @@ fn sessions_snapshot_articles_and_enforce_lifecycle() {
     assert!(s.set_session_status(sid, SessionStatus::Running, None).is_err(), "no run without estimate + approval");
     s.set_session_estimate(sid, &serde_json::json!({"input_tokens": 1200})).unwrap();
     s.set_session_status(sid, SessionStatus::AwaitingApproval, None).unwrap();
+    assert!(s.running_sessions().unwrap().is_empty());
     s.set_session_status(sid, SessionStatus::Running, None).unwrap();
+    assert_eq!(s.running_sessions().unwrap(), [sid]);
     s.set_session_status(sid, SessionStatus::Cancelled, None).unwrap();
     assert!(s.set_session_status(sid, SessionStatus::Running, None).is_err());
     let mut snap = s.session_articles(sid).unwrap();

@@ -1,6 +1,8 @@
 //! Runs an approved AI analysis session: its credentials, its progress and the place lookup
 //! after it. Custom analysis and the ✨ panel both run through here.
 
+use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use juttusihti_ai::{Approval, Control, Progress, RunSummary};
@@ -12,10 +14,28 @@ use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd};
 use juttusihti_core::servers::{Server, ServerId};
 use juttusihti_core::store::Store;
 
+use crate::run_lock::{self, RunLock};
+
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Progress(Progress),
     Finished(Result<RunSummary, String>),
+}
+
+/// Shown when another window, or another part of this one, is running the session.
+const RUNS_ELSEWHERE: &str = "This run is already going in another window.";
+
+/// Takes the lock that shows the run is going. A lock that cannot be made does not stop the run.
+fn lock_run(shared: &Mutex<Store>, session: i64) -> Result<Option<RunLock>, String> {
+    let store = shared.lock().map_err(|_| "database lock poisoned".to_string())?;
+    match run_lock::hold(store.conn().path().map(Path::new), session) {
+        Ok(lock) => Ok(lock),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Err(RUNS_ELSEWHERE.into()),
+        Err(e) => {
+            tracing::warn!(session, error = %e, "could not lock the run; running without a lock");
+            Ok(None)
+        }
+    }
 }
 
 /// Runs an approved session with the stored credentials for its billing
@@ -34,10 +54,13 @@ pub fn run_session(
     let entities = config.tasks.contains(&Task::Entities);
     iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<RunEvent>| {
         use iced::futures::SinkExt;
-        if let Err(e) = model {
-            let _ = out.send(RunEvent::Finished(Err(e))).await;
-            return;
-        }
+        let lock = match model.and_then(|_| lock_run(&shared, id)) {
+            Ok(lock) => lock,
+            Err(e) => {
+                let _ = out.send(RunEvent::Finished(Err(e))).await;
+                return;
+            }
+        };
         let client = client(provider, billing, server, &shared).await;
         let check_client = match check_on_api_credit {
             true => api_key_endpoint(Provider::Openai)
@@ -52,6 +75,7 @@ pub fn run_session(
         let (client, check_client) = match client.and_then(|c| check_client.map(|k| (c, k))) {
             Ok(c) => c,
             Err(e) => {
+                drop(lock);
                 let _ = out.send(RunEvent::Finished(Err(e))).await;
                 return;
             }
@@ -61,7 +85,8 @@ pub fn run_session(
         if let Some(c) = check_client {
             runner = runner.with_check_client(c);
         }
-        let handle = tokio::spawn(async move { runner.run(id, Approval { consent_to_send: true }).await });
+        // The lock goes with the runner, which keeps going if this stream is dropped.
+        let handle = tokio::spawn(async move { (runner.run(id, Approval { consent_to_send: true }).await, lock) });
         let mut spent = (0, None);
         while let Some(p) = rx.recv().await {
             if let Progress::Call { tokens, cost, .. } = &p {
@@ -69,15 +94,16 @@ pub fn run_session(
             }
             let _ = out.send(RunEvent::Progress(p)).await;
         }
-        let result = match handle.await {
-            Ok(Ok(summary)) => Ok(summary),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(e) => Err(format!("analysis task failed: {e}")),
+        let (result, lock) = match handle.await {
+            Ok((result, lock)) => (result.map_err(|e| e.to_string()), lock),
+            Err(e) => (Err(format!("analysis task failed: {e}")), None),
         };
         let completed = matches!(&result, Ok(r) if r.final_status == Some(SessionStatus::Completed));
         if completed && entities {
             lookup_places_after_run(&shared, &control, spent, &mut out).await;
         }
+        // Released first, so that the run can be resumed as soon as it is shown as finished.
+        drop(lock);
         let _ = out.send(RunEvent::Finished(result)).await;
     })
 }
@@ -370,6 +396,45 @@ mod tests {
     fn no_empty_model_is_ever_sent() {
         assert_eq!(model_to_send("  "), Err(juttusihti_core::ai_defaults::NO_MODEL.to_string()));
         assert_eq!(model_to_send(" m1 "), Ok("m1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_run_going_elsewhere_is_not_started_again() {
+        use iced::futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("juttusihti.db")).unwrap();
+        let mut config = juttusihti_core::ai_defaults::AiDefaults::default()
+            .quick_config(SearchQuery::default(), "All", &[Task::Headlines].into_iter().collect())
+            .unwrap();
+        // A server that does not exist: a run that starts ends before anything is sent.
+        config.provider = Provider::OpenaiCompatible;
+        config.billing = Billing::OwnServer;
+        config.server = None;
+        let id = store.create_session(&serde_json::to_value(&config).unwrap(), &[]).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let run = || async {
+            let stream = run_session(shared.clone(), Catalog::builtin(), id, &config, Control::default());
+            let events: Vec<RunEvent> = stream.collect().await;
+            match &events[..] {
+                [RunEvent::Finished(Err(e))] => e.clone(),
+                other => panic!("expected only an error, got {other:?}"),
+            }
+        };
+        let lock = lock_run(&shared, id).unwrap();
+        assert!(lock.is_some());
+        assert_eq!(run().await, "This run is already going in another window.");
+        drop(lock);
+        let no_server = "The server chosen in AI setup no longer exists. Pick one under AI setup.";
+        assert_eq!(run().await, no_server);
+        assert_eq!(run().await, no_server, "a run that could not start releases its lock");
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_locked_runs_anyway() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("juttusihti.db")).unwrap();
+        std::fs::create_dir(dir.path().join("juttusihti.db.run-1.lock")).unwrap();
+        assert!(lock_run(&Mutex::new(store), 1).unwrap().is_none());
     }
 
     #[test]
