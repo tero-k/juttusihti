@@ -1,4 +1,4 @@
-//! "Custom analysis": three questions on one page (what to get, which articles, how), what the
+//! "AI analysis": three questions on one page (what to get, which articles, how), what the
 //! run would send and cost, and one button to send it. The estimate is computed on this
 //! computer. Only two messages start a run, both presses of a button that names the provider:
 //! [`Msg::Send`] for the form and [`Msg::Start`] for an earlier run.
@@ -311,7 +311,7 @@ fn reused_notes(config: &AnalysisConfig, e: &Estimate) -> Vec<String> {
 /// The unknown-price note, when an API-key run goes ahead under a token
 /// limit, and the estimate's warnings (minus the plain unknown-price warning
 /// that the note replaces). The note shows only when the run accepts an unknown
-/// cost (quick runs do under a token limit; custom analysis when the box is ticked):
+/// cost (quick runs do under a token limit; AI analysis when the box is ticked):
 /// otherwise the guard refuses the run, so the warning stays.
 fn estimate_notes<'a>(config: &AnalysisConfig, e: &'a Estimate) -> (Option<String>, Vec<&'a String>) {
     let note = crate::organise_compare::unknown_note(config.billing, e.expected().cost, &config.model, &config.limits)
@@ -423,6 +423,22 @@ impl State {
 
     fn is_open(&self, section: Section) -> bool {
         self.open.contains(&section)
+    }
+
+    /// Who does the work, for the introduction: this app does none of it. A server of the user's
+    /// own is not said to be elsewhere, as it may run on this computer.
+    fn done_by(&self) -> String {
+        if self.lists.is_none() {
+            // What AI setup chose is not read yet.
+            return "The AI work is done by your AI provider, not on this computer.".into();
+        }
+        if self.form.provider != Provider::OpenaiCompatible {
+            return format!("The AI work is done by {}, not on this computer.", self.form.provider.label());
+        }
+        match self.chosen_server() {
+            Some(s) => format!("The AI work is done by your server {}, not by this app.", s.name),
+            None => "The AI work is done by your own server, not by this app.".into(),
+        }
     }
 
     /// The server whose models are listed: the chosen one for a self-hosted provider.
@@ -1088,6 +1104,27 @@ mod tests {
     }
 
     #[test]
+    fn the_page_says_who_does_the_work() {
+        let mut st = State::new(db_with(&[]));
+        assert_eq!(st.done_by(), "The AI work is done by your AI provider, not on this computer.");
+        let db = db_with(&["One"]);
+        st = page(&db);
+        assert_eq!(st.done_by(), "The AI work is done by OpenAI, not on this computer.");
+        let _ = st.update(Msg::Edit(Edit::Provider(Provider::Gemini)));
+        assert_eq!(st.done_by(), format!("The AI work is done by {}, not on this computer.", Provider::Gemini.label()));
+        // A server of one's own may well be this computer.
+        let _ = st.update(Msg::Edit(Edit::Provider(Provider::OpenaiCompatible)));
+        assert_eq!(st.done_by(), "The AI work is done by your own server, not by this app.");
+        let db = db_with_server(&["One"]);
+        let mut st = State::new(db.clone());
+        let _ = st.load();
+        let defaults = db.shared().lock().unwrap().ai_defaults().unwrap();
+        let lists = read_lists(&db.shared().lock().unwrap(), defaults).unwrap();
+        let _ = st.update(Msg::Loaded(st.loads, Ok(lists)));
+        assert_eq!(st.done_by(), "The AI work is done by your server Spark, not by this app.");
+    }
+
+    #[test]
     fn step_three_names_the_limit_that_comes_first() {
         let db = db_with(&["One", "Two"]);
         let mut st = ready_page(&db);
@@ -1667,7 +1704,7 @@ mod tests {
         let (note, warnings) = estimate_notes(&config, &e);
         assert_eq!(note, None);
         assert!(warnings.iter().any(|w| w.contains("you must accept that before a paid run")));
-        // Custom analysis with a token limit but the "accept unknown pricing" box unticked: the
+        // AI analysis with a token limit but the "accept unknown pricing" box unticked: the
         // guard refuses the run, so the accept warning stays and no "limited to" note shows.
         config.limits.max_tokens = Some(500_000);
         config.limits.allow_unknown_cost = false;

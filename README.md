@@ -69,10 +69,10 @@ Juttusihti talks to the network only when it has to, and only for what you asked
 - **A full article**: only when you press the button, in a fresh browser profile that is
   deleted afterwards. The site still sees your IP address, as with any visit.
 - **AI**: article text is sent only when you start a run (see below). Opening AI setup asks your
-  default provider and every server you have saved for their lists of models. In Custom analysis,
+  default provider and every server you have saved for their lists of models. In AI analysis,
   opening the settings under "3 How?" asks only the provider chosen there. Your API key goes along,
   but no articles are sent, and each list is kept for a day unless you press Refresh. With a
-  ChatGPT plan, your sign-in goes instead of a key: each time AI setup opens, and in Custom analysis
+  ChatGPT plan, your sign-in goes instead of a key: each time AI setup opens, and in AI analysis
   only when you press "Load my plan's models".
 - **Map tiles**: off until you turn them on.
 - **New versions**: once a day it asks GitHub for the newest release, to show a small notice

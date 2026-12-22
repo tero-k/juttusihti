@@ -1,5 +1,5 @@
 //! Runs an approved AI analysis session: its credentials, its progress and the place lookup
-//! after it. Custom analysis and the ✨ panel both run through here.
+//! after it. AI analysis and the ✨ panel both run through here.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -752,8 +752,8 @@ mod tests {
         let text = |resume| outcome_text(&paused, Some(Billing::ApiKey), resume);
         assert_eq!(text(""), format!("Stopped (paused). cost budget would be exceeded. {end}"));
         assert_eq!(
-            text(" Resume it under Custom analysis."),
-            format!("Stopped (paused). cost budget would be exceeded. Resume it under Custom analysis. {end}")
+            text(" Resume it under AI analysis."),
+            format!("Stopped (paused). cost budget would be exceeded. Resume it under AI analysis. {end}")
         );
         let done = RunSummary { final_status: Some(SessionStatus::Completed), ..paused };
         assert!(outcome_text(&done, Some(Billing::ApiKey), " Resume.").starts_with("Done: 3 results"));

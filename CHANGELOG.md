@@ -32,14 +32,16 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   its country so places of the same name can be told apart. Click it to see
   the stories beside the map and why each one is there, or open them in the reading list with
   Show in reading list.
-- Ask your own question in Custom analysis. AI answers it from the articles you choose and
+- Ask your own question in AI analysis. AI answers it from the articles you choose and
   nothing else: each point names its articles, and the answer says when they answer the question
   only partly or not at all. It is on a new Answer tab in Check AI findings. Your question is sent
   with each article's source and date.
 
 ### Changed
 
-- Custom analysis is now one short page with three questions: what you want to get, which
+- Custom analysis is now called AI analysis, and its page says who does the work: your AI
+  provider, not this computer.
+- AI analysis is now one short page with three questions: what you want to get, which
   articles, and how. The number of articles and the cost update as you choose, and one button that
   names the provider sends them; saving a session and approving it are gone. Earlier runs are listed
   below with what they were for, and open in place.
@@ -80,6 +82,9 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - Switching off Reuse earlier results really sends the articles again. Before, only the estimate
   changed.
 - The estimate for linked stories no longer counts pairs that were already compared.
+- ✨ can write a summary or link stories when nothing else is ticked. Before, it said that every
+  article was already analyzed. Its button now gives the number of articles sent, also when some
+  already have results, and two quick presses start one run.
 - A run that stopped at its cost or token limit can go on: Earlier runs shows its limits in boxes
   you can change, and Resume saves them with the run. Before, it stopped again at once.
 - A run cut off by closing the app can be resumed. Before, it showed as running for ever.

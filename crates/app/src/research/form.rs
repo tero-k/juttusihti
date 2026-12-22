@@ -1,4 +1,4 @@
-//! The Custom analysis form without its widgets: what the user chose, whether it can run, and
+//! The AI analysis form without its widgets: what the user chose, whether it can run, and
 //! the one-line texts that sum it up.
 
 use std::collections::BTreeSet;

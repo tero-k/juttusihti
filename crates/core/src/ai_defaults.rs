@@ -153,7 +153,7 @@ impl PayWith {
 }
 
 /// What the user set up once: used by the quick analysis and as the
-/// starting point of a custom analysis.
+/// starting point of an AI analysis.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiDefaults {
     pub provider: Provider,

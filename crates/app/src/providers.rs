@@ -167,7 +167,7 @@ async fn save_limit(db: &Db, m: Micros) -> Result<(), String> {
     db.call(move |s| s.set_fact_check_limit(m)).await
 }
 
-/// Providers the AI setup and custom analysis screens offer.
+/// Providers the AI setup and AI analysis screens offer.
 pub(crate) const OFFERED: [Provider; 5] = Provider::ALL;
 
 fn idx(p: Provider) -> usize {

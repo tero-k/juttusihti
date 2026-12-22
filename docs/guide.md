@@ -210,7 +210,7 @@ not work, the reader says why: "Couldn't find the article text on the page." (th
 what a site that refuses the visit looks like) or "The site took too long to answer." The
 teaser and **Open in browser** stay as they were.
 
-Fetched text is included in search, and in **Custom analysis** when you choose **Archived
+Fetched text is included in search, and in **AI analysis** when you choose **Archived
 article text** there (**Change** under **3 How?**).
 
 ### Privacy
@@ -366,7 +366,7 @@ or change the threshold on **AI setup → Default AI and limits**. With Claude o
 step without the check.
 
 **Ways to pay with OpenAI.** There are three, under **Pay with** on **AI setup → Default AI and
-limits** and under **3 How?** → **Change** in **Custom analysis**:
+limits** and under **3 How?** → **Change** in **AI analysis**:
 
 - **My ChatGPT plan**: everything counts against the plan, and headlines are rewritten in one
   step without the check.
@@ -380,7 +380,7 @@ says so instead of retrying. The exception is the split choice above: the plan s
 the rewrites, so the run goes on without the check and sends every headline for a rewrite. Add
 credit on
 [OpenAI's billing page](https://platform.openai.com/settings/organization/billing/), then open the
-run under **Earlier runs** in **Custom analysis** and press **Resume with OpenAI**. Finished results
+run under **Earlier runs** in **AI analysis** and press **Resume with OpenAI**. Finished results
 are kept and not paid for again, and so are the finished parts of a written summary.
 
 **Mistral.** Add an API key from [console.mistral.ai](https://console.mistral.ai/api-keys). A
@@ -409,37 +409,38 @@ made the default with **Use as default**, and removing one that is not in use fo
 - Fact check is not available on a server, because there is no web search (see
   [Fact check](#fact-check)).
 
-**Choosing models.** The model pickers on **AI setup → Default AI and limits** and in **Custom
+**Choosing models.** The model pickers on **AI setup → Default AI and limits** and in **AI
 analysis** list the models the provider itself reports. The list is fetched when you open AI setup,
-or **Change** under **3 How?** in Custom analysis, and kept for a day; **Refresh** fetches it again.
-With a ChatGPT plan, AI setup asks for the plan's models each time it opens, and Custom analysis
+or **Change** under **3 How?** in AI analysis, and kept for a day; **Refresh** fetches it again.
+With a ChatGPT plan, AI setup asks for the plan's models each time it opens, and AI analysis
 only when you press **Load my plan's models**.
 Models that do not produce text (embeddings, speech, moderation and so on) are left out, except on
 your own servers, which show everything. The list starts with the recommended models, then models
 with a known price, then those whose cost is unknown.
 Fetching a list sends your API key (or your ChatGPT sign-in) to that provider, even when nothing
 else is running; no articles are sent. AI setup asks your default provider and every server you have
-saved, Custom analysis only the provider or server chosen there.
+saved, AI analysis only the provider or server chosen there.
 
 **Models without a known price.** A model whose price Juttusihti does not know can still be
 used, but only with a token limit for the run, since there is no way to turn tokens into money.
-In **Custom analysis** you also tick **I accept running with unknown pricing** above the button.
+In **AI analysis** you also tick **I accept running with unknown pricing** above the button.
 Its cost shows as unknown in the estimate, in the organise views and in the usage report, which
 also has a server column.
 
 ![AI setup](screenshots/ai-setup.png)
 
-## Custom analysis
+## AI analysis
 
-**Custom analysis** (the chart icon in the left rail) has AI go through many articles at once and
+**AI analysis** (the chart icon in the left rail) has AI go through many articles at once and
 pull out what you need: an overview of last month's news, every article on a topic, or the answer
-to a question of your own. You choose the dates and sources. For just the list you are reading,
-**✨** above the article list is enough.
+to a question of your own. You choose the dates and sources. The work is done by your AI provider,
+or by a server of your own, not by Juttusihti. For just the list you are reading, **✨** above the
+article list is enough.
 
 The page asks three questions. Below them it shows how many articles would be sent and about what
 that costs. This is worked out on your computer, again after every change.
 
-![Custom analysis, with a question of one's own](screenshots/analysis.png)
+![AI analysis, with a question of one's own](screenshots/analysis.png)
 
 **1 What do you want to get?** Tick one or more, or [ask your own question](#ask-your-own-question):
 
@@ -502,8 +503,8 @@ what it used and why it stopped, and to open its findings.
 A run that is paused, failed or was cut off by closing the app has a **Resume with
 &lt;provider&gt;** button. Finished results are kept and not paid for again, and so are the finished
 parts of a written summary and of an answer to your question. A run you cancelled cannot be resumed.
-Requests that were on their way when the app was closed are not counted, so a run resumed after
-that can go over its limits by what they cost.
+Requests that were on their way when the app was closed are not counted, so each time that happens a
+resumed run can go over its limits by what they cost.
 
 What a run has already used still counts towards its own limits. A run that stopped at its token or
 cost limit shows both there, in boxes you can change, and says how much it needs at least.

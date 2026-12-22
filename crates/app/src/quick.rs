@@ -299,7 +299,7 @@ impl State {
             Msg::Run(RunEvent::Finished(result)) => {
                 let (session, billing) = self.run.take().map(|r| (r.session, r.billing)).unzip();
                 self.result =
-                    Some((result.map(|s| outcome_text(&s, billing, " Resume it under Custom analysis.")), session));
+                    Some((result.map(|s| outcome_text(&s, billing, " Resume it under AI analysis.")), session));
                 self.finished_unseen = !self.open;
                 // Articles are now cached for these tasks: refresh the numbers.
                 return self.estimate();
@@ -525,6 +525,22 @@ mod tests {
         finish(&mut st, 7); // drives Msg::Run(RunEvent::Finished…) for session 7
         assert_eq!(st.take_finished().map(|(_, s, _)| s), Some(Some(7)));
         assert!(st.take_finished().is_none());
+    }
+
+    #[test]
+    fn a_paused_run_says_where_to_resume_it() {
+        let mut st = State::new(Db::new(Store::open_in_memory().unwrap()));
+        st.start_test_run(7);
+        let paused = juttusihti_ai::RunSummary {
+            final_status: Some(juttusihti_core::SessionStatus::Paused),
+            stop_reason: Some("paused".into()),
+            ..Default::default()
+        };
+        let _ = st.update(Msg::Run(RunEvent::Finished(Ok(paused))));
+        let said = st.take_finished();
+        let text = st.result.as_ref().map(|(r, _)| r.clone().unwrap()).unwrap();
+        assert!(text.contains(" Resume it under AI analysis. "), "{text}");
+        assert!(said.is_some());
     }
 
     /// A database with one feed of `titles`, each with a description.

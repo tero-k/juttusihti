@@ -1,4 +1,4 @@
-//! The Custom analysis page: its three questions, what a run would send, and the run itself.
+//! The AI analysis page: its three questions, what a run would send, and the run itself.
 
 use iced::widget::{Column, button, column, container, pick_list, row, scrollable, text, text_editor, text_input};
 use iced::{Center, Element, Fill};
@@ -49,8 +49,9 @@ impl State {
         let problem = self.config().err();
         let problem = problem.as_ref();
         let intro = column![
-            style::title("Custom analysis"),
+            style::title("AI analysis"),
             text("Have AI go through many articles at once and pull out what you need.").size(SIZE_BODY),
+            style::note(self.done_by()),
             row![
                 style::note("For just the list you are reading, use"),
                 icon(Icon::Sparkles).size(SIZE_SMALL).style(style::muted),
