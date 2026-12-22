@@ -211,7 +211,7 @@ what a site that refuses the visit looks like) or "The site took too long to ans
 teaser and **Open in browser** stay as they were.
 
 Fetched text is included in search, and in **Custom analysis** when you choose **Archived
-article text**.
+article text** there (**Change** under **3 How?**).
 
 ### Privacy
 
@@ -365,8 +365,8 @@ to the rewriting model. Ratings are cached, so a new threshold costs nothing. Tu
 or change the threshold on **AI setup → Default AI and limits**. With Claude or Gemini, headlines are rewritten in one
 step without the check.
 
-**Ways to pay with OpenAI.** **Pay with** on **AI setup → Default AI and limits** and in **Custom analysis** has three
-choices:
+**Ways to pay with OpenAI.** There are three, under **Pay with** on **AI setup → Default AI and
+limits** and under **3 How?** → **Change** in **Custom analysis**:
 
 - **My ChatGPT plan**: everything counts against the plan, and headlines are rewritten in one
   step without the check.
@@ -379,8 +379,9 @@ ChatGPT plan is not. If your OpenAI API account runs out of credit, the run paus
 says so instead of retrying. The exception is the split choice above: the plan still pays for
 the rewrites, so the run goes on without the check and sends every headline for a rewrite. Add
 credit on
-[OpenAI's billing page](https://platform.openai.com/settings/organization/billing/), then press
-**Resume** under **Custom analysis**: finished work is kept and never paid for twice.
+[OpenAI's billing page](https://platform.openai.com/settings/organization/billing/), then open the
+run under **Earlier runs** in **Custom analysis** and press **Resume with OpenAI**: finished work is
+kept and never paid for twice.
 
 **Mistral.** Add an API key from [console.mistral.ai](https://console.mistral.ai/api-keys). A
 Mistral Pro or Team plan includes a monthly API allowance; when it is used up, Mistral refuses
@@ -408,16 +409,19 @@ made the default with **Use as default**, and removing one that is not in use fo
 - Fact check is not available on a server, because there is no web search (see
   [Fact check](#fact-check)).
 
-**Choosing models.** The model pickers on **AI setup → Default AI and limits** and in **Custom analysis** list the models
-the provider itself reports, fetched when you open them and kept for a day; **Refresh** fetches
-them again. Models that do not produce text (embeddings, speech, moderation and so on) are left
-out, except on your own servers, which show everything. The list starts with the recommended
-models, then models with a known price, then those whose cost is unknown.
-Fetching a list sends your API key to that provider and contacts every server you have saved,
-even when nothing else is running; no articles are sent.
+**Choosing models.** The model pickers on **AI setup → Default AI and limits** and in **Custom
+analysis** list the models the provider itself reports. The list is fetched when you open AI setup,
+or **Change** under **3 How?** in Custom analysis, and kept for a day; **Refresh** fetches it again.
+Models that do not produce text (embeddings, speech, moderation and so on) are left out, except on
+your own servers, which show everything. The list starts with the recommended models, then models
+with a known price, then those whose cost is unknown.
+Fetching a list sends your API key to that provider, even when nothing else is running; no articles
+are sent. AI setup also contacts every server you have saved, Custom analysis only the one chosen
+there.
 
 **Models without a known price.** A model whose price Juttusihti does not know can still be
 used, but only with a token limit for the run, since there is no way to turn tokens into money.
+In **Custom analysis** you also tick **I accept running with unknown pricing** above the button.
 Its cost shows as unknown in the estimate, in the organise views and in the usage report, which
 also has a server column.
 
@@ -425,13 +429,79 @@ also has a server column.
 
 ## Custom analysis
 
-For a larger study, **Custom analysis** chooses a date range, feeds, folders, labels or a
-search, the model, how much of each article to send, tasks and limits. Its preview is
-computed locally; the analysis is saved and waits for your approval before anything is sent.
-Recent runs are listed there too, including ✨ runs; a paused or stopped run shows why it
-stopped and has a **Resume** button.
+**Custom analysis** (the chart icon in the left rail) has AI go through many articles at once and
+pull out what you need: an overview of last month's news, every article on a topic, or the answer
+to a question of your own. You choose the dates and sources. For just the list you are reading,
+**✨** above the article list is enough.
 
-![Custom analysis](screenshots/analysis.png)
+The page asks three questions. Below them it shows how many articles would be sent and about what
+that costs. This is worked out on your computer, again after every change.
+
+![Custom analysis, with a question of one's own](screenshots/analysis.png)
+
+**1 What do you want to get?** Tick one or more, or [ask your own question](#ask-your-own-question):
+
+| Result | What it does |
+| --- | --- |
+| **A written summary** | An overview of the main events, with the articles behind each point |
+| **Linked stories** | Joins articles about the same event, on the Timeline and Relationship map |
+| **People and places** | Finds who and what is mentioned, for the Map and Relationship map |
+| **Articles on a topic** | You name a topic; AI marks which articles fit it |
+| **Label suggestions** | Suggests labels, which you can accept on **Labels** or on the article |
+| **Clearer headlines** | Rewrites clickbait headlines; the original stays visible |
+
+**2 Which articles?** Pick the last 7 or 30 days, this month or **Other dates**. All sources are
+included until you press **Change** and tick folders, feeds or labels. **Only articles containing**
+narrows the choice to articles with certain words; it works like the [search bar](#searching).
+
+**3 How?** One line shows the provider, the model, what is sent of each article and the most the
+run may cost. It starts from your choices on **AI setup**, so you can often leave it as it is.
+**Change** opens the settings:
+
+- the provider, the model and, with OpenAI, the way to pay;
+- what is sent of each article: the headline, the headline and description, or the archived text;
+- limits for the run: articles, tokens and cost. A run takes up to 500 articles unless you change it;
+  if more match, the newest are used. (✨ has its own number.)
+- **Reuse earlier results**: an article that already has a result from the same model is not sent
+  again.
+
+### Ask your own question
+
+Open **Ask your own question** in step 1 and type what you want to know, or click an example:
+
+- "How do Yle and Helsingin Sanomat differ in how they cover Russia?"
+- "Which companies announced layoffs, and how many?"
+
+A good question names the thing you mean, the period, and what to compare. Then choose articles
+that can answer it: to compare two papers, include both in step 2. For detailed questions, choose
+**Archived article text** in step 3. It is used for the articles whose text is on your computer.
+
+The AI answers only from the articles you chose, not from the web. Each point names its articles, so
+you can open them and check. If the articles answer the question only partly, or not at all, the
+answer says so. You find it in [Check AI findings](#check-ai-findings), on the **Answer** tab;
+**Read the answer** takes you there when the run is done.
+
+### What is sent, and when
+
+Articles are sent only when you press **Send N articles to &lt;provider&gt;**, or **Start** or
+**Resume** on an earlier run. That press is your consent, and there is no other step. The line by the
+button says what goes: the chosen part of each article and, if you ask a question, the question and
+each article's source and date. **Details** shows the whole estimate.
+
+While the run goes on you can **Pause** or **Cancel** it. When it is done, buttons take you to the
+results.
+
+### Earlier runs
+
+Your latest runs are listed at the bottom of the page, ✨ runs too. Click one to see what it sent,
+what it used and why it stopped, and to open its findings.
+
+A run that is paused, failed or was cut off by closing the app has a **Resume with
+&lt;provider&gt;** button. It goes on from where it stopped, and finished parts are not paid for
+again. A run you cancelled cannot be resumed. What a run has already used still counts towards its
+own limits, so one that reached its cost or token limit soon stops again. To go further, raise the
+limit in step 3 and send a new run: articles that already have results are reused, but a question is
+answered from the start.
 
 ## Check AI findings
 
@@ -444,6 +514,7 @@ these notes either way. Look here when something seems wrong.
 | **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin; articles judged relevant come last | The reading list can leave the article out with **Hide dismissed**, unless it was judged relevant | Takes the judgement out of the reports |
 | **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles on the relationship map and in the reports, but not a pin on the Map |
 | **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Takes them out of the story on the timeline and separates them on the relationship map |
+| **Answer** | The AI's answer to your own question, with the articles behind each point; only for runs that have one | Nothing to decide | |
 | **Summary** | The AI's overview of the run | Nothing to decide | |
 
 - Click a name to see its articles and decide them one by one.

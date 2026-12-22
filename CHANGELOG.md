@@ -32,9 +32,17 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   its country so places of the same name can be told apart. Click it to see
   the stories beside the map and why each one is there, or open them in the reading list with
   Show in reading list.
+- Ask your own question in Custom analysis. AI answers it from the articles you choose and
+  nothing else: each point names its articles, and the answer says when they answer the question
+  only partly or not at all. It is on a new Answer tab in Check AI findings. Your question is sent
+  with each article's source and date.
 
 ### Changed
 
+- Custom analysis is now one short page with three questions: what you want to get, which
+  articles, and how. The number of articles and the cost update as you choose, and one button that
+  names the provider sends them; saving a session and approving it are gone. Earlier runs are listed
+  below with what they were for, and open in place.
 - The timeline shows your news by category: groups and their categories as rows, darker squares
   for more news, and the headlines of a clicked square beside the grid. It stays readable with
   many feeds and no longer stops at 2,000 articles. Its label and source lists hold only what has
@@ -50,6 +58,7 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - Refreshed the recommended models and prices; OpenAI's Quality model is now `gpt-6.2-sol`.
 - Fact check stays limited to models with a known price, and is not available on self-hosted
   servers, which have no web search.
+- Building from source now needs Rust 1.89 (was 1.85).
 
 ### Security
 
@@ -62,6 +71,12 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - Hiding a category no longer hides all uncategorized news from the article list as well.
 - Picking a label that only AI had suggested no longer empties the timeline.
 - AI findings marked wrong can be listed again and changed; they used to disappear for good.
+- Articles on a topic: a new topic is sent to the AI. Before, articles checked for one topic
+  counted as done for every other topic too.
+- Switching off Reuse earlier results really sends the articles again. Before, only the estimate
+  changed.
+- The estimate for linked stories no longer counts pairs that were already compared.
+- A run cut off by closing the app can be resumed. Before, it showed as running for ever.
 - A thin bright line no longer shows under the article picture at some window sizes.
 
 ## [0.8.2] - 2026-12-19
