@@ -51,7 +51,7 @@ pub struct Lists {
 }
 
 /// What a press of the button sends: the configuration, its estimate and exactly these articles.
-type Counted = (AnalysisConfig, Estimate, Vec<ArticleId>);
+pub(crate) type Counted = (AnalysisConfig, Estimate, Vec<ArticleId>);
 
 /// A part of the page that opens in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -223,7 +223,7 @@ fn read_lists(s: &Store, defaults: AiDefaults) -> juttusihti_core::Result<Lists>
 }
 
 /// Counts what `config` would send now.
-fn count_now(s: &Store, config: AnalysisConfig, catalog: &Catalog) -> juttusihti_core::Result<Counted> {
+pub(crate) fn count_now(s: &Store, config: AnalysisConfig, catalog: &Catalog) -> juttusihti_core::Result<Counted> {
     let scope = s.analysis_scope(&config)?;
     let vocab = s.labels()?.len();
     let e = juttusihti_core::estimate::estimate(&config, &scope, vocab, catalog, local_today());
@@ -236,12 +236,12 @@ async fn save(db: Db, config: AnalysisConfig, estimate: Estimate, articles: Vec<
 }
 
 /// "1 article", "1 200 articles".
-fn plural(n: u64, noun: &str) -> String {
+pub(crate) fn plural(n: u64, noun: &str) -> String {
     if n == 1 { format!("1 {noun}") } else { format!("{} {noun}s", thousands(n)) }
 }
 
 /// The button that sends `count` articles.
-fn send_label(config: &AnalysisConfig, count: u64) -> String {
+pub(crate) fn send_label(config: &AnalysisConfig, count: u64) -> String {
     format!("Send {} to {}", plural(count, "article"), config.sent_to())
 }
 
@@ -252,7 +252,7 @@ fn some_lack_text(config: &AnalysisConfig, e: &Estimate) -> bool {
 }
 
 /// Why a run over what was counted would send nothing, if so.
-fn nothing_to_send(config: &AnalysisConfig, e: &Estimate) -> Option<String> {
+pub(crate) fn nothing_to_send(config: &AnalysisConfig, e: &Estimate) -> Option<String> {
     let s = &e.stats;
     if e.to_send > 0 {
         return None;
@@ -276,13 +276,13 @@ fn reused_notes(config: &AnalysisConfig, e: &Estimate) -> Vec<String> {
     match e.stats.cached {
         0 => {}
         1 if some_lack_text(config, e) => notes.push(
-            "1 article is left out: it already has results, which stay under the earlier run, or has no text to \
+            "1 article already has results, which are reused and stay under the earlier run, or has no text to \
              make a headline from."
                 .into(),
         ),
         n if some_lack_text(config, e) => notes.push(format!(
-            "{} are left out: they already have results, which stay under the earlier run, or have no text to make \
-             a headline from.",
+            "{} already have results, which are reused and stay under the earlier run, or have no text to make a \
+             headline from.",
             plural(n, "article")
         )),
         1 => notes.push("1 article already has results; those are reused and stay under the earlier run.".into()),
@@ -1220,9 +1220,49 @@ mod tests {
         let st = headlines_page(&db);
         assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
         let (config, e, _) = st.ready.as_ref().unwrap();
-        let note = "1 article is left out: it already has results, which stay under the earlier run, or has no text \
-                    to make a headline from.";
+        let note = "1 article already has results, which are reused and stay under the earlier run, or has no text to \
+                    make a headline from.";
         assert_eq!(reused_notes(config, e), [note]);
+    }
+
+    #[test]
+    fn the_reuse_note_never_says_that_sent_articles_are_left_out() {
+        let db = db_with(&["One", "Two", "Three", "Four"]);
+        without_description(&db, "One");
+        // "Two" and "Three" already have their headlines.
+        {
+            let config = headlines_page(&db).config().unwrap();
+            let shared = db.shared();
+            let store = shared.lock().unwrap();
+            let done = |title: &str| title == "Two" || title == "Three";
+            for r in store.analysis_scope(&config).unwrap().records.iter().filter(|r| done(&r.title)) {
+                let (hash, task) = (&r.content_hash, Task::Headlines);
+                let key = juttusihti_core::analysis::cache_key(
+                    hash,
+                    config.provider,
+                    None,
+                    &config.model,
+                    task,
+                    config.depth,
+                    None,
+                );
+                store.cache_result(&key, r.id, task, &serde_json::json!({})).unwrap();
+            }
+        }
+        let note = "3 articles already have results, which are reused and stay under the earlier run, or have no text \
+                    to make a headline from.";
+        let mut st = headlines_page(&db);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+        let notes = |st: &State| st.ready.as_ref().map(|(config, e, _)| reused_notes(config, e)).unwrap();
+        assert_eq!(notes(&st), [note]);
+        // A question and a written summary read every article, so none is left out.
+        for edit in [Edit::Question("Why?".into()), Edit::Task(Task::Summary, true)] {
+            let _ = st.update(Msg::Edit(edit));
+            deliver(&mut st);
+            assert_eq!(st.send_area(), SendArea::Ready { count: 4 });
+            assert_eq!(notes(&st), [note]);
+            let _ = st.update(Msg::Edit(Edit::Question(String::new())));
+        }
     }
 
     #[test]

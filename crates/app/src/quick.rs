@@ -18,10 +18,11 @@ use crate::ai_run::{RunEvent, cost_text, outcome_text, places_note, run_session,
 use crate::ai_setup;
 use crate::db::Db;
 use crate::icons::{Icon, icon};
+use crate::research::{Counted, count_now, nothing_to_send, plural, send_label};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
-/// Tasks offered in the panel; relevance needs a topic and lives in the
-/// custom analysis.
+/// Tasks offered in the panel; relevance needs a topic and lives on the AI
+/// analysis page.
 const QUICK_TASKS: [Task; 5] = [Task::Headlines, Task::Labels, Task::Related, Task::Entities, Task::Summary];
 
 /// The defaults in effect and whether their credentials are set up.
@@ -32,7 +33,7 @@ type Setup = Box<(AiDefaults, Result<(), String>, Option<String>, bool)>;
 pub enum Msg {
     Loaded(Result<Setup, String>),
     ToggleTask(Task, bool),
-    Estimated(u64, Result<Box<(AnalysisConfig, Estimate)>, String>),
+    Estimated(u64, Result<Box<Counted>, String>),
     Start,
     Saved(Result<i64, String>),
     Run(RunEvent),
@@ -53,6 +54,7 @@ struct Running {
     total: usize,
     tokens: u64,
     cost: Option<u64>,
+    billing: Billing,
 }
 
 pub struct State {
@@ -68,7 +70,10 @@ pub struct State {
     place_lookups: bool,
     tasks: BTreeSet<Task>,
     generation: u64,
-    estimate: Option<(AnalysisConfig, Estimate)>,
+    /// What a press of the button sends; none while it is being counted.
+    estimate: Option<Counted>,
+    /// A press being saved, to be run next.
+    starting: Option<(AnalysisConfig, Estimate)>,
     run: Option<Running>,
     /// Outcome of the last run (or an error), and its session.
     result: Option<(Result<String, String>, Option<i64>)>,
@@ -91,6 +96,7 @@ impl State {
             tasks: BTreeSet::new(),
             generation: 0,
             estimate: None,
+            starting: None,
             run: None,
             result: None,
             finished_unseen: false,
@@ -124,11 +130,13 @@ impl State {
             total: 0,
             tokens: 0,
             cost: Some(0),
+            billing: Billing::ApiKey,
         });
     }
 
+    /// Whether a run is going or about to.
     pub fn is_running(&self) -> bool {
-        self.run.is_some()
+        self.run.is_some() || self.starting.is_some()
     }
 
     /// Whether the panel is about `scope` already.
@@ -140,10 +148,11 @@ impl State {
     /// fresh defaults and estimate.
     pub fn open(&mut self, scope: SearchQuery, label: String) -> Cmd<Msg> {
         self.open = true;
-        if self.run.is_none() && (self.scope != scope || self.scope_label != label) {
+        if !self.is_running() && (self.scope != scope || self.scope_label != label) {
             self.scope = scope;
             self.scope_label = label;
             self.result = None;
+            self.outdated();
         }
         let db = self.db.clone();
         Cmd::perform(
@@ -159,14 +168,19 @@ impl State {
         )
     }
 
-    fn estimate(&mut self) -> Cmd<Msg> {
-        let Some(d) = &self.defaults else { return Cmd::none() };
+    /// What was counted no longer matches the panel.
+    fn outdated(&mut self) {
+        self.estimate = None;
         self.generation += 1;
+    }
+
+    fn estimate(&mut self) -> Cmd<Msg> {
+        self.outdated();
+        let Some(d) = &self.defaults else { return Cmd::none() };
         let generation = self.generation;
         let config = match d.quick_config(self.scope.clone(), &self.scope_label, &self.tasks) {
             Ok(c) => c,
             Err(e) => {
-                self.estimate = None;
                 self.result = Some((Err(e), None));
                 return Cmd::none();
             }
@@ -179,21 +193,32 @@ impl State {
                     if config.provider == Provider::OpenaiCompatible {
                         config.server = ai_setup::server_ref(server, &s.servers()?);
                     }
-                    let scope = s.analysis_scope(&config)?;
-                    let vocab = s.labels()?.len();
-                    let e = juttusihti_core::estimate::estimate(
-                        &config,
-                        &scope,
-                        vocab,
-                        &catalog,
-                        jiff::ZonedDateTime::now().date(),
-                    );
-                    Ok(Box::new((config, e)))
+                    count_now(s, config, &catalog).map(Box::new)
                 })
                 .await
             },
             move |r| Msg::Estimated(generation, r),
         )
+    }
+
+    /// How many articles a press would send, or why none.
+    fn to_send(&self) -> Result<u64, String> {
+        let Some((config, e, _)) = &self.estimate else { return Err("Estimating…".into()) };
+        match nothing_to_send(config, e) {
+            None => Ok(e.to_send),
+            Some(_) if e.stats.selected == 0 => Err("No articles in this list.".into()),
+            Some(why) => Err(why),
+        }
+    }
+
+    /// Whether the button works: what was counted can be sent, and no run is going.
+    fn can_send(&self) -> bool {
+        let priced = |(config, e, _): &Counted| e.price_known || config.limits.allow_unknown_cost;
+        !self.is_running()
+            && !self.tasks.is_empty()
+            && matches!(self.ready, Some(Ok(())))
+            && self.to_send().is_ok()
+            && self.estimate.as_ref().is_some_and(priced)
     }
 
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
@@ -224,31 +249,20 @@ impl State {
             },
             Msg::Estimated(..) => {}
             Msg::Start => {
-                let (Some((config, estimate)), Some(d)) = (self.estimate.clone(), self.defaults.clone()) else {
-                    return Cmd::none();
-                };
-                if self.run.is_some() || !matches!(self.ready, Some(Ok(()))) {
+                if !self.can_send() {
                     return Cmd::none();
                 }
+                let (Some(counted), Some(d)) = (self.estimate.clone(), self.defaults.clone()) else {
+                    return Cmd::none();
+                };
                 self.result = None;
+                self.starting = Some((counted.0.clone(), counted.1.clone()));
                 // Remember the chosen tasks for next time.
                 let remembered = AiDefaults { tasks: self.tasks.clone(), ..d };
-                let db = self.db.clone();
-                return Cmd::perform(
-                    async move {
-                        db.call(move |s| -> juttusihti_core::Result<i64> {
-                            s.set_ai_defaults(&remembered)?;
-                            // Rebuild the scope so the snapshot matches the data now.
-                            let scope = s.analysis_scope(&config)?;
-                            s.save_estimated_session(&config, &scope.selected_ids, &estimate)
-                        })
-                        .await
-                    },
-                    Msg::Saved,
-                );
+                return Cmd::perform(save(self.db.clone(), remembered, counted), Msg::Saved);
             }
             Msg::Saved(Ok(id)) => {
-                let Some((config, estimate)) = &self.estimate else { return Cmd::none() };
+                let Some((config, estimate)) = self.starting.take() else { return Cmd::none() };
                 let control = Control::default();
                 self.run = Some(Running {
                     session: id,
@@ -257,12 +271,16 @@ impl State {
                     done: 0,
                     total: 0,
                     tokens: 0,
-                    cost: crate::ai_run::starting_cost(Some(estimate)),
+                    cost: crate::ai_run::starting_cost(Some(&estimate)),
+                    billing: config.billing,
                 });
-                let stream = run_session(self.db.shared(), self.catalog.clone(), id, config, control);
+                let stream = run_session(self.db.shared(), self.catalog.clone(), id, &config, control);
                 return Cmd::run(stream, Msg::Run);
             }
-            Msg::Saved(Err(e)) => self.result = Some((Err(e), None)),
+            Msg::Saved(Err(e)) => {
+                self.starting = None;
+                self.result = Some((Err(e), None));
+            }
             Msg::Run(RunEvent::Progress(p)) => {
                 if let Some(r) = self.run.as_mut() {
                     match p {
@@ -279,8 +297,7 @@ impl State {
                 }
             }
             Msg::Run(RunEvent::Finished(result)) => {
-                let session = self.run.take().map(|r| r.session);
-                let billing = self.estimate.as_ref().map(|(c, _)| c.billing);
+                let (session, billing) = self.run.take().map(|r| (r.session, r.billing)).unzip();
                 self.result =
                     Some((result.map(|s| outcome_text(&s, billing, " Resume it under Custom analysis.")), session));
                 self.finished_unseen = !self.open;
@@ -306,7 +323,7 @@ impl State {
 
     /// The popover: title, tasks, model and estimate, send, then progress or the last result.
     pub fn view(&self) -> Element<'_, Msg> {
-        let idle = self.run.is_none();
+        let idle = !self.is_running();
         let header = row![
             style::title(format!("AI for: {}", self.scope_label)).width(Fill),
             quiet("Setup", Msg::OpenSetup),
@@ -349,7 +366,7 @@ impl State {
                 r.done,
                 r.total,
                 thousands(r.tokens),
-                cost_text(self.estimate.as_ref().map(|(c, _)| c.billing), r.cost)
+                cost_text(Some(r.billing), r.cost)
             );
             col = col.push(
                 row![
@@ -387,32 +404,24 @@ impl State {
             .spacing(SPACE[1])
             .into();
         }
-        let Some((config, e)) = &self.estimate else { return small("Estimating…") };
         if self.tasks.is_empty() {
             return small("Choose what the AI should do.");
         }
-        let s = &e.stats;
-        if s.to_process == 0 {
-            let msg = if s.selected == 0 {
-                "No articles in this list.".to_string()
-            } else {
-                format!("All {} articles here are already analyzed for these tasks.", s.selected)
-            };
-            return small(msg);
-        }
+        let count = match self.to_send() {
+            Ok(count) => count,
+            Err(why) => return small(why),
+        };
+        let Some((config, e, _)) = &self.estimate else { return small("Estimating…") };
         let expected = e.expected();
         let cost = cost_text(Some(config.billing), expected.cost);
         // An unpriced API-key model runs under the token limit, cost unknown.
         let unpriced = config.billing == Billing::ApiKey && expected.cost.is_none();
         let over_limit = e.warnings.iter().find(|w| w.contains("limit") || (!unpriced && w.contains("No price")));
-        let can_send = self.run.is_none()
-            && matches!(self.ready, Some(Ok(())))
-            && (e.price_known || config.limits.allow_unknown_cost);
         let mut col = column![small(format!(
-            "{} new of the newest {} articles · {} requests · about {} tokens · {}",
-            s.to_process,
-            s.selected,
-            e.requests,
+            "{} of the newest {} · {} · about {} tokens · {}",
+            thousands(count),
+            plural(e.stats.selected, "article"),
+            plural(e.requests, "request"),
             thousands(expected.usage.total()),
             cost
         ))]
@@ -423,12 +432,8 @@ impl State {
         if let Some(w) = over_limit {
             col = col.push(small(format!("⚠ {w}")));
         }
-        let mut col = col
-            .push(style::main_button(
-                format!("Send {} articles to {}", s.to_process, config.provider),
-                can_send.then_some(Msg::Start),
-            ))
-            .push(
+        let mut col =
+            col.push(style::main_button(send_label(config, count), self.can_send().then_some(Msg::Start))).push(
                 text("Sends the headline and description of each article. Results are suggestions you can undo.")
                     .size(SIZE_SMALL)
                     .style(style::faint),
@@ -438,6 +443,15 @@ impl State {
         }
         col.into()
     }
+}
+
+/// Remembers the choices and saves a run of exactly the articles counted.
+async fn save(db: Db, remembered: AiDefaults, (config, estimate, articles): Counted) -> Result<i64, String> {
+    db.call(move |s| -> juttusihti_core::Result<i64> {
+        s.set_ai_defaults(&remembered)?;
+        s.save_estimated_session(&config, &articles, &estimate)
+    })
+    .await
 }
 
 /// Popover width.
@@ -472,6 +486,7 @@ mod tests {
             total,
             tokens: 0,
             cost: Some(0),
+            billing: Billing::ApiKey,
         }
     }
 
@@ -510,5 +525,149 @@ mod tests {
         finish(&mut st, 7); // drives Msg::Run(RunEvent::Finished…) for session 7
         assert_eq!(st.take_finished().map(|(_, s, _)| s), Some(Some(7)));
         assert!(st.take_finished().is_none());
+    }
+
+    /// A database with one feed of `titles`, each with a description.
+    fn db_with(titles: &[&str]) -> Db {
+        let mut store = Store::open_in_memory().unwrap();
+        let feed =
+            juttusihti_core::NewFeed { url: "https://a.example/feed".into(), title: "A".into(), ..Default::default() };
+        let feed = store.add_feed(&feed).unwrap();
+        ingest(&mut store, feed, titles);
+        Db::new(store)
+    }
+
+    fn ingest(store: &mut Store, feed: i64, titles: &[&str]) {
+        let entry = |t: &&str| juttusihti_core::NewArticle {
+            guid: t.to_string(),
+            url: None,
+            title: t.to_string(),
+            summary: Some(format!("{t}, described.")),
+            content: None,
+            author: None,
+            published_at: Some(juttusihti_core::now() - 3_600),
+            terms: vec![],
+        };
+        store.ingest(feed, &titles.iter().map(entry).collect::<Vec<_>>()).unwrap();
+    }
+
+    /// Two stories about one event, and one about something else.
+    const STORIES: [&str; 3] = [
+        "Hallitus esittää muutoksia työttömyysturvaan",
+        "Hallituksen esitys työttömyysturvasta herättää kritiikkiä",
+        "Lumisade jatkuu Lapissa",
+    ];
+
+    /// The panel, open and ready, with `tasks` ticked and counted.
+    fn panel(db: &Db, tasks: &[Task]) -> State {
+        let mut st = State::new(db.clone());
+        st.open = true;
+        let d = AiDefaults { tasks: tasks.iter().copied().collect(), ..Default::default() };
+        let _ = st.update(Msg::Loaded(Ok(Box::new((d, Ok(()), None, false)))));
+        deliver(&mut st);
+        st
+    }
+
+    /// Counts for the ticked tasks now, as the estimate asked for last does.
+    fn deliver(st: &mut State) {
+        let config = st.defaults.as_ref().unwrap().quick_config(st.scope.clone(), &st.scope_label, &st.tasks).unwrap();
+        let counted = count_now(&st.db.shared().lock().unwrap(), config, &st.catalog).unwrap();
+        let _ = st.update(Msg::Estimated(st.generation, Ok(Box::new(counted))));
+    }
+
+    /// Stores a label result for every article.
+    fn label_all(db: &Db) {
+        let config = AiDefaults::default().quick_config(Default::default(), "", &[Task::Labels].into()).unwrap();
+        let shared = db.shared();
+        let store = shared.lock().unwrap();
+        for r in store.analysis_scope(&config).unwrap().records {
+            let key = juttusihti_core::analysis::cache_key(
+                &r.content_hash,
+                config.provider,
+                None,
+                &config.model,
+                Task::Labels,
+                config.depth,
+                None,
+            );
+            store.cache_result(&key, r.id, Task::Labels, &serde_json::json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_button_counts_what_is_sent() {
+        let db = db_with(&STORIES);
+        let count = |tasks: &[Task]| panel(&db, tasks).to_send();
+        assert_eq!(count(&[Task::Summary]), Ok(3), "a summary alone reads every article");
+        assert_eq!(count(&[Task::Related]), Ok(2), "only the stories to compare");
+        assert_eq!(count(&[Task::Labels]), Ok(3));
+        label_all(&db);
+        assert_eq!(count(&[Task::Labels, Task::Summary]), Ok(3), "a summary reads the labelled ones too");
+        assert_eq!(count(&[Task::Labels, Task::Related]), Ok(2));
+        assert!(panel(&db, &[Task::Labels, Task::Summary]).can_send());
+        let done = panel(&db, &[Task::Labels]);
+        assert_eq!(done.to_send(), Err("All 3 articles already have these results.".into()));
+        assert!(!done.can_send());
+    }
+
+    #[test]
+    fn already_analyzed_is_said_only_of_what_is() {
+        let none = |titles: &[&str], tasks: &[Task]| panel(&db_with(titles), tasks).to_send().unwrap_err();
+        assert_eq!(none(&[], &[Task::Summary]), "No articles in this list.");
+        assert_eq!(none(&STORIES[2..], &[Task::Related]), "No articles look related enough to compare.");
+        let db = db_with(&STORIES[2..]);
+        db.shared()
+            .lock()
+            .unwrap()
+            .conn()
+            .execute("UPDATE articles SET summary = NULL, summary_text = NULL", [])
+            .unwrap();
+        assert_eq!(
+            panel(&db, &[Task::Headlines]).to_send().unwrap_err(),
+            "The 1 article already has these results, or has no text to make a headline from."
+        );
+    }
+
+    #[test]
+    fn a_change_waits_for_its_own_estimate() {
+        let db = db_with(&STORIES);
+        let mut st = panel(&db, &[Task::Labels]);
+        assert!(st.can_send());
+        let _ = st.update(Msg::ToggleTask(Task::Summary, true));
+        assert!(!st.can_send(), "the numbers shown were for the labels alone");
+        assert_eq!(st.update(Msg::Start).units(), 0);
+        deliver(&mut st);
+        assert!(st.can_send());
+        // Another list: what was counted for the old one cannot be sent.
+        let _ = st.open(SearchQuery { text: "lumi".into(), ..Default::default() }, "Lumi".into());
+        assert!(!st.can_send());
+    }
+
+    #[test]
+    fn two_quick_presses_start_one_run() {
+        let db = db_with(&STORIES);
+        let mut st = panel(&db, &[Task::Labels]);
+        assert_eq!(st.update(Msg::Start).units(), 1);
+        assert_eq!(st.update(Msg::Start).units(), 0, "while the first is being saved");
+        assert!(st.is_running());
+        let _ = st.view();
+        assert!(st.update(Msg::Saved(Ok(5))).units() > 0);
+        assert_eq!(st.update(Msg::Saved(Ok(6))).units(), 0);
+        assert_eq!(st.run.as_ref().map(|r| r.session), Some(5));
+        finish(&mut st, 5);
+        deliver(&mut st);
+        // A failed save starts nothing and can be tried again.
+        let _ = st.update(Msg::Start);
+        let _ = st.update(Msg::Saved(Err("disk full".into())));
+        assert!(st.run.is_none() && st.can_send());
+    }
+
+    #[tokio::test]
+    async fn the_run_covers_the_articles_counted() {
+        let db = db_with(&STORIES);
+        let st = panel(&db, &[Task::Summary]);
+        ingest(&mut db.shared().lock().unwrap(), 1, &["Uusi juttu"]);
+        let id = save(db.clone(), AiDefaults::default(), st.estimate.clone().unwrap()).await.unwrap();
+        assert_eq!(db.shared().lock().unwrap().session_articles(id).unwrap().len(), 3);
     }
 }
