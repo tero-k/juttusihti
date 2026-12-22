@@ -92,7 +92,10 @@ pub enum Edit {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Loaded(Result<Lists, String>),
+    /// What this reading of the database found.
+    Loaded(u64, Result<Lists, String>),
+    /// Reads and counts again after a failure.
+    TryAgain,
     Edit(Edit),
     /// Typing, selecting or moving in the question box.
     QuestionAction(text_editor::Action),
@@ -135,6 +138,8 @@ pub enum SendArea {
     /// The provider is not set up; the text says what is missing.
     NotReady(String),
     Estimating,
+    /// The database could not be read, and why; it can be tried again.
+    Failed(String),
     /// There is nothing to send, and why.
     Nothing(String),
     /// The price is unknown and that is not accepted yet.
@@ -163,7 +168,7 @@ struct Outcome {
     session: i64,
     text: Result<String, String>,
     /// The run as it is stored now, once read.
-    detail: Option<SessionDetail>,
+    detail: Option<Result<SessionDetail, String>>,
 }
 
 pub struct State {
@@ -182,6 +187,10 @@ pub struct State {
     credentials: Option<Result<(), String>>,
     /// Counts the changes of provider, server, payment and model.
     checks: u64,
+    /// Counts the times the lists were asked for; an answer to an older time is ignored.
+    loads: u64,
+    /// Whether the last of them succeeded; none until it is answered.
+    read: Option<Result<(), String>>,
     /// Counts the changes of the form; an estimate of an older one is ignored.
     generation: u64,
     ready: Option<Counted>,
@@ -281,6 +290,18 @@ fn estimate_notes<'a>(config: &AnalysisConfig, e: &'a Estimate) -> (Option<Strin
     (note, warnings)
 }
 
+/// [`Cmd::perform`] for this page. Only a window runs Iced's tasks, so the tests keep the work
+/// and do it themselves.
+fn perform<A: 'static>(
+    work: impl Future<Output = A> + Send + 'static,
+    done: impl FnOnce(A) -> Msg + Send + 'static,
+) -> Cmd<Msg> {
+    let work = async move { done(work.await) };
+    #[cfg(test)]
+    let work = tests::keep(work);
+    Cmd::perform(work, |msg| msg)
+}
+
 fn toggle(set: &mut BTreeSet<i64>, id: i64, on: bool) {
     if on {
         set.insert(id);
@@ -303,6 +324,8 @@ impl State {
             models_error: None,
             credentials: None,
             checks: 0,
+            loads: 0,
+            read: None,
             generation: 0,
             ready: None,
             count_error: None,
@@ -321,13 +344,15 @@ impl State {
     pub fn load(&mut self) -> Cmd<Msg> {
         self.outdated();
         self.recheck();
-        let db = self.db.clone();
-        let lists = Cmd::perform(
+        self.loads += 1;
+        self.read = None;
+        let (db, loads) = (self.db.clone(), self.loads);
+        let lists = perform(
             async move {
                 let defaults = ai_setup::defaults(&db).await.ok();
                 db.call(move |s| read_lists(s, defaults)).await
             },
-            Msg::Loaded,
+            move |r| Msg::Loaded(loads, r),
         );
         // Another part of the app may have resumed a run shown here.
         let shown: BTreeSet<i64> =
@@ -358,14 +383,12 @@ impl State {
 
     fn load_run(&self, id: i64) -> Cmd<Msg> {
         let db = self.db.clone();
-        Cmd::perform(async move { db.call(move |s| read_run(s, id).map(Box::new)).await }, move |r| {
-            Msg::RunLoaded(id, r)
-        })
+        perform(async move { db.call(move |s| read_run(s, id).map(Box::new)).await }, move |r| Msg::RunLoaded(id, r))
     }
 
     fn load_sessions(&self) -> Cmd<Msg> {
         let db = self.db.clone();
-        Cmd::perform(async move { db.call(|s| s.recent_sessions(RUNS)).await }, Msg::Sessions)
+        perform(async move { db.call(|s| s.recent_sessions(RUNS)).await }, Msg::Sessions)
     }
 
     fn is_open(&self, section: Section) -> bool {
@@ -394,7 +417,7 @@ impl State {
             return Cmd::none();
         }
         let db = self.db.clone();
-        Cmd::perform(async move { model_lists::models_for(&db, provider, server, force).await }, move |r| {
+        perform(async move { model_lists::models_for(&db, provider, server, force).await }, move |r| {
             Msg::ModelsLoaded(provider, server, r)
         })
     }
@@ -443,25 +466,27 @@ impl State {
         self.outdated();
         self.error = None;
         let generation = self.generation;
-        Cmd::perform(async { tokio::time::sleep(ESTIMATE_DELAY).await }, move |()| Msg::EstimateDue(generation))
+        perform(async { tokio::time::sleep(ESTIMATE_DELAY).await }, move |()| Msg::EstimateDue(generation))
     }
 
     /// Counts what the form would send, if it can run, and checks its credentials unless that
-    /// is done. Nothing leaves the computer.
+    /// is done. Nothing leaves the computer. Waits for the lists, whose arrival asks again.
     fn estimate(&self) -> Cmd<Msg> {
+        if self.read != Some(Ok(())) {
+            return Cmd::none();
+        }
         let count = match self.config() {
             Ok(config) => {
                 let (db, catalog, generation) = (self.db.clone(), self.catalog.clone(), self.generation);
-                Cmd::perform(
-                    async move { db.call(move |s| count_now(s, config, &catalog).map(Box::new)).await },
-                    move |r| Msg::Estimated(generation, r),
-                )
+                perform(async move { db.call(move |s| count_now(s, config, &catalog).map(Box::new)).await }, move |r| {
+                    Msg::Estimated(generation, r)
+                })
             }
             Err(_) => Cmd::none(),
         };
         let check = if self.credentials.is_none() {
             let (db, asked, checks) = (self.db.clone(), self.form.as_defaults(&self.defaults()), self.checks);
-            Cmd::perform(async move { ai_setup::readiness(&db, &asked).await }, move |r| Msg::Checked(checks, r))
+            perform(async move { ai_setup::readiness(&db, &asked).await }, move |r| Msg::Checked(checks, r))
         } else {
             Cmd::none()
         };
@@ -523,6 +548,9 @@ impl State {
         if self.outcome.is_some() {
             return SendArea::Done;
         }
+        if let Some(Err(e)) = &self.read {
+            return SendArea::Failed(format!("Your sources and AI setup could not be read: {e}"));
+        }
         if self.form.provider == Provider::OpenaiCompatible && self.lists.is_some() && self.servers().is_empty() {
             return SendArea::NotReady("Add a server under AI setup first.".into());
         }
@@ -532,8 +560,8 @@ impl State {
         if let Some(Err(why)) = &self.credentials {
             return SendArea::NotReady(why.clone());
         }
-        if let Some(why) = &self.count_error {
-            return SendArea::Nothing(why.clone());
+        if let Some(e) = &self.count_error {
+            return SendArea::Failed(format!("The articles could not be counted: {e}"));
         }
         let (Some((config, e, _)), Some(Ok(()))) = (&self.ready, &self.credentials) else {
             return SendArea::Estimating;
@@ -556,7 +584,7 @@ impl State {
             Field::Question => !self.is_open(Section::Question),
             // Said again by the button, far below the choices.
             Field::Results => true,
-            Field::Topic | Field::Dates => false,
+            Field::Topic | Field::Dates | Field::Query => false,
         };
         hidden.then_some(problem)
     }
@@ -595,8 +623,15 @@ impl State {
 
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
-            Msg::Loaded(Ok(lists)) => return self.loaded(lists),
-            Msg::Loaded(Err(e)) => self.count_error = Some(e),
+            Msg::Loaded(loads, r) if loads == self.loads => match r {
+                Ok(lists) => {
+                    self.read = Some(Ok(()));
+                    return self.loaded(lists);
+                }
+                Err(e) => self.read = Some(Err(e)),
+            },
+            Msg::Loaded(..) => {}
+            Msg::TryAgain => return self.load(),
             Msg::Edit(edit) => return self.edit(edit),
             Msg::QuestionAction(action) => {
                 let typed = action.is_edit();
@@ -617,7 +652,7 @@ impl State {
             Msg::LoadPlanModels => {
                 self.models_busy = true;
                 self.models_error = None;
-                return Cmd::perform(crate::plan::models(), Msg::PlanModels);
+                return perform(crate::plan::models(), Msg::PlanModels);
             }
             Msg::PlanModels(r) => {
                 self.models_busy = false;
@@ -637,7 +672,10 @@ impl State {
                 }
             }
             Msg::ModelsLoaded(p, server, r) if p == self.form.provider && server == self.list_server() => match r {
-                Ok(l) => self.listed = Some((p, server, l)),
+                Ok(l) => {
+                    self.models_error = None;
+                    self.listed = Some((p, server, l));
+                }
                 Err(e) => self.models_error = Some(e),
             },
             Msg::ModelsLoaded(..) => {}
@@ -664,7 +702,7 @@ impl State {
                 self.outdated();
                 self.error = None;
                 self.starting = Some((config.clone(), estimate.clone()));
-                return Cmd::perform(save(self.db.clone(), config, estimate, articles), Msg::Saved);
+                return perform(save(self.db.clone(), config, estimate, articles), Msg::Saved);
             }
             Msg::Saved(r) => {
                 let Some((config, estimate)) = self.starting.take() else { return Cmd::none() };
@@ -733,7 +771,7 @@ impl State {
             }
             Msg::RunLoaded(id, r) => {
                 if let Some(o) = self.outcome.as_mut().filter(|o| o.session == id) {
-                    o.detail = r.as_ref().ok().map(|d| (**d).clone());
+                    o.detail = Some(r.as_ref().map(|d| (**d).clone()).map_err(Clone::clone));
                 }
                 if let Some((_, detail)) = self.opened.as_mut().filter(|(open, _)| *open == id) {
                     *detail = Some(r.map(|d| *d));
@@ -747,7 +785,7 @@ impl State {
     /// A saved run whose details are on the page.
     fn detail(&self, id: i64) -> Option<&SessionDetail> {
         let opened = self.opened.iter().filter_map(|(_, d)| d.as_ref()?.as_ref().ok());
-        let done = self.outcome.iter().filter_map(|o| o.detail.as_ref());
+        let done = self.outcome.iter().filter_map(|o| o.detail.as_ref()?.as_ref().ok());
         opened.chain(done).find(|d| d.id == id)
     }
 }
@@ -787,6 +825,51 @@ mod tests {
     use super::form::Field;
     use super::*;
 
+    type Work = std::pin::Pin<Box<dyn Future<Output = Msg> + Send>>;
+
+    thread_local! {
+        /// The work behind the tasks made on this thread, see `perform`.
+        static WORK: std::cell::RefCell<Vec<Work>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Keeps `work` for [`run_tasks`]. The task gets a stand-in, as only a window runs it.
+    pub fn keep(work: impl Future<Output = Msg> + Send + 'static) -> impl Future<Output = Msg> + Send + 'static {
+        WORK.with_borrow_mut(|w| w.push(Box::pin(work)));
+        std::future::pending()
+    }
+
+    /// Does what the page asks for, and what follows from that, until nothing is left to do.
+    /// Fails if work was made but not returned, as the window would never do it.
+    async fn run_tasks(st: &mut State, ask: impl FnOnce(&mut State) -> Cmd<Msg>) {
+        WORK.take();
+        let units = ask(st).units();
+        let mut left = WORK.take();
+        assert_eq!(units, left.len(), "work that was not returned");
+        while !left.is_empty() {
+            let msg = left.remove(0).await;
+            let said = format!("{msg:?}");
+            let units = st.update(msg).units();
+            let more = WORK.take();
+            assert_eq!(units, more.len(), "work that was not returned after {said}");
+            left.extend(more);
+        }
+    }
+
+    /// A database whose AI defaults are a home server, which is ready without a key.
+    fn db_with_server(titles: &[&str]) -> Db {
+        let db = db_with(titles);
+        let home = Server { id: 0, name: "Spark".into(), base_url: "http://192.168.1.50:11434".into(), home: true };
+        let mut d = AiDefaults { provider: Provider::OpenaiCompatible, ..Default::default() };
+        d.model = Some("qwen3:14b".into());
+        let shared = db.shared();
+        let store = shared.lock().unwrap();
+        store.save_server(home).unwrap();
+        d.server = Some(store.servers().unwrap()[0].id);
+        store.set_ai_defaults(&d).unwrap();
+        drop(store);
+        db
+    }
+
     /// A database with one feed of `titles`, published an hour ago.
     fn db_with(titles: &[&str]) -> Db {
         let mut store = Store::open_in_memory().unwrap();
@@ -819,7 +902,7 @@ mod tests {
     fn page(db: &Db) -> State {
         let mut st = State::new(db.clone());
         let _ = st.load();
-        let _ = st.update(Msg::Loaded(Ok(lists(db))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(lists(db))));
         let _ = st.update(Msg::Checked(st.checks, Ok(())));
         st
     }
@@ -927,7 +1010,7 @@ mod tests {
         let detail = read_run(&db.shared().lock().unwrap(), id).unwrap();
         let _ = st.update(Msg::RunLoaded(id, Ok(Box::new(detail))));
         let _ = st.load();
-        let _ = st.update(Msg::Loaded(Ok(lists(&db))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(lists(&db))));
         // An answer to a press that never was.
         let _ = st.update(Msg::Saved(Ok(id)));
         assert!(st.run.is_none() && st.starting.is_none());
@@ -982,6 +1065,141 @@ mod tests {
         assert_eq!(st.error.as_deref(), Some("disk full"));
         deliver(&mut st);
         assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+    }
+
+    #[tokio::test]
+    async fn from_showing_the_page_to_ready() {
+        let db = db_with_server(&["One", "Two"]);
+        let mut st = State::new(db.clone());
+        run_tasks(&mut st, State::load).await;
+        assert_eq!(st.send_area(), SendArea::Ready { count: 2 });
+        // A change is counted by itself, and so is one made while the lists are read.
+        run_tasks(&mut st, |st| st.update(Msg::Edit(Edit::Query("One".into())))).await;
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+        run_tasks(&mut st, |st| {
+            let lists = st.load();
+            Cmd::batch([lists, st.update(Msg::Edit(Edit::Query(String::new())))])
+        })
+        .await;
+        assert_eq!(st.send_area(), SendArea::Ready { count: 2 });
+        assert_eq!(sessions(&db), 0, "nothing starts by itself");
+    }
+
+    #[test]
+    fn nothing_is_counted_until_the_lists_arrive() {
+        let db = db_with(&["One", "Two"]);
+        let mut st = ready_page(&db);
+        let old = st.loads;
+        let _ = st.load();
+        let _ = st.update(Msg::Edit(Edit::Query("One".into())));
+        assert_eq!(st.update(Msg::EstimateDue(st.generation)).units(), 0);
+        // Lists asked for before the page was shown again are out of date too.
+        assert_eq!(st.update(Msg::Loaded(old, Ok(lists(&db)))).units(), 0);
+        assert_eq!(st.update(Msg::EstimateDue(st.generation)).units(), 0);
+        assert_eq!(st.send_area(), SendArea::Estimating);
+        // The change is kept, and counted with what arrived.
+        assert!(st.update(Msg::Loaded(st.loads, Ok(lists(&db)))).units() > 0);
+        deliver(&mut st);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+    }
+
+    #[test]
+    fn a_failed_read_can_be_tried_again() {
+        let db = db_with(&["One"]);
+        let mut st = ready_page(&db);
+        let _ = st.load();
+        let _ = st.update(Msg::Loaded(st.loads, Err("disk error".into())));
+        let failed = SendArea::Failed("Your sources and AI setup could not be read: disk error".into());
+        assert_eq!(st.send_area(), failed);
+        // The old lists are not used: a change does not bring the button back, another try does.
+        let _ = st.update(Msg::Edit(Edit::Query("One".into())));
+        assert_eq!(st.update(Msg::EstimateDue(st.generation)).units(), 0);
+        assert_eq!(st.send_area(), failed);
+        let _ = st.view();
+        assert!(st.update(Msg::TryAgain).units() > 0);
+        assert_eq!(st.send_area(), SendArea::Estimating);
+        let _ = st.update(Msg::Loaded(st.loads, Ok(lists(&db))));
+        deliver(&mut st);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+
+        // The same when counting fails.
+        let _ = st.update(Msg::Edit(Edit::Query(String::new())));
+        let _ = st.update(Msg::Estimated(st.generation, Err("disk error".into())));
+        assert_eq!(st.send_area(), SendArea::Failed("The articles could not be counted: disk error".into()));
+        let _ = st.view();
+        let _ = st.update(Msg::TryAgain);
+        let _ = st.update(Msg::Loaded(st.loads, Ok(lists(&db))));
+        deliver(&mut st);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+    }
+
+    #[test]
+    fn a_search_that_cannot_be_read_is_a_problem_at_its_field() {
+        let mut st = ready_page(&db_with(&["One"]));
+        for query in ["\"energy", "-sport"] {
+            let _ = st.update(Msg::Edit(Edit::Query(query.into())));
+            let _ = st.update(Msg::EstimateDue(st.generation));
+            assert!(matches!(st.send_area(), SendArea::Invalid(p) if p.field == Field::Query), "{query}");
+            assert_eq!(st.hidden_problem(), None, "the search box is always in sight");
+        }
+    }
+
+    #[test]
+    fn a_run_whose_details_cannot_be_read_says_why() {
+        let db = db_with(&["One"]);
+        let mut st = ready_page(&db);
+        let _ = st.update(Msg::Send);
+        let _ = st.update(Msg::Saved(Ok(5)));
+        let _ = st.update(Msg::Run(RunEvent::Finished(Ok(Default::default()))));
+        let _ = st.update(Msg::RunLoaded(5, Err("disk error".into())));
+        let detail = st.outcome.as_ref().and_then(|o| o.detail.as_ref());
+        assert_eq!(detail.and_then(|d| d.as_ref().err()).map(String::as_str), Some("disk error"));
+        assert!(st.detail(5).is_none());
+        let _ = st.view();
+    }
+
+    #[test]
+    fn a_list_of_models_clears_the_error_before_it() {
+        let mut st = page(&db_with(&["One"]));
+        let p = st.form.provider;
+        let _ = st.update(Msg::ModelsLoaded(p, None, Err("offline".into())));
+        assert_eq!(st.models_error.as_deref(), Some("offline"));
+        let listed = Listed { choices: Vec::new(), note: None };
+        let _ = st.update(Msg::ModelsLoaded(p, None, Ok(listed)));
+        assert_eq!(st.models_error, None);
+    }
+
+    /// A page ready to send, with a saved run open that could be started too.
+    async fn two_ways_to_start(db: &Db) -> (State, i64) {
+        let mut st = ready_page(db);
+        let (config, estimate, articles) = *counted(&st);
+        let id = save(db.clone(), config, estimate, articles).await.unwrap();
+        let _ = st.update(Msg::OpenRun(id));
+        let detail = read_run(&db.shared().lock().unwrap(), id).unwrap();
+        let _ = st.update(Msg::RunLoaded(id, Ok(Box::new(detail))));
+        assert!(st.detail(id).is_some_and(|d| d.can_start()));
+        (st, id)
+    }
+
+    #[tokio::test]
+    async fn quick_presses_start_one_run() {
+        let db = db_with(&["One"]);
+        // What a press brings about: how many pieces of work.
+        let press = |st: &mut State, msg| st.update(msg).units();
+
+        let (mut st, id) = two_ways_to_start(&db).await;
+        assert!(press(&mut st, Msg::Send) > 0);
+        assert_eq!((press(&mut st, Msg::Start(id)), press(&mut st, Msg::Send)), (0, 0), "while saving");
+        assert!(st.run.is_none());
+        let _ = st.update(Msg::Saved(Ok(id + 1)));
+        assert_eq!((press(&mut st, Msg::Start(id)), press(&mut st, Msg::Send)), (0, 0), "while running");
+        assert_eq!(st.run.as_ref().map(|r| r.session), Some(id + 1));
+
+        let (mut st, id) = two_ways_to_start(&db).await;
+        assert!(press(&mut st, Msg::Start(id)) > 0);
+        assert_eq!((press(&mut st, Msg::Start(id)), press(&mut st, Msg::Send)), (0, 0));
+        assert_eq!(st.run.as_ref().map(|r| r.session), Some(id));
+        assert!(st.starting.is_none());
     }
 
     #[test]
@@ -1104,14 +1322,14 @@ mod tests {
         let mut st = ready_page(&db);
         let mut changed = lists(&db);
         changed.defaults = Some(AiDefaults { provider: Provider::Mistral, ..Default::default() });
-        let _ = st.update(Msg::Loaded(Ok(changed)));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(changed)));
         assert!(st.ready.is_none() && st.credentials.is_none());
         assert_eq!(st.form.provider, Provider::Mistral);
 
         let server = |id| Server { id, name: "S".into(), base_url: "http://192.168.1.50:11434".into(), home: false };
         let with = |servers| Lists { defaults: None, servers, ..lists(&db) };
         let mut st = page(&db);
-        let _ = st.update(Msg::Loaded(Ok(with(vec![server(1), server(2)]))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(with(vec![server(1), server(2)]))));
         let _ = st.update(Msg::Edit(Edit::Provider(Provider::OpenaiCompatible)));
         let _ = st.update(Msg::Edit(Edit::Server(1)));
         let _ = st.update(Msg::Edit(Edit::Model("qwen3:14b".into())));
@@ -1119,14 +1337,14 @@ mod tests {
         deliver(&mut st);
         assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
         // Still there: the choice and the accepted price stay.
-        let _ = st.update(Msg::Loaded(Ok(with(vec![server(1), server(2)]))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(with(vec![server(1), server(2)]))));
         assert!(st.form.accept_unknown_cost);
         deliver(&mut st);
-        let _ = st.update(Msg::Loaded(Ok(with(vec![server(2)]))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(with(vec![server(2)]))));
         assert!(st.ready.is_none() && st.credentials.is_none());
         assert_eq!((st.form.server, st.form.model.as_str()), (Some(2), "qwen3:14b"));
         assert!(!st.form.accept_unknown_cost, "its price was not accepted");
-        let _ = st.update(Msg::Loaded(Ok(with(vec![]))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(with(vec![]))));
         assert_eq!(st.send_area(), SendArea::NotReady("Add a server under AI setup first.".into()));
     }
 
@@ -1138,7 +1356,7 @@ mod tests {
             let _ = st.update(Msg::Edit(edit));
         }
         deliver(&mut st);
-        let _ = st.update(Msg::Loaded(Ok(lists(&db))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(lists(&db))));
         assert!(st.ready.is_none());
         let scope = st.config().unwrap().scope;
         assert_eq!((scope.feed_ids, scope.folder_ids, scope.label_ids), (vec![1], vec![], vec![]));
@@ -1156,7 +1374,7 @@ mod tests {
         assert_eq!(st.send_area(), SendArea::Done);
         // What was known of it is out of date: it cannot be started from there again.
         assert!(matches!(st.opened, Some((5, None))));
-        let _ = st.update(Msg::Loaded(Ok(lists(&db))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(lists(&db))));
         deliver(&mut st);
         assert_eq!(st.send_area(), SendArea::Done);
         let _ = st.update(Msg::NewAnalysis);

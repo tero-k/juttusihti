@@ -183,19 +183,17 @@ impl State {
         if self.is_open(Section::Sources) {
             col = col.push(self.view_sources());
         }
-        col.push(
-            row![
-                text("Only articles containing").size(SIZE_BODY),
-                input("Any words", &self.form.query, Edit::Query),
-                style::help(
-                    "The same search as above the article list: words, \"phrases\", OR, -exclude, prefix*, title:word. \
-                     Leave it empty for every article."
-                ),
-            ]
-            .spacing(SPACE[1])
-            .align_y(Center),
-        )
-        .into()
+        let search = row![
+            text("Only articles containing").size(SIZE_BODY),
+            input("Any words", &self.form.query, Edit::Query),
+            style::help(
+                "The same search as above the article list: words, \"phrases\", OR, -exclude, prefix*, title:word. \
+                 Leave it empty for every article."
+            ),
+        ]
+        .spacing(SPACE[1])
+        .align_y(Center);
+        col.push(column![search].push(at_field(problem, &[Field::Query])).spacing(SPACE[1])).into()
     }
 
     /// The folders and feeds, and the labels, side by side.
@@ -396,6 +394,12 @@ impl State {
             SendArea::NotReady(why) => col
                 .push(text(why).size(SIZE_BODY))
                 .push(style::main_button("Open AI setup", Some(Msg::OpenScreen(Screen::Providers)))),
+            SendArea::Failed(why) => col.push(danger(why)).push(style::quiet_button(
+                Some(Icon::Refresh),
+                "Try again",
+                style::quiet,
+                Some(Msg::TryAgain),
+            )),
             SendArea::Nothing(why) => col.push(text(why).size(SIZE_BODY)),
             SendArea::Invalid(_) => {
                 // A problem in sight stands at its field, which may be scrolled away.
@@ -474,13 +478,17 @@ impl State {
         }]
         .spacing(SPACE[2]);
         let mut next = row![].spacing(SPACE[1]);
-        if let Some(d) = &o.detail {
-            for (label, msg) in links(d.id, &d.config, d.counts) {
-                next = next.push(style::quiet_button(None, label, style::quiet, Some(msg)));
+        match &o.detail {
+            Some(Ok(d)) => {
+                for (label, msg) in links(d.id, &d.config, d.counts) {
+                    next = next.push(style::quiet_button(None, label, style::quiet, Some(msg)));
+                }
+                if d.can_start() {
+                    col = col.push(d.view_start(true));
+                }
             }
-            if d.can_start() {
-                col = col.push(d.view_start(true));
-            }
+            Some(Err(e)) => col = col.push(danger(format!("This run's results could not be read: {e}"))),
+            None => {}
         }
         next = next.push(style::quiet_button(None, "New analysis", style::quiet, Some(Msg::NewAnalysis)));
         col.push(next.wrap().vertical_spacing(SPACE[1])).into()

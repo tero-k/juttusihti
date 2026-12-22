@@ -120,6 +120,11 @@ impl SessionDetail {
         matches!(self.status, SessionStatus::AwaitingApproval | SessionStatus::Paused | SessionStatus::Failed)
     }
 
+    /// Whether it has findings to check. Those of a run that is still going are not ready.
+    fn has_findings(&self) -> bool {
+        self.spent.calls > 0 && self.status != SessionStatus::Running
+    }
+
     fn start_label(&self) -> String {
         let verb = if self.status == SessionStatus::AwaitingApproval { "Start" } else { "Resume" };
         format!("{verb} with {}", self.config.sent_to())
@@ -233,7 +238,7 @@ impl State {
             if d.can_start() {
                 col = col.push(d.view_start(!self.busy()));
             }
-            if d.spent.calls > 0 {
+            if d.has_findings() {
                 let open = Msg::OpenFindings(d.id, None);
                 col = col.push(style::quiet_button(None, "Check AI findings", style::quiet, Some(open)));
             }
@@ -349,6 +354,21 @@ mod tests {
                 assert_eq!(d.start_label(), label);
             }
         }
+    }
+
+    #[test]
+    fn a_run_going_elsewhere_has_no_buttons() {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = store.create_session(&serde_json::to_value(config(&[Task::Labels], None)).unwrap(), &[]).unwrap();
+        let mut d = read_run(&store, id).unwrap();
+        assert!(!d.has_findings(), "nothing was sent");
+        d.spent.calls = 3;
+        for status in [SessionStatus::Paused, SessionStatus::Failed, SessionStatus::Completed, SessionStatus::Cancelled]
+        {
+            assert!(SessionDetail { status, ..d.clone() }.has_findings());
+        }
+        let going = SessionDetail { status: SessionStatus::Running, ..d };
+        assert!(!going.has_findings() && !going.can_start());
     }
 
     #[test]

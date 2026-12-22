@@ -9,7 +9,7 @@ use juttusihti_core::ai_defaults::{AiDefaults, PayWith, Tier, recommended};
 use juttusihti_core::analysis::{AnalysisConfig, Depth, Task};
 use juttusihti_core::budget::Limits;
 use juttusihti_core::pricing::{Billing, Micros, Provider, format_usd, usd_to_micros};
-use juttusihti_core::search::SearchQuery;
+use juttusihti_core::search::{SearchQuery, parse_query};
 use juttusihti_core::servers::{Server, ServerId, ServerRef};
 use juttusihti_core::{Feed, Folder, Label};
 
@@ -35,6 +35,7 @@ pub enum Field {
     Topic,
     Question,
     Dates,
+    Query,
     Model,
     Articles,
     Tokens,
@@ -46,6 +47,24 @@ pub enum Field {
 pub struct Problem {
     pub field: Field,
     pub text: String,
+}
+
+/// What to do about a search that `parse_query` refused, from what it said.
+fn search_problem(error: &str) -> &'static str {
+    let says = |part: &str| error.contains(part);
+    if says("unterminated quote") {
+        "Close the quotation mark in the search, or remove it."
+    } else if says("closing parenthesis") || says("missing ')'") {
+        "Close the bracket in the search, or remove it."
+    } else if says("excluded") {
+        "Add a word to look for. A search cannot only leave words out."
+    } else if says("inside OR") {
+        "Next to OR, use words to look for, not words to leave out."
+    } else if says("too long") || says("too many terms") {
+        "The search is too long. Use fewer words."
+    } else {
+        "The search cannot be read. Check its quotation marks, brackets and capitalised words such as OR."
+    }
 }
 
 impl Problem {
@@ -145,6 +164,9 @@ impl Form {
             .ok()
             .and_then(local_midnight)
             .ok_or_else(|| dates("End date cannot be represented in local time."))?;
+        if let Err(e) = parse_query(&self.query) {
+            return Err(Problem::new(Field::Query, search_problem(&e.to_string())));
+        }
         if self.model.trim().is_empty() {
             return Err(Problem::new(Field::Model, "Choose or enter a model."));
         }
@@ -480,6 +502,36 @@ mod tests {
             (Form { to: "1.1.2020".into(), ..form() }, Field::Dates, "The end date is before the start date."),
             // The day after it, where the range ends, does not exist.
             (Form { to: "31.12.9999".into(), ..form() }, Field::Dates, "End date cannot be represented in local time."),
+            (
+                Form { query: "\"energy".into(), ..form() },
+                Field::Query,
+                "Close the quotation mark in the search, or remove it.",
+            ),
+            (
+                Form { query: "-sport".into(), ..form() },
+                Field::Query,
+                "Add a word to look for. A search cannot only leave words out.",
+            ),
+            (
+                Form { query: "-sport -\"ice hockey\"".into(), ..form() },
+                Field::Query,
+                "Add a word to look for. A search cannot only leave words out.",
+            ),
+            (
+                Form { query: "sport OR -energy".into(), ..form() },
+                Field::Query,
+                "Next to OR, use words to look for, not words to leave out.",
+            ),
+            (
+                Form { query: "(energy OR oil".into(), ..form() },
+                Field::Query,
+                "Close the bracket in the search, or remove it.",
+            ),
+            (
+                Form { query: "energy)".into(), ..form() },
+                Field::Query,
+                "The search cannot be read. Check its quotation marks, brackets and capitalised words such as OR.",
+            ),
             (Form { model: " ".into(), ..form() }, Field::Model, "Choose or enter a model."),
             (
                 Form { provider: Provider::OpenaiCompatible, ..form() },
@@ -502,6 +554,16 @@ mod tests {
         // The first problem on the page comes first.
         let all_wrong = Form { from: String::new(), model: String::new(), ..asking("") };
         assert_eq!(config(&all_wrong).unwrap_err().field, Field::Results);
+    }
+
+    #[test]
+    fn an_empty_or_working_search_is_no_problem() {
+        for query in ["", "  ", "energy", "\"energy prices\" OR oil*", "energy -sport", "title:oil (gas OR coal)"] {
+            assert_eq!(config(&Form { query: query.into(), ..form() }).unwrap().scope.text, query.trim());
+        }
+        let long = Form { query: "energy ".repeat(2_000), ..form() };
+        let problem = Problem { field: Field::Query, text: "The search is too long. Use fewer words.".into() };
+        assert_eq!(config(&long).unwrap_err(), problem);
     }
 
     #[test]
