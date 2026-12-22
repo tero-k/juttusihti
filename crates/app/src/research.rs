@@ -5,17 +5,17 @@ use std::collections::BTreeSet;
 
 use iced::widget::{Space, button, column, container, pick_list, row, rule, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length, Task as Cmd};
-use jiff::{ToSpan, ZonedDateTime, civil::Date, tz::TimeZone};
 use juttusihti_ai::{Control, Progress};
 use juttusihti_core::ai_defaults::PayWith;
 use juttusihti_core::analysis::{AnalysisConfig, Depth, SessionSummary, Task};
-use juttusihti_core::budget::Limits;
 use juttusihti_core::estimate::{Estimate, Scenario};
-use juttusihti_core::pricing::{Billing, Catalog, Provider, format_usd, usd_to_micros};
-use juttusihti_core::search::SearchQuery;
-use juttusihti_core::servers::{Server, ServerId, ServerRef};
+use juttusihti_core::pricing::{Billing, Catalog, Provider, format_usd};
+use juttusihti_core::servers::{Server, ServerId};
 use juttusihti_core::{Feed, Folder, Label, SessionStatus};
 
+mod form;
+
+use self::form::{Form, Problem, iana_hint, local_today};
 use crate::ai_run::{
     PLACES_STAGE, RunEvent, cost_text, paid_with, place_lookups_on, places_note, run_session, starting_cost, thousands,
 };
@@ -104,30 +104,11 @@ pub struct State {
     db: Db,
     catalog: Catalog,
     lists: Option<Lists>,
-    from: String,
-    to: String,
-    query: String,
-    feeds: BTreeSet<i64>,
-    folders: BTreeSet<i64>,
-    labels: BTreeSet<i64>,
-    require_date: bool,
-    provider: Provider,
-    pay_with: PayWith,
+    form: Form,
     /// Models the signed-in ChatGPT plan offers, once loaded.
     plan_models: Option<Vec<String>>,
-    /// The self-hosted server, when the provider is `OpenaiCompatible`.
-    server: Option<ServerId>,
     /// The listed models of a provider (and server).
     listed: Option<(Provider, Option<ServerId>, Listed)>,
-    model: String,
-    depth: Depth,
-    tasks: BTreeSet<Task>,
-    criteria: String,
-    max_articles: String,
-    max_tokens: String,
-    max_cost: String,
-    reuse_cache: bool,
-    accept_unknown_cost: bool,
     busy: bool,
     error: Option<String>,
     preview: Option<(AnalysisConfig, Estimate)>,
@@ -136,62 +117,17 @@ pub struct State {
     consent: bool,
     run: Option<ActiveRun>,
     last_log: Vec<String>,
-    /// The AI defaults fill the form once, on the first load.
-    defaults_applied: bool,
-}
-
-const DATE_FORMATS: &[&str] = &["%-d.%-m.%Y", "%d.%m.%Y", "%Y-%m-%d"];
-
-fn parse_date(s: &str) -> Option<Date> {
-    DATE_FORMATS.iter().find_map(|f| Date::strptime(f, s.trim()).ok())
-}
-
-fn show_date(d: Date) -> String {
-    d.strftime("%-d.%-m.%Y").to_string()
-}
-
-/// Local midnight of `day` as UTC seconds. On a DST gap the first valid
-/// instant is used.
-fn local_midnight(day: Date) -> Option<i64> {
-    day.to_zoned_datetime(TimeZone::system()).ok().map(|d| d.timestamp().as_second())
-}
-
-/// Today's date in local time.
-fn local_today() -> Date {
-    ZonedDateTime::now().date()
 }
 
 impl State {
     pub fn new(db: Db) -> Self {
-        let today = local_today();
-        let catalog = Catalog::builtin();
-        let provider = Provider::Anthropic;
-        let model = catalog.models(provider).into_iter().find(|m| m.contains("haiku")).unwrap_or_default();
         Self {
             db,
-            catalog,
+            catalog: Catalog::builtin(),
             lists: None,
-            from: show_date(today - 29.days()),
-            to: show_date(today),
-            query: String::new(),
-            feeds: BTreeSet::new(),
-            folders: BTreeSet::new(),
-            labels: BTreeSet::new(),
-            require_date: false,
-            provider,
-            pay_with: PayWith::ApiKey,
+            form: Form::new(local_today()),
             plan_models: None,
-            server: None,
             listed: None,
-            model,
-            depth: Depth::HeadlinesAndDescriptions,
-            tasks: [Task::Labels, Task::Related].into_iter().collect(),
-            criteria: String::new(),
-            max_articles: "500".into(),
-            max_tokens: "2000000".into(),
-            max_cost: "1.00".into(),
-            reuse_cache: true,
-            accept_unknown_cost: false,
             busy: false,
             error: None,
             preview: None,
@@ -200,7 +136,6 @@ impl State {
             consent: false,
             run: None,
             last_log: Vec::new(),
-            defaults_applied: false,
         }
     }
 
@@ -269,7 +204,7 @@ impl State {
 
     /// The server whose models are listed: the chosen one for a self-hosted provider.
     fn list_server(&self) -> Option<ServerId> {
-        if self.provider == Provider::OpenaiCompatible { self.server } else { None }
+        if self.form.provider == Provider::OpenaiCompatible { self.form.server } else { None }
     }
 
     fn servers(&self) -> &[Server] {
@@ -278,14 +213,14 @@ impl State {
 
     /// The chosen server, if it still exists.
     fn chosen_server(&self) -> Option<&Server> {
-        self.servers().iter().find(|s| Some(s.id) == self.server)
+        self.form.chosen_server(self.servers())
     }
 
     /// Lists the models of the provider (or server) unless a ChatGPT plan's are shown; a
     /// saved list under a day old is used unless `force`.
     fn fetch_models(&self, force: bool) -> Cmd<Msg> {
-        let (provider, server) = (self.provider, self.list_server());
-        if self.on_plan() || (provider == Provider::OpenaiCompatible && server.is_none()) {
+        let (provider, server) = (self.form.provider, self.list_server());
+        if self.form.on_plan() || (provider == Provider::OpenaiCompatible && server.is_none()) {
             return Cmd::none();
         }
         let db = self.db.clone();
@@ -294,113 +229,27 @@ impl State {
         })
     }
 
-    fn on_plan(&self) -> bool {
-        self.provider == Provider::Openai && self.pay_with != PayWith::ApiKey
-    }
-
     /// The models to pick from: the plan's, the listed ones, or the known ones until listed.
     fn model_choices(&self) -> Vec<ModelChoice> {
-        if let (Some(m), true) = (&self.plan_models, self.on_plan()) {
+        if let (Some(m), true) = (&self.plan_models, self.form.on_plan()) {
             return m.iter().map(|id| ModelChoice { id: id.clone(), tag: ModelTag::Priced }).collect();
         }
         match &self.listed {
-            Some((p, s, l)) if *p == self.provider && *s == self.list_server() => l.choices.clone(),
+            Some((p, s, l)) if *p == self.form.provider && *s == self.list_server() => l.choices.clone(),
             _ => {
                 let billing = match self.chosen_server() {
-                    Some(s) if self.provider == Provider::OpenaiCompatible && s.home => Billing::OwnServer,
+                    Some(s) if self.form.provider == Provider::OpenaiCompatible && s.home => Billing::OwnServer,
                     _ => Billing::ApiKey,
                 };
-                model_lists::order(self.provider, billing, Vec::new(), &self.catalog, local_today())
+                model_lists::order(self.form.provider, billing, Vec::new(), &self.catalog, local_today())
             }
         }
     }
 
     /// Validates the form into a configuration.
-    fn config(&self) -> Result<AnalysisConfig, String> {
-        let from = parse_date(&self.from).ok_or("Start date is not a valid date (use d.m.yyyy).")?;
-        let to = parse_date(&self.to).ok_or("End date is not a valid date (use d.m.yyyy).")?;
-        if to < from {
-            return Err("The end date is before the start date.".into());
-        }
-        // Inclusive end date in the UI, exclusive bound internally.
-        let from_ts = local_midnight(from).ok_or("Start date cannot be represented in local time.")?;
-        let to_ts = local_midnight(to + 1.day()).ok_or("End date cannot be represented in local time.")?;
-        if self.model.trim().is_empty() {
-            return Err("Choose or enter a model.".into());
-        }
-        let parse_u = |s: &str, what: &str| -> Result<Option<u64>, String> {
-            let t = s.trim().replace([' ', '\u{a0}'], "");
-            if t.is_empty() {
-                Ok(None)
-            } else {
-                t.parse().map(Some).map_err(|_| format!("{what} must be a whole number."))
-            }
-        };
-        let max_articles = parse_u(&self.max_articles, "Maximum articles")?.unwrap_or(500);
-        if max_articles == 0 || max_articles > 100_000 {
-            return Err("Maximum articles must be between 1 and 100 000.".into());
-        }
-        let max_cost = {
-            let t = self.max_cost.trim().trim_start_matches('$').replace(',', ".");
-            if t.is_empty() {
-                None
-            } else {
-                let v: f64 = t.parse().map_err(|_| "Maximum cost must be a number of dollars.")?;
-                Some(usd_to_micros(v).map_err(|e| e.to_string())?)
-            }
-        };
-        let tz = iana_hint();
-        // The clickbait check and parallelism follow the AI defaults.
+    fn config(&self) -> Result<AnalysisConfig, Problem> {
         let defaults = self.lists.as_ref().and_then(|l| l.defaults.clone()).unwrap_or_default();
-        let mut clickbait = defaults.clickbait;
-        let mut billing = Billing::ApiKey;
-        if self.provider == Provider::Openai {
-            self.pay_with.apply(&mut billing, &mut clickbait);
-        }
-        let mut server = None;
-        let mut parallel_requests = defaults.parallel_requests;
-        if self.provider == Provider::OpenaiCompatible {
-            let s = self.chosen_server().ok_or("Pick a server, or add one under AI setup.")?;
-            billing = if s.home { Billing::OwnServer } else { Billing::ApiKey };
-            server = Some(ServerRef { id: s.id, name: s.name.clone() });
-            // One request at a time suits a single machine, unless the defaults say otherwise.
-            if defaults.provider != Provider::OpenaiCompatible {
-                parallel_requests = 1;
-            }
-        }
-        Ok(AnalysisConfig {
-            scope: SearchQuery {
-                text: self.query.trim().to_string(),
-                feed_ids: self.feeds.iter().copied().collect(),
-                folder_ids: self.folders.iter().copied().collect(),
-                label_ids: self.labels.iter().copied().collect(),
-                from: Some(from_ts),
-                to: Some(to_ts),
-                require_published_date: self.require_date,
-                ..Default::default()
-            },
-            range_label: format!("{} – {}{tz}", show_date(from), show_date(to)),
-            provider: self.provider,
-            server,
-            billing,
-            model: self.model.trim().to_string(),
-            depth: self.depth,
-            tasks: self.tasks.clone(),
-            limits: Limits {
-                max_tokens: parse_u(&self.max_tokens, "Maximum tokens")?,
-                max_cost,
-                max_calls: None,
-                allow_unknown_cost: self.accept_unknown_cost,
-            },
-            max_articles: max_articles as u32,
-            reuse_cached: self.reuse_cache,
-            use_batch: false,
-            relevance_criteria: (self.tasks.contains(&Task::Relevance) && !self.criteria.trim().is_empty())
-                .then(|| self.criteria.trim().to_string()),
-            clickbait,
-            parallel_requests,
-            question: None,
-        })
+        self.form.config(&defaults, self.servers())
     }
 
     fn invalidate(&mut self) {
@@ -411,39 +260,33 @@ impl State {
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
             Msg::Loaded(Ok(lists)) => {
-                if !self.defaults_applied
-                    && let Some(d) = &lists.defaults
+                if let Some(d) = &lists.defaults
+                    && self.form.apply_defaults(d)
                 {
-                    self.defaults_applied = true;
-                    self.provider = d.provider;
-                    self.pay_with = d.pay_with();
-                    self.server = d.server;
-                    self.model = d.model().unwrap_or_default();
-                    self.tasks = d.tasks.clone();
-                    if let Some(c) = d.max_cost {
-                        self.max_cost = format_usd(c).trim_start_matches('$').to_string();
-                    }
-                    if let Some(t) = d.max_tokens {
-                        self.max_tokens = t.to_string();
-                    }
+                    self.invalidate();
                 }
                 self.lists = Some(lists);
                 if self.chosen_server().is_none() {
-                    self.server = self.servers().first().map(|s| s.id);
+                    let first = self.servers().first().map(|s| s.id);
+                    // The model stays, but on another server its price was not accepted.
+                    if self.form.provider == Provider::OpenaiCompatible && self.form.server != first {
+                        self.form.set_model(self.form.model.clone());
+                        self.invalidate();
+                    }
+                    self.form.server = first;
                 }
                 return self.fetch_models(false);
             }
             Msg::Loaded(Err(e)) => self.error = Some(e),
             Msg::Server(c) => {
-                if self.server != Some(c.id) {
-                    self.server = Some(c.id);
-                    self.model.clear();
+                if self.form.server != Some(c.id) {
+                    self.form.set_server(c.id);
                     self.invalidate();
                 }
                 return self.fetch_models(false);
             }
             Msg::ModelsLoaded(p, server, r) => match r {
-                Ok(l) if p == self.provider && server == self.list_server() => {
+                Ok(l) if p == self.form.provider && server == self.list_server() => {
                     self.listed = Some((p, server, l));
                 }
                 Ok(_) => {}
@@ -451,52 +294,44 @@ impl State {
             },
             Msg::RefreshModels => return self.fetch_models(true),
             Msg::From(s) => {
-                self.from = s;
+                self.form.from = s;
                 self.invalidate();
             }
             Msg::To(s) => {
-                self.to = s;
+                self.form.to = s;
                 self.invalidate();
             }
             Msg::QuickRange(days) => {
-                let today = local_today();
-                self.from = show_date(range_start(days, today));
-                self.to = show_date(today);
+                self.form.set_range(days, local_today());
                 self.invalidate();
             }
             Msg::Query(s) => {
-                self.query = s;
+                self.form.query = s;
                 self.invalidate();
             }
             Msg::ToggleFeed(id, on) => {
-                toggle(&mut self.feeds, id, on);
+                toggle(&mut self.form.feeds, id, on);
                 self.invalidate();
             }
             Msg::ToggleFolder(id, on) => {
-                toggle(&mut self.folders, id, on);
+                toggle(&mut self.form.folders, id, on);
                 self.invalidate();
             }
             Msg::ToggleLabel(id, on) => {
-                toggle(&mut self.labels, id, on);
+                toggle(&mut self.form.labels, id, on);
                 self.invalidate();
             }
             Msg::RequireDate(on) => {
-                self.require_date = on;
+                self.form.require_date = on;
                 self.invalidate();
             }
             Msg::Provider(p) => {
-                self.provider = p;
-                if p != Provider::Openai {
-                    self.pay_with = PayWith::ApiKey;
-                }
-                self.model = juttusihti_core::ai_defaults::recommended(p, juttusihti_core::ai_defaults::Tier::Fast)
-                    .map(|r| r.model.to_string())
-                    .unwrap_or_default();
+                self.form.set_provider(p);
                 self.invalidate();
                 return self.fetch_models(false);
             }
             Msg::PayWith(p) => {
-                self.pay_with = p;
+                self.form.pay_with = p;
                 self.invalidate();
                 return self.fetch_models(false);
             }
@@ -512,8 +347,8 @@ impl State {
                         self.error = Some("Your ChatGPT plan offered no models for Juttusihti.".into())
                     }
                     Ok(models) => {
-                        if !models.contains(&self.model) {
-                            self.model = models[0].clone();
+                        if !models.contains(&self.form.model) {
+                            self.form.set_model(models[0].clone());
                             self.invalidate();
                         }
                         self.plan_models = Some(models);
@@ -522,50 +357,50 @@ impl State {
                 }
             }
             Msg::ModelPicked(m) | Msg::Model(m) => {
-                self.model = m;
+                self.form.set_model(m);
                 self.invalidate();
             }
             Msg::Depth(d) => {
-                self.depth = d;
+                self.form.depth = d;
                 self.invalidate();
             }
             Msg::ToggleTask(t, on) => {
                 if on {
-                    self.tasks.insert(t);
+                    self.form.tasks.insert(t);
                 } else {
-                    self.tasks.remove(&t);
+                    self.form.tasks.remove(&t);
                 }
                 self.invalidate();
             }
             Msg::Criteria(s) => {
-                self.criteria = s;
+                self.form.criteria = s;
                 self.invalidate();
             }
             Msg::MaxArticles(s) => {
-                self.max_articles = s;
+                self.form.max_articles = s;
                 self.invalidate();
             }
             Msg::MaxTokens(s) => {
-                self.max_tokens = s;
+                self.form.max_tokens = s;
                 self.invalidate();
             }
             Msg::MaxCost(s) => {
-                self.max_cost = s;
+                self.form.max_cost = s;
                 self.invalidate();
             }
             Msg::ReuseCache(on) => {
-                self.reuse_cache = on;
+                self.form.reuse_cache = on;
                 self.invalidate();
             }
             Msg::AcceptUnknownCost(on) => {
-                self.accept_unknown_cost = on;
+                self.form.accept_unknown_cost = on;
                 self.invalidate();
             }
             Msg::Preview => {
                 let config = match self.config() {
                     Ok(c) => c,
                     Err(e) => {
-                        self.error = Some(e);
+                        self.error = Some(e.text);
                         return Cmd::none();
                     }
                 };
@@ -694,14 +529,6 @@ impl State {
         Cmd::none()
     }
 
-    /// The quick range ("7 days", "30 days" or "This month") the dates match, if any.
-    fn current_range(&self) -> Option<u32> {
-        let today = local_today();
-        [7, 30, 0]
-            .into_iter()
-            .find(|&days| self.from == show_date(range_start(days, today)) && self.to == show_date(today))
-    }
-
     pub fn view(&self) -> Element<'_, Msg> {
         let ranges = [(Some(7), "7 days"), (Some(30), "30 days"), (Some(0), "This month")];
         let dates = column![
@@ -716,32 +543,33 @@ impl State {
             .spacing(SPACE[1])
             .align_y(Center),
             row![
-                input("From d.m.yyyy", &self.from, Msg::From).width(140),
+                input("From d.m.yyyy", &self.form.from, Msg::From).width(140),
                 text("–").size(SIZE_BODY),
-                input("To d.m.yyyy", &self.to, Msg::To).width(140),
-                style::segmented(ranges, self.current_range(), |d| Msg::QuickRange(d.unwrap_or(0))),
+                input("To d.m.yyyy", &self.form.to, Msg::To).width(140),
+                style::segmented(ranges, self.form.current_range(local_today()), |d| Msg::QuickRange(d.unwrap_or(0))),
             ]
             .spacing(SPACE[1])
             .align_y(Center)
             .wrap()
             .vertical_spacing(SPACE[1]),
-            style::check(self.require_date, "Only articles with a publication date").on_toggle(Msg::RequireDate),
+            style::check(self.form.require_date, "Only articles with a publication date").on_toggle(Msg::RequireDate),
         ]
         .spacing(SPACE[1]);
 
         let mut sources = column![style::heading("Sources (none selected = all)")].spacing(SPACE[1]);
         if let Some(lists) = &self.lists {
+            sources = sources.push(style::note(self.form.sources_text(&lists.feeds, &lists.folders)));
             let mut picks = column![].spacing(SPACE[0]);
             for f in &lists.folders {
                 picks = picks.push(
-                    style::check(self.folders.contains(&f.id), format!("Folder: {}", f.name))
+                    style::check(self.form.folders.contains(&f.id), format!("Folder: {}", f.name))
                         .on_toggle(move |on| Msg::ToggleFolder(f.id, on)),
                 );
             }
             for f in &lists.feeds {
                 let id = f.id;
                 picks = picks.push(
-                    style::check(self.feeds.contains(&id), f.title.clone())
+                    style::check(self.form.feeds.contains(&id), f.title.clone())
                         .on_toggle(move |on| Msg::ToggleFeed(id, on)),
                 );
             }
@@ -750,7 +578,7 @@ impl State {
                 for l in &lists.labels {
                     let id = l.id;
                     picks = picks.push(
-                        style::check(self.labels.contains(&id), l.name.clone())
+                        style::check(self.form.labels.contains(&id), l.name.clone())
                             .on_toggle(move |on| Msg::ToggleLabel(id, on)),
                     );
                 }
@@ -758,27 +586,27 @@ impl State {
             sources = sources.push(container(scrollable(picks).height(Length::Shrink)).max_height(180));
         }
         sources = sources.push(
-            text_input("Optional search query (same syntax as the search box)", &self.query)
+            text_input("Optional search query (same syntax as the search box)", &self.form.query)
                 .style(style::text_input)
                 .on_input(Msg::Query)
                 .size(SIZE_BODY)
                 .padding(SPACE[1]),
         );
 
-        let on_plan = self.on_plan();
+        let on_plan = self.form.on_plan();
         let models = self.model_choices();
-        let selected_model = models.iter().find(|m| m.id == self.model).cloned();
+        let selected_model = models.iter().find(|m| m.id == self.form.model).cloned();
         let mut picks = row![
-            pick_list(&crate::providers::OFFERED[..], Some(self.provider), Msg::Provider)
+            pick_list(&crate::providers::OFFERED[..], Some(self.form.provider), Msg::Provider)
                 .style(style::pick_list)
                 .menu_style(style::menu)
                 .text_size(SIZE_BODY)
         ]
         .spacing(SPACE[1])
         .align_y(Center);
-        if self.provider == Provider::OpenaiCompatible {
+        if self.form.provider == Provider::OpenaiCompatible {
             let servers = server_choices(self.servers());
-            let selected = servers.iter().find(|c| Some(c.id) == self.server).cloned();
+            let selected = servers.iter().find(|c| Some(c.id) == self.form.server).cloned();
             picks = picks.push(
                 pick_list(servers, selected, Msg::Server)
                     .style(style::pick_list)
@@ -787,8 +615,13 @@ impl State {
                     .text_size(SIZE_BODY),
             );
         }
+        let server_name = match self.form.provider {
+            Provider::OpenaiCompatible => self.chosen_server().map(|s| s.name.as_str()),
+            _ => None,
+        };
         let mut provider = column![
             style::heading("AI provider and model"),
+            style::note(self.form.how_text(server_name)),
             picks,
             row![
                 pick_list(models, selected_model, |c: ModelChoice| Msg::ModelPicked(c.id))
@@ -796,7 +629,7 @@ impl State {
                     .menu_style(style::menu)
                     .placeholder(if on_plan { "Plan models" } else { "Listed models" })
                     .text_size(SIZE_BODY),
-                text_input("or any model id", &self.model)
+                text_input("or any model id", &self.form.model)
                     .style(style::text_input)
                     .on_input(Msg::Model)
                     .size(SIZE_BODY)
@@ -815,11 +648,11 @@ impl State {
             .vertical_spacing(SPACE[1]),
         ]
         .spacing(SPACE[1]);
-        if self.provider == Provider::OpenaiCompatible && self.servers().is_empty() {
+        if self.form.provider == Provider::OpenaiCompatible && self.servers().is_empty() {
             provider = provider.push(style::note("Add a server under AI setup first."));
         }
         if let Some((p, s, l)) = &self.listed
-            && *p == self.provider
+            && *p == self.form.provider
             && *s == self.list_server()
             && !on_plan
             && let Some(n) = &l.note
@@ -829,14 +662,14 @@ impl State {
         {
             use juttusihti_core::ai_defaults::{Tier, recommended};
             if let (Some(fast), Some(quality)) =
-                (recommended(self.provider, Tier::Fast), recommended(self.provider, Tier::Quality))
+                (recommended(self.form.provider, Tier::Fast), recommended(self.form.provider, Tier::Quality))
             {
                 provider = provider
                     .push(style::note(format!("Recommended — fast: {} · quality: {}", fast.model, quality.model)));
             }
         }
-        if self.provider == Provider::Openai {
-            let pay_with = Some(self.pay_with);
+        if self.form.provider == Provider::Openai {
+            let pay_with = Some(self.form.pay_with);
             provider = provider.push(
                 column![
                     style::choice("API key (billed per token)", PayWith::ApiKey, pay_with, Msg::PayWith),
@@ -874,34 +707,38 @@ impl State {
                 Depth::HeadlinesAndDescriptions => " — recommended",
                 Depth::FullText => " — highest usage; only locally archived text",
             };
-            depth = depth.push(style::choice(format!("{}{hint}", d.label()), d, Some(self.depth), Msg::Depth));
+            depth = depth.push(style::choice(format!("{}{hint}", d.label()), d, Some(self.form.depth), Msg::Depth));
         }
 
         let mut tasks = column![style::heading("Analysis tasks")].spacing(SPACE[1]);
         for t in Task::ALL {
-            tasks = tasks
-                .push(style::check(self.tasks.contains(&t), t.label()).on_toggle(move |on| Msg::ToggleTask(t, on)));
-        }
-        if self.tasks.contains(&Task::Relevance) {
             tasks = tasks.push(
-                text_input("Investigation topic for relevance, e.g. \"energy prices in the Nordics\"", &self.criteria)
-                    .style(style::text_input)
-                    .on_input(Msg::Criteria)
-                    .size(SIZE_BODY)
-                    .padding(SPACE[1]),
+                style::check(self.form.tasks.contains(&t), t.label()).on_toggle(move |on| Msg::ToggleTask(t, on)),
+            );
+        }
+        if self.form.tasks.contains(&Task::Relevance) {
+            tasks = tasks.push(
+                text_input(
+                    "Investigation topic for relevance, e.g. \"energy prices in the Nordics\"",
+                    &self.form.criteria,
+                )
+                .style(style::text_input)
+                .on_input(Msg::Criteria)
+                .size(SIZE_BODY)
+                .padding(SPACE[1]),
             );
         }
 
         let limits = column![
             style::heading("Limits"),
             row![
-                labeled("Max articles", input("500", &self.max_articles, Msg::MaxArticles).width(100.0)),
-                labeled("Max tokens", input("2000000", &self.max_tokens, Msg::MaxTokens).width(120.0)),
-                labeled("Max cost (USD)", input("1.00", &self.max_cost, Msg::MaxCost).width(100.0)),
+                labeled("Max articles", input("500", &self.form.max_articles, Msg::MaxArticles).width(100.0)),
+                labeled("Max tokens", input("2000000", &self.form.max_tokens, Msg::MaxTokens).width(120.0)),
+                labeled("Max cost (USD)", input("1.00", &self.form.max_cost, Msg::MaxCost).width(100.0)),
             ]
             .spacing(SPACE[3]),
-            style::check(self.reuse_cache, "Reuse earlier compatible results").on_toggle(Msg::ReuseCache),
-            style::check(self.accept_unknown_cost, "I accept running with unknown pricing")
+            style::check(self.form.reuse_cache, "Reuse earlier compatible results").on_toggle(Msg::ReuseCache),
+            style::check(self.form.accept_unknown_cost, "I accept running with unknown pricing")
                 .on_toggle(Msg::AcceptUnknownCost),
         ]
         .spacing(SPACE[1]);
@@ -1185,6 +1022,7 @@ impl State {
                 )
                 .on_toggle(Msg::Consent),
             );
+            col = col.push(style::note(form::sends_text(c)));
             if let Some(note) = places_note(d.place_lookups && c.tasks.contains(&Task::Entities)) {
                 col = col.push(text(note).size(SIZE_SMALL).style(style::faint));
             }
@@ -1229,11 +1067,6 @@ fn input<'a>(placeholder: &'a str, value: &'a str, on: fn(String) -> Msg) -> ice
     text_input(placeholder, value).style(style::text_input).on_input(on).size(SIZE_BODY).padding(SPACE[1])
 }
 
-/// First day of a quick range ending `today`: the last `days` days, or this month for 0.
-fn range_start(days: u32, today: Date) -> Date {
-    if days == 0 { today.first_of_month() } else { today - (i64::from(days) - 1).days() }
-}
-
 fn toggle(set: &mut BTreeSet<i64>, id: i64, on: bool) {
     if on {
         set.insert(id);
@@ -1242,40 +1075,11 @@ fn toggle(set: &mut BTreeSet<i64>, id: i64, on: bool) {
     }
 }
 
-/// " (UTC+03:00)" style hint for the current local offset.
-fn iana_hint() -> String {
-    format!(" (UTC{})", ZonedDateTime::now().strftime("%:z"))
-}
-
 #[cfg(test)]
 mod tests {
-    use juttusihti_core::servers::Server;
+    use juttusihti_core::search::SearchQuery;
 
     use super::*;
-
-    fn server(url: &str, home: bool) -> Server {
-        Server { id: 1, name: "Spark".into(), base_url: url.into(), home }
-    }
-
-    #[test]
-    fn config_uses_the_chosen_server() {
-        let mut st = State::new(Db::new(juttusihti_core::store::Store::open_in_memory().unwrap()));
-        st.lists = Some(Lists {
-            feeds: vec![],
-            folders: vec![],
-            labels: vec![],
-            sessions: vec![],
-            defaults: None,
-            servers: vec![server("http://192.168.1.50:11434", true)],
-        });
-        st.provider = Provider::OpenaiCompatible;
-        st.model = "qwen3:14b".into();
-        assert_eq!(st.config().unwrap_err(), "Pick a server, or add one under AI setup.");
-        st.server = Some(1);
-        let c = st.config().unwrap();
-        assert_eq!(c.server, Some(ServerRef { id: 1, name: "Spark".into() }));
-        assert_eq!((c.billing, c.parallel_requests), (Billing::OwnServer, 1));
-    }
 
     #[test]
     fn unpriced_run_notes_depend_on_the_token_limit() {
@@ -1323,27 +1127,35 @@ mod tests {
     }
 
     #[test]
-    fn parses_finnish_and_iso_dates() {
-        assert_eq!(parse_date("1.10.2026"), Date::new(2026, 10, 1).ok());
-        assert_eq!(parse_date("01.10.2026"), Date::new(2026, 10, 1).ok());
-        assert_eq!(parse_date("2026-10-01"), Date::new(2026, 10, 1).ok());
-        assert_eq!(parse_date("31.2.2026"), None);
+    fn a_removed_server_needs_unknown_pricing_accepted_again() {
+        let mut st = State::new(Db::new(juttusihti_core::store::Store::open_in_memory().unwrap()));
+        let server =
+            |id| Server { id, name: "Spark".into(), base_url: "http://192.168.1.50:11434".into(), home: false };
+        let lists = |servers| Lists {
+            feeds: vec![],
+            folders: vec![],
+            labels: vec![],
+            sessions: vec![],
+            defaults: None,
+            servers,
+        };
+        st.form.set_provider(Provider::OpenaiCompatible);
+        st.form.set_server(1);
+        st.form.set_model("qwen3:14b".into());
+        st.form.accept_unknown_cost = true;
+        let _ = st.update(Msg::Loaded(Ok(lists(vec![server(1), server(2)]))));
+        assert!(st.form.accept_unknown_cost);
+        let _ = st.update(Msg::Loaded(Ok(lists(vec![server(2)]))));
+        assert_eq!((st.form.server, st.form.model.as_str()), (Some(2), "qwen3:14b"));
+        assert!(!st.form.accept_unknown_cost);
     }
 
     #[test]
     fn quick_range_is_highlighted_until_the_dates_change() {
         let mut st = State::new(Db::new(juttusihti_core::store::Store::open_in_memory().unwrap()));
         let _ = st.update(Msg::QuickRange(30));
-        assert_eq!(st.current_range(), Some(30));
+        assert_eq!(st.form.current_range(local_today()), Some(30));
         let _ = st.update(Msg::From("1.1.2020".into()));
-        assert_eq!(st.current_range(), None);
-    }
-
-    #[test]
-    fn local_midnights_are_a_day_apart_or_dst_adjusted() {
-        let d = jiff::civil::date(2026, 10, 1);
-        let a = local_midnight(d).unwrap();
-        let b = local_midnight(d.tomorrow().unwrap()).unwrap();
-        assert!((b - a - 86_400).abs() <= 3_600);
+        assert_eq!(st.form.current_range(local_today()), None);
     }
 }
