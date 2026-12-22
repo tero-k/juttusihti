@@ -488,9 +488,9 @@ answer says so. You find it in [Check AI findings](#check-ai-findings), on the *
 
 Articles are sent only when you press **Send N articles to &lt;provider&gt;**, or **Start** or
 **Resume** on an earlier run. That press is your consent, and there is no other step. The line by the
-button says what goes: the chosen part of each article and, if you ask a question, the question and
-each article's source and date. **Articles on a topic** also sends your topic, and **Label
-suggestions** the names of your labels. **Details** shows the whole estimate.
+button says what goes: the chosen part of each article; if you ask a question, the question and each
+article's source and date; for **Articles on a topic**, your topic; and for **Label suggestions**,
+the names of your labels. **Details** shows the whole estimate.
 
 While the run goes on you can **Pause** or **Cancel** it. When it is done, buttons take you to the
 results.
@@ -504,6 +504,8 @@ A run that is paused, failed or was cut off by closing the app has a **Resume wi
 &lt;provider&gt;** button. Finished results are kept and not paid for again, and so are the finished
 parts of an answer to your question. A written summary that was not finished is made again from the
 start, and its articles are sent and paid for again. A run you cancelled cannot be resumed.
+Requests that were on their way when the app was closed are not counted, so a run resumed after
+that can go over its limits by what they cost.
 
 What a run has already used still counts towards its own limits, so one that reached its cost or
 token limit soon stops again. To go further, raise the limit in step 3 and send a new run. It can
