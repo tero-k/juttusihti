@@ -709,7 +709,9 @@ impl Store {
 
     /// Whether a pair of articles needs no comparison: it has a reusable
     /// result, or `reuse`'s session compared it on its own server before pair
-    /// keys named the server.
+    /// keys named the server. Either order counts: the newer article comes
+    /// first, and dates can change. The relation found is stored with its own
+    /// direction, so it stays right.
     pub fn pair_compared(
         &self,
         config: &AnalysisConfig,
@@ -717,8 +719,10 @@ impl Store {
         b: &ArticleRecord,
         reuse: Reuse,
     ) -> Result<bool> {
-        if self.is_reusable(&pair_key(a, b, config), reuse)? {
-            return Ok(true);
+        for (a, b) in [(a, b), (b, a)] {
+            if self.is_reusable(&pair_key(a, b, config), reuse)? {
+                return Ok(true);
+            }
         }
         let (Some(_), Some(session)) = (&config.server, reuse.session) else { return Ok(false) };
         // The old key may hold another server's result. The suggestion stored
@@ -727,10 +731,11 @@ impl Store {
             .conn()
             .prepare_cached(
                 "SELECT 1 FROM ai_result_cache c
-                 JOIN ai_suggestions s ON s.id = json_extract(c.result_json, '$.suggestion')
-                 WHERE c.cache_key = ?1 AND s.session_id = ?2",
+                 JOIN ai_suggestions s ON s.id =
+                     CASE WHEN json_valid(c.result_json) THEN json_extract(c.result_json, '$.suggestion') END
+                 WHERE c.cache_key IN (?1, ?2) AND s.session_id = ?3",
             )?
-            .exists(rusqlite::params![pair_key_on(a, b, config, None), session])?)
+            .exists(rusqlite::params![pair_key_on(a, b, config, None), pair_key_on(b, a, config, None), session])?)
     }
 
     /// Whether the session has judged the article's relevance.

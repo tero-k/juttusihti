@@ -595,6 +595,16 @@ fn pairs_compared_before_keys_named_the_server_count_only_for_their_run() {
     assert_eq!(left(s.session_scope(run, &cfg).unwrap()), (n - 1, 1), "the run that made it");
     assert_eq!(left(s.session_scope(other, &cfg).unwrap()), (n, 0), "another run may be on another server");
     assert_eq!(left(s.analysis_scope(&cfg).unwrap()), (n, 0), "a new run");
+
+    // The same when the other article is now the newer one.
+    let flipped = pair_key(find(c.b), find(c.a), &cloud_like);
+    s.conn().execute("UPDATE ai_result_cache SET cache_key = ?1", [&flipped]).unwrap();
+    assert_eq!(left(s.session_scope(run, &cfg).unwrap()), (n - 1, 1));
+    assert_eq!(left(s.session_scope(other, &cfg).unwrap()), (n, 0));
+
+    // A damaged result is of no use, and does not stop every later try.
+    s.conn().execute("UPDATE ai_result_cache SET result_json = 'not json'", []).unwrap();
+    assert_eq!(left(s.session_scope(run, &cfg).unwrap()), (n, 0));
 }
 
 #[test]

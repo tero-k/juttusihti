@@ -799,6 +799,58 @@ async fn reuse_off_compares_pairs_again_and_resume_does_not_repeat() {
 }
 
 #[tokio::test]
+async fn a_compared_pair_stays_compared_when_the_other_story_becomes_the_newer() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(0); // one pair
+    let mut cfg = config(P, &[Task::Related]);
+    let sid = session(&db, &cfg);
+    let m = mock(Arc::new(good_model(P))).await;
+    runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    let before = pairs_sent(&m.requests());
+    assert_eq!(before.len(), 1);
+    let relations = || -> Vec<(i64, i64, String)> {
+        let s = db.lock().unwrap();
+        let mut stmt = s.conn().prepare("SELECT source_id, target_id, kind FROM article_relationships").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    };
+    let stored = relations();
+    assert_eq!(stored, [(before[0].0, before[0].1, "follow_up".to_string())]);
+
+    // The publisher changes the older story and then takes the change back: the
+    // same text as before, with a later date.
+    {
+        let mut s = db.lock().unwrap();
+        let feed = s.feeds().unwrap()[0].id;
+        for (summary, day) in [("Korjattu.", 2), ("Esitys koskee päivärahaa.", 3)] {
+            let updated = NewArticle {
+                guid: "p1".into(),
+                url: Some("https://f.example/p1".into()),
+                title: "Hallitus esittää muutoksia työttömyysturvaan".into(),
+                summary: Some(summary.into()),
+                content: None,
+                author: None,
+                published_at: Some(OCT1 + day * DAY),
+                terms: vec![],
+            };
+            assert_eq!(s.ingest(feed, &[updated]).unwrap().updated, 1);
+        }
+        s.conn().execute("UPDATE analysis_sessions SET status = 'paused'", []).unwrap();
+        // The page counts it as reused, and so does the run.
+        let scope = s.analysis_scope(&cfg).unwrap();
+        assert_eq!((scope.records[0].id, scope.records[1].id), (before[0].1, before[0].0), "the order has changed");
+        assert_eq!((scope.candidates.len(), scope.stats.pairs_reused), (0, 1));
+    }
+    let again = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((again.final_status, again.calls), (Some(SessionStatus::Completed), 0));
+    assert_eq!(relations(), stored, "which story follows which stays as it was judged");
+
+    // With reuse off a new run still asks.
+    age_results(&db);
+    cfg.reuse_cached = false;
+    assert_eq!(db.lock().unwrap().analysis_scope(&cfg).unwrap().candidates.len(), 1);
+}
+
+#[tokio::test]
 async fn an_unreadable_cache_stops_linked_stories_before_sending() {
     const P: Provider = Provider::Anthropic;
     let unreadable = "ALTER TABLE ai_result_cache RENAME TO unreadable";
