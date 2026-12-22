@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::store::Store;
 use crate::{ArticleId, EntityKind, Error, Origin, RelationshipKind, Result, Status, now};
 
+/// Relevance classes of articles that fit the topic asked about.
+const ON_TOPIC_CLASSES: &str = "('relevant', 'possibly_relevant')";
+
 /// Relevance classes that the user can choose to hide from article lists
 /// once confirmed. Hiding is a filter, never a deletion.
 pub const DISMISSED_CLASSES: &str = "('unrelated', 'duplicate', 'low_information', 'clickbait')";
@@ -67,10 +70,12 @@ pub struct ReviewCounts {
     /// Different names with an unchecked mention.
     pub entities: u64,
     pub relationships: u64,
-    /// Unchecked articles of every relevance class.
-    pub relevance: u64,
-    /// Those of them that "Hide dismissed" can hide once confirmed.
+    /// Unchecked articles that "Hide dismissed" can hide once confirmed.
     pub flagged: u64,
+    /// Unchecked articles that fit the topic asked about, surely or possibly.
+    pub on_topic: u64,
+    /// Whether the run looked for articles on a topic.
+    pub has_topic: bool,
     pub has_summary: bool,
     pub has_answer: bool,
 }
@@ -79,7 +84,10 @@ pub struct ReviewCounts {
 pub enum ReviewKind {
     Entities,
     Relationships,
-    Relevance,
+    /// Clickbait, repeats, and off-topic or thin articles.
+    Flagged,
+    /// Articles that fit the topic asked about.
+    OnTopic,
 }
 
 /// What one review decision applies to.
@@ -139,7 +147,7 @@ impl RowState {
             ReviewKind::Entities => {
                 c.prepare_cached("SELECT status FROM article_entities WHERE id = ?1")?.query_row([id], plain)
             }
-            ReviewKind::Relevance => {
+            ReviewKind::Flagged | ReviewKind::OnTopic => {
                 c.prepare_cached("SELECT status FROM article_relevance WHERE id = ?1")?.query_row([id], plain)
             }
             ReviewKind::Relationships => c
@@ -160,7 +168,7 @@ impl RowState {
             (ReviewKind::Entities, _) => c
                 .prepare_cached("UPDATE article_entities SET status = ?2 WHERE id = ?1")?
                 .execute(params![id, self.status]),
-            (ReviewKind::Relevance, _) => c
+            (ReviewKind::Flagged | ReviewKind::OnTopic, _) => c
                 .prepare_cached("UPDATE article_relevance SET status = ?2 WHERE id = ?1")?
                 .execute(params![id, self.status]),
         };
@@ -186,9 +194,14 @@ fn unchecked(c: &Connection, kind: ReviewKind, session: i64, entity: Option<i64>
             "SELECT id FROM article_relationships WHERE status = 'suggested' AND ?2 IS NULL
                AND suggestion_id IN (SELECT id FROM ai_suggestions WHERE session_id = ?1)"
         }
-        ReviewKind::Relevance => {
-            "SELECT id FROM article_relevance WHERE status = 'suggested' AND ?2 IS NULL AND session_id = ?1"
-        }
+        ReviewKind::Flagged => &format!(
+            "SELECT id FROM article_relevance WHERE status = 'suggested' AND ?2 IS NULL AND session_id = ?1
+               AND class IN {DISMISSED_CLASSES}"
+        ),
+        ReviewKind::OnTopic => &format!(
+            "SELECT id FROM article_relevance WHERE status = 'suggested' AND ?2 IS NULL AND session_id = ?1
+               AND class IN {ON_TOPIC_CLASSES}"
+        ),
     };
     let mut stmt = c.prepare(sql)?;
     let ids = stmt.query_map(params![session, entity], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -217,11 +230,20 @@ impl Store {
                 "SELECT count(*) FROM article_relationships r JOIN ai_suggestions s ON s.id = r.suggestion_id
                  WHERE s.session_id = ?1 AND r.status = 'suggested'",
             )?,
-            relevance: count("SELECT count(*) FROM article_relevance WHERE session_id = ?1 AND status = 'suggested'")?,
             flagged: count(&format!(
                 "SELECT count(*) FROM article_relevance
                  WHERE session_id = ?1 AND status = 'suggested' AND class IN {DISMISSED_CLASSES}"
             ))?,
+            on_topic: count(&format!(
+                "SELECT count(*) FROM article_relevance
+                 WHERE session_id = ?1 AND status = 'suggested' AND class IN {ON_TOPIC_CLASSES}"
+            ))?,
+            // Rows count too: a run of a later version may ask in another way.
+            has_topic: count(&format!(
+                "SELECT EXISTS(SELECT 1 FROM article_relevance WHERE session_id = ?1 AND class IN {ON_TOPIC_CLASSES})
+                     OR EXISTS(SELECT 1 FROM analysis_sessions s, json_each(s.config_json, '$.tasks') t
+                               WHERE s.id = ?1 AND t.value = 'relevance')"
+            ))? > 0,
             has_summary: count("SELECT count(*) FROM ai_suggestions WHERE session_id = ?1 AND kind = 'summary'")? > 0,
             has_answer: count("SELECT count(*) FROM ai_suggestions WHERE session_id = ?1 AND kind = 'answer'")? > 0,
         })
@@ -313,7 +335,7 @@ impl Store {
         let (kind, ids, single) = match target {
             ReviewTarget::Mention(id) => (ReviewKind::Entities, vec![id], true),
             ReviewTarget::Relationship(id) => (ReviewKind::Relationships, vec![id], true),
-            ReviewTarget::Relevance(id) => (ReviewKind::Relevance, vec![id], true),
+            ReviewTarget::Relevance(id) => (ReviewKind::Flagged, vec![id], true),
             ReviewTarget::Name { session, entity } => {
                 (ReviewKind::Entities, unchecked(&tx, ReviewKind::Entities, session, Some(entity))?, false)
             }
@@ -392,13 +414,23 @@ impl Store {
         Ok(())
     }
 
-    pub fn session_relevance(&self, session: i64, only_pending: bool, limit: u32) -> Result<Vec<RelevanceRow>> {
+    /// A session's clickbait, repeats, and off-topic or thin articles, in that order.
+    pub fn session_flagged(&self, session: i64, only_pending: bool, limit: u32) -> Result<Vec<RelevanceRow>> {
+        self.relevance_rows(DISMISSED_CLASSES, session, only_pending, limit)
+    }
+
+    /// A session's articles on the topic asked about, the surest first.
+    pub fn session_on_topic(&self, session: i64, only_pending: bool, limit: u32) -> Result<Vec<RelevanceRow>> {
+        self.relevance_rows(ON_TOPIC_CLASSES, session, only_pending, limit)
+    }
+
+    fn relevance_rows(&self, classes: &str, session: i64, only_pending: bool, limit: u32) -> Result<Vec<RelevanceRow>> {
         let sql = format!(
             "SELECT r.id, a.id, a.title, r.class, r.reason, r.status
              FROM article_relevance r JOIN articles a ON a.id = r.article_id
-             WHERE r.session_id = ?1 AND r.status {}
+             WHERE r.session_id = ?1 AND r.class IN {classes} AND r.status {}
              ORDER BY CASE r.class WHEN 'clickbait' THEN 0 WHEN 'duplicate' THEN 1 WHEN 'unrelated' THEN 2
-                      WHEN 'low_information' THEN 3 WHEN 'possibly_relevant' THEN 4 ELSE 5 END,
+                      WHEN 'low_information' THEN 3 WHEN 'relevant' THEN 4 ELSE 5 END,
                       a.effective_at DESC LIMIT ?2",
             status_filter(only_pending)
         );

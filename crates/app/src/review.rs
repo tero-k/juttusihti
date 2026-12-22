@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use iced::widget::{Column, Space, button, column, container, pick_list, row, scrollable, text};
 use iced::{Center, Element, Fill, Task as Cmd};
+use juttusihti_ai::prompts::Answered;
 use juttusihti_core::analysis::SessionSummary;
 use juttusihti_core::review::{
     MentionRow, NameRow, RelationshipRow, RelevanceRow, ReviewCounts, ReviewKind, ReviewTarget, ReviewUndo,
@@ -28,8 +29,10 @@ const INTRO: &str = "Optional. When you run an analysis, the AI notes who and wh
     stories belong together, and which look like clickbait or repeats. The app uses these notes either way. Look \
     here when something seems wrong.";
 const ABOUT_CLICKBAIT: &str = "Mark clickbait, a repeat, or an off-topic or thin article Correct and the reading list \
-    can leave it out with \u{201c}Hide dismissed\u{201d}. Articles judged relevant come last and are never left out. \
-    Wrong takes the judgement out of the reports. Articles are never deleted.";
+    can leave it out with \u{201c}Hide dismissed\u{201d}. Wrong takes the judgement out of the reports. Articles are \
+    never deleted.";
+const ABOUT_TOPIC: &str = "The articles that fit the topic you named: first the relevant ones, then the possibly \
+    relevant. They always stay in the reading list. Wrong takes the judgement out of the reports.";
 const ABOUT_NAMES: &str = "People, organisations, places and topics the AI found. They are on the relationship map \
     already. Wrong removes the name from those articles, there and in the reports. Pins on the Map are not affected.";
 const ABOUT_LINKS: &str = "Articles the AI thinks belong together. The timeline already shows them as one story, and \
@@ -42,6 +45,8 @@ const ABOUT_ANSWER: &str = "Written by the AI from the articles in this run. Che
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Clickbait,
+    /// Only for a run that looked for articles on a topic.
+    Topic,
     Names,
     Links,
     /// Only for a run that asked a question.
@@ -94,7 +99,8 @@ pub struct Data {
     counts: ReviewCounts,
     names: Vec<NameRow>,
     relationships: Vec<RelationshipRow>,
-    relevance: Vec<RelevanceRow>,
+    flagged: Vec<RelevanceRow>,
+    on_topic: Vec<RelevanceRow>,
     summary: Option<SummaryView>,
     answer: Option<AnswerView>,
 }
@@ -110,8 +116,7 @@ pub struct SummaryView {
 #[derive(Debug, Clone)]
 pub struct AnswerView {
     question: String,
-    /// "yes", "partly" or "no".
-    answered: String,
+    answered: Answered,
     text: String,
     points: Vec<Point>,
     open_points: Vec<String>,
@@ -218,12 +223,15 @@ impl State {
             async move {
                 db.call(move |s| -> juttusihti_core::Result<Box<Data>> {
                     let summary = s.session_summary(id)?.map(|v| summary_view(s, &v)).transpose()?;
-                    let answer = s.session_answer(id)?.map(|v| answer_view(s, &v)).transpose()?;
+                    let answer = s.session_answer(id)?.map(|v| answer_view(s, &v)).transpose()?.flatten();
+                    let counts = s.review_counts(id)?;
                     Ok(Box::new(Data {
-                        counts: s.review_counts(id)?,
+                        // One that cannot be shown is none.
+                        counts: ReviewCounts { has_answer: answer.is_some(), ..counts },
                         names: s.session_names(id, pending, LIMIT)?,
                         relationships: s.session_relationships(id, pending, LIMIT)?,
-                        relevance: s.session_relevance(id, pending, LIMIT)?,
+                        flagged: s.session_flagged(id, pending, LIMIT)?,
+                        on_topic: s.session_on_topic(id, pending, LIMIT)?,
                         summary,
                         answer,
                     }))
@@ -266,7 +274,8 @@ impl State {
             ReviewTarget::Relevance(_) => format!("Article marked {}.", verdict(status)),
             ReviewTarget::All { kind: ReviewKind::Entities, .. } => counted(c.entities, "name", status),
             ReviewTarget::All { kind: ReviewKind::Relationships, .. } => counted(c.relationships, "link", status),
-            ReviewTarget::All { kind: ReviewKind::Relevance, .. } => counted(c.relevance, "article", status),
+            ReviewTarget::All { kind: ReviewKind::Flagged, .. } => counted(c.flagged, "article", status),
+            ReviewTarget::All { kind: ReviewKind::OnTopic, .. } => counted(c.on_topic, "article", status),
         }
     }
 
@@ -309,7 +318,7 @@ impl State {
                 if std::mem::take(&mut self.pick_tab) {
                     self.tab = self.asked_tab.take().unwrap_or_else(|| first_tab(self.data.counts));
                 }
-                if self.tab == Tab::Answer && !self.data.counts.has_answer {
+                if !self.tabs().iter().any(|(t, _)| *t == self.tab) {
                     self.tab = first_tab(self.data.counts);
                 }
                 self.error = None;
@@ -394,7 +403,14 @@ impl State {
             style::note("Loading…").into()
         } else {
             match self.tab {
-                Tab::Clickbait => self.view_clickbait(),
+                Tab::Clickbait => {
+                    let head = (ABOUT_CLICKBAIT, ReviewKind::Flagged, self.data.counts.flagged);
+                    self.view_relevance(head, &self.data.flagged)
+                }
+                Tab::Topic => {
+                    let head = (ABOUT_TOPIC, ReviewKind::OnTopic, self.data.counts.on_topic);
+                    self.view_relevance(head, &self.data.on_topic)
+                }
                 Tab::Names => self.view_names(),
                 Tab::Links => self.view_links(),
                 Tab::Answer => self.view_answer(),
@@ -424,11 +440,12 @@ impl State {
     /// The tabs of the chosen run with their labels.
     fn tabs(&self) -> Vec<(Tab, String)> {
         let c = self.data.counts;
-        let mut tabs = vec![
-            (Tab::Clickbait, format!("Clickbait & repeats ({})", c.flagged)),
-            (Tab::Names, format!("Names ({})", c.entities)),
-            (Tab::Links, format!("Linked stories ({})", c.relationships)),
-        ];
+        let mut tabs = vec![(Tab::Clickbait, format!("Clickbait & repeats ({})", c.flagged))];
+        if c.has_topic {
+            tabs.push((Tab::Topic, format!("On topic ({})", c.on_topic)));
+        }
+        tabs.push((Tab::Names, format!("Names ({})", c.entities)));
+        tabs.push((Tab::Links, format!("Linked stories ({})", c.relationships)));
         if c.has_answer {
             tabs.push((Tab::Answer, "Answer".into()));
         }
@@ -543,9 +560,13 @@ impl State {
         col.into()
     }
 
-    fn view_clickbait(&self) -> Element<'_, Msg> {
-        let rows = &self.data.relevance;
-        let mut col = self.list_head(ABOUT_CLICKBAIT, ReviewKind::Relevance, self.data.counts.relevance, rows.len());
+    /// The articles of one kind of judgement; `head` is for [`Self::list_head`].
+    fn view_relevance<'a>(
+        &self,
+        (about, kind, unchecked): (&'a str, ReviewKind, u64),
+        rows: &'a [RelevanceRow],
+    ) -> Element<'a, Msg> {
+        let mut col = self.list_head(about, kind, unchecked, rows.len());
         for r in rows {
             col = col.push(item_row(
                 column![
@@ -590,11 +611,7 @@ impl State {
         };
         let mut col =
             column![style::note(ABOUT_ANSWER), style::heading(&a.question)].spacing(SPACE[1]).max_width(TEXT_WIDTH);
-        match a.answered.as_str() {
-            "partly" => col = col.push(style::note("Partly answered by these articles")),
-            "no" => col = col.push(style::note("These articles do not answer this")),
-            _ => {}
-        }
+        col = col.push(answered_line(a.answered).map(style::note));
         if let Some(line) = coverage(a.used, a.total) {
             col = col.push(style::note(line));
         }
@@ -621,16 +638,27 @@ fn summary_view(s: &Store, v: &Value) -> juttusihti_core::Result<SummaryView> {
     })
 }
 
-fn answer_view(s: &Store, v: &Value) -> juttusihti_core::Result<AnswerView> {
-    Ok(AnswerView {
+/// None if the stored answer does not say whether the articles answer the question.
+fn answer_view(s: &Store, v: &Value) -> juttusihti_core::Result<Option<AnswerView>> {
+    let Ok(answered) = serde_json::from_value(v["answered"].clone()) else { return Ok(None) };
+    Ok(Some(AnswerView {
         question: string(&v["question"]),
-        answered: string(&v["answered"]),
+        answered,
         text: string(&v["answer"]),
         points: resolve_points(s, &v["key_points"])?,
         open_points: strings(&v["open_points"]),
         used: v["articles_used"].as_u64().unwrap_or_default(),
         total: v["articles_total"].as_u64().unwrap_or_default(),
-    })
+    }))
+}
+
+/// How well the articles answer the question, when that needs saying.
+fn answered_line(answered: Answered) -> Option<&'static str> {
+    match answered {
+        Answered::Yes => None,
+        Answered::Partly => Some("Partly answered by these articles"),
+        Answered::No => Some("These articles do not answer this"),
+    }
 }
 
 /// The stored key points, with the titles of the articles they cite.
@@ -678,7 +706,7 @@ fn coverage(used: u64, total: u64) -> Option<String> {
 }
 
 /// The tab a run opens on: the first with something unchecked, else what was
-/// written for the reader, the answer first.
+/// written for the reader, the answer first, else the articles on the topic.
 fn first_tab(c: ReviewCounts) -> Tab {
     if c.flagged > 0 {
         Tab::Clickbait
@@ -690,6 +718,8 @@ fn first_tab(c: ReviewCounts) -> Tab {
         Tab::Answer
     } else if c.has_summary {
         Tab::Summary
+    } else if c.on_topic > 0 {
+        Tab::Topic
     } else {
         Tab::Clickbait
     }
@@ -833,7 +863,7 @@ mod tests {
                 confidence: Some(0.9),
                 status: Status::Suggested,
             }],
-            relevance: vec![RelevanceRow {
+            flagged: vec![RelevanceRow {
                 id: 6,
                 article_id: 1,
                 article_title: "Juttu 1".into(),
@@ -841,6 +871,7 @@ mod tests {
                 reason: None,
                 status: Status::Confirmed,
             }],
+            on_topic: vec![],
             summary: Some(SummaryView { text: "S".into(), points: vec![], open_questions: vec![] }),
             answer: None,
         }
@@ -886,10 +917,11 @@ mod tests {
 
     #[test]
     fn the_first_tab_with_something_unchecked_opens() {
-        // Articles judged relevant do not make a run open on the clickbait tab.
+        // Articles that fit the topic are no mistake to look for: they come after what is.
         let c = |flagged, entities, relationships, has_summary| ReviewCounts {
             flagged,
-            relevance: 100,
+            on_topic: 100,
+            has_topic: true,
             entities,
             relationships,
             has_summary,
@@ -899,7 +931,36 @@ mod tests {
         assert_eq!(first_tab(c(0, 1, 1, true)), Tab::Names);
         assert_eq!(first_tab(c(0, 0, 1, true)), Tab::Links);
         assert_eq!(first_tab(c(0, 0, 0, true)), Tab::Summary);
-        assert_eq!(first_tab(c(0, 0, 0, false)), Tab::Clickbait);
+        assert_eq!(first_tab(c(0, 0, 0, false)), Tab::Topic);
+    }
+
+    #[test]
+    fn articles_on_a_topic_have_their_own_tab() {
+        assert!(!tabs(&loaded()).contains(&Tab::Topic), "the run did not ask");
+        let counts = ReviewCounts { flagged: 4, on_topic: 12, has_topic: true, ..data().counts };
+        let row = RelevanceRow { class: "relevant".into(), status: Status::Suggested, ..data().flagged.remove(0) };
+        let found = Data { counts, on_topic: vec![row], ..data() };
+        let mut s = state();
+        let _ = s.open(1, Some(Tab::Topic));
+        let _ = s.update(Msg::Loaded((1, false), Ok(Box::new(found))));
+        assert_eq!(s.tab, Tab::Topic);
+        let _ = s.view();
+        let labels: Vec<String> = s.tabs().into_iter().map(|(_, l)| l).collect();
+        assert_eq!(labels[..2], ["Clickbait & repeats (4)", "On topic (12)"]);
+        let all = |kind| ReviewTarget::All { session: 1, kind };
+        assert_eq!(s.describe(all(ReviewKind::OnTopic), Status::Rejected), "12 articles marked wrong.");
+        assert_eq!(s.describe(all(ReviewKind::Flagged), Status::Confirmed), "4 articles marked correct.");
+        // A run that did not ask opens on another tab.
+        let _ = s.open(2, Some(Tab::Topic));
+        let _ = s.update(Msg::Loaded((2, false), Ok(Box::new(data()))));
+        assert_eq!(s.tab, Tab::Names);
+    }
+
+    #[test]
+    fn the_answer_says_how_well_the_articles_answer() {
+        assert_eq!(answered_line(Answered::Yes), None);
+        assert_eq!(answered_line(Answered::Partly), Some("Partly answered by these articles"));
+        assert_eq!(answered_line(Answered::No), Some("These articles do not answer this"));
     }
 
     #[test]
@@ -998,7 +1059,7 @@ mod tests {
             counts: ReviewCounts { has_answer: true, ..d.counts },
             answer: Some(AnswerView {
                 question: "Miksi?".into(),
-                answered: "partly".into(),
+                answered: Answered::Partly,
                 text: "Koska.".into(),
                 points: vec![("P".into(), vec![(1, "Juttu 1".into())])],
                 open_points: vec!["Milloin?".into()],
@@ -1085,10 +1146,15 @@ mod tests {
             "key_points": [{"text": "P", "article_ids": [article, 999]}],
             "open_points": ["Milloin?"], "articles_used": 1, "articles_total": 2,
         });
-        let a = answer_view(&store, &v).unwrap();
-        assert_eq!((a.question.as_str(), a.answered.as_str(), a.text.as_str()), ("Miksi?", "no", "Ei kerrota."));
+        let a = answer_view(&store, &v).unwrap().unwrap();
+        assert_eq!((a.question.as_str(), a.answered, a.text.as_str()), ("Miksi?", Answered::No, "Ei kerrota."));
         assert_eq!(a.points, [("P".to_string(), vec![(article, "T".to_string())])]);
         assert_eq!((a.open_points, a.used, a.total), (vec!["Milloin?".to_string()], 1, 2));
+        for (word, answered) in [("yes", Answered::Yes), ("partly", Answered::Partly)] {
+            let v = serde_json::json!({ "answered": word });
+            assert_eq!(answer_view(&store, &v).unwrap().unwrap().answered, answered);
+        }
+        assert!(answer_view(&store, &serde_json::json!({ "answered": "perhaps" })).unwrap().is_none());
     }
 
     #[test]
@@ -1107,7 +1173,7 @@ mod tests {
     #[test]
     fn every_tab_draws_with_and_without_a_run() {
         for mut s in [state(), loaded(), answered()] {
-            for tab in [Tab::Clickbait, Tab::Names, Tab::Links, Tab::Answer, Tab::Summary] {
+            for tab in [Tab::Clickbait, Tab::Topic, Tab::Names, Tab::Links, Tab::Answer, Tab::Summary] {
                 let _ = s.update(Msg::Tab(tab));
                 let _ = s.view();
             }

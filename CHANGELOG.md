@@ -71,6 +71,10 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - Hiding a category no longer hides all uncategorized news from the article list as well.
 - Picking a label that only AI had suggested no longer empties the timeline.
 - AI findings marked wrong can be listed again and changed; they used to disappear for good.
+- Articles on a topic opens the articles that fit the topic, on a tab of their own in Check AI
+  findings that says how many there are. Before, they came last on the clickbait tab, which did
+  not count them.
+- Earlier runs lists a run with the number of articles its button said, not all it looked through.
 - Articles on a topic: a new topic is sent to the AI. Before, articles checked for one topic
   counted as done for every other topic too.
 - Switching off Reuse earlier results really sends the articles again. Before, only the estimate

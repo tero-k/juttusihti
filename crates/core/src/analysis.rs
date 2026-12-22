@@ -873,7 +873,8 @@ impl Store {
         Ok(())
     }
 
-    /// Recent sessions, newest first.
+    /// Recent sessions, newest first. Their number of articles is what the button said:
+    /// how many the run sends, or for older runs all they cover.
     pub fn recent_sessions(&self, limit: u32) -> Result<Vec<SessionSummary>> {
         let mut stmt = self.conn().prepare(
             "SELECT id, created_at, status,
@@ -881,7 +882,9 @@ impl Store {
                     COALESCE(json_extract(config_json, '$.model'), ''),
                     json_extract(config_json, '$.tasks'),
                     json_extract(config_json, '$.question'),
-                    (SELECT count(*) FROM analysis_session_articles a WHERE a.session_id = analysis_sessions.id)
+                    COALESCE(
+                        NULLIF(CASE WHEN json_valid(estimate_json) THEN json_extract(estimate_json, '$.to_send') END, 0),
+                        (SELECT count(*) FROM analysis_session_articles a WHERE a.session_id = analysis_sessions.id))
              FROM analysis_sessions ORDER BY created_at DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit], |r| {

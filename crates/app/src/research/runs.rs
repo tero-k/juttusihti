@@ -108,7 +108,7 @@ pub fn links(id: i64, config: &AnalysisConfig, counts: ReviewCounts) -> Vec<(&'s
         (asked(Task::Summary) && counts.has_summary, "Read the summary", findings(Tab::Summary)),
         (asked(Task::Related), "Linked stories", findings(Tab::Links)),
         (asked(Task::Entities), "Open the Map", Msg::OpenScreen(Screen::Map)),
-        (asked(Task::Relevance), "Articles on a topic", findings(Tab::Clickbait)),
+        (asked(Task::Relevance), "Articles on a topic", findings(Tab::Topic)),
         (asked(Task::Labels), "Open Labels", Msg::OpenScreen(Screen::Labels)),
         (asked(Task::Headlines), "Open the article list", Msg::OpenScreen(Screen::Reader)),
     ];
@@ -294,6 +294,8 @@ mod tests {
             ]
         );
         assert!(!labels(&config(&Task::ALL, None), answered).contains(&"Read the summary"));
+        let topic = links(7, &config(&[Task::Relevance], None), ReviewCounts::default());
+        assert!(matches!(topic[..], [("Articles on a topic", Msg::OpenFindings(7, Some(Tab::Topic)))]));
     }
 
     #[test]

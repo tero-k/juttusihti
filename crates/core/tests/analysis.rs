@@ -855,3 +855,27 @@ fn the_session_list_says_what_was_asked() {
     let r = row(bare);
     assert_eq!((r.tasks.len(), r.question.as_deref(), r.articles), (0, None, 0));
 }
+
+#[test]
+fn the_session_list_counts_what_the_button_did() {
+    let mut s = seeded();
+    let cfg = config(&[Task::Labels]);
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let done = &scope.records[0];
+    let key = cache_key(&done.content_hash, cfg.provider, None, &cfg.model, Task::Labels, cfg.depth, None);
+    s.cache_result(&key, done.id, Task::Labels, &serde_json::json!({})).unwrap();
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let e = estimate(&cfg, &scope, 0, &Catalog::builtin(), today());
+    let all = scope.selected_ids.len() as u64;
+    assert!(0 < e.to_send && e.to_send < all, "{} of {all}", e.to_send);
+    let id = s.save_estimated_session(&cfg, &scope.selected_ids, &e).unwrap();
+    let listed = |s: &Store| s.recent_sessions(10).unwrap().iter().find(|r| r.id == id).unwrap().articles;
+    assert_eq!(listed(&s), e.to_send);
+    // Saved before the articles sent were counted: all it covers, as before.
+    s.conn()
+        .execute("UPDATE analysis_sessions SET estimate_json = json_remove(estimate_json, '$.to_send')", [])
+        .unwrap();
+    assert_eq!(listed(&s), all);
+    s.conn().execute("UPDATE analysis_sessions SET estimate_json = 'not json'", []).unwrap();
+    assert_eq!(listed(&s), all);
+}

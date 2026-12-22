@@ -54,7 +54,7 @@ fn queues_are_scoped_to_their_session() {
     s.record_relevance(ids[1], Some(s1), "clickbait", Some("bait"), Origin::Ai, Some(sg1)).unwrap();
 
     let c = s.review_counts(s1).unwrap();
-    assert_eq!((c.entities, c.relationships, c.relevance, c.has_summary), (1, 1, 2, false));
+    assert_eq!((c.entities, c.relationships, c.flagged, c.on_topic, c.has_summary), (1, 1, 1, 1, false));
     assert_eq!(s.review_counts(s2).unwrap().entities, 1);
 
     let m = s.session_names(s1, true, 100).unwrap().remove(0).mentions;
@@ -71,14 +71,17 @@ fn queues_are_scoped_to_their_session() {
     let all = s.session_relationships(s1, false, 100).unwrap();
     assert_eq!((all[0].kind, all[0].status), (RelationshipKind::FollowUp, Status::Confirmed));
 
-    let rel = s.session_relevance(s1, true, 100).unwrap();
-    assert_eq!(rel[0].class, "clickbait", "decisions that change something are listed first");
-    assert_eq!(
-        s.decide_review(ReviewTarget::All { session: s1, kind: ReviewKind::Relevance }, Status::Confirmed)
-            .unwrap()
-            .len(),
-        2
-    );
+    // Each tab's buttons decide what that tab lists, and nothing on the other.
+    let left = |s: &Store| {
+        let c = s.review_counts(s1).unwrap();
+        (c.flagged, c.on_topic)
+    };
+    let all = |kind| ReviewTarget::All { session: s1, kind };
+    assert_eq!(s.decide_review(all(ReviewKind::Flagged), Status::Confirmed).unwrap().len(), 1);
+    assert_eq!(left(&s), (0, 1));
+    let undo = s.decide_review(all(ReviewKind::OnTopic), Status::Rejected).unwrap();
+    assert_eq!((undo.len(), left(&s)), (1, (0, 0)));
+    assert_eq!((s.undo_review(&undo).unwrap(), left(&s)), (1, (0, 1)));
     assert_eq!(
         s.decide_review(ReviewTarget::All { session: s2, kind: ReviewKind::Entities }, Status::Rejected).unwrap().len(),
         1
@@ -91,7 +94,7 @@ fn hiding_dismissed_articles_is_reversible_and_needs_confirmation() {
     s.record_relevance(ids[0], Some(s1), "clickbait", None, Origin::Ai, None).unwrap();
     let hide = SearchQuery { hide_dismissed: true, ..Default::default() };
     assert_eq!(matching_ids(s.conn(), &hide, 10).unwrap().len(), 4, "AI suggestion alone hides nothing");
-    let row = s.session_relevance(s1, true, 10).unwrap().remove(0);
+    let row = s.session_flagged(s1, true, 10).unwrap().remove(0);
     s.decide_review(ReviewTarget::Relevance(row.id), Status::Confirmed).unwrap();
     assert_eq!(matching_ids(s.conn(), &hide, 10).unwrap().len(), 3);
     assert_eq!(matching_ids(s.conn(), &SearchQuery::default(), 10).unwrap().len(), 4, "nothing is deleted");
@@ -102,7 +105,7 @@ fn user_relevance_is_not_overwritten_by_ai() {
     let (s, ids, s1, _) = seeded();
     s.record_relevance(ids[0], Some(s1), "relevant", Some("mine"), Origin::User, None).unwrap();
     s.record_relevance(ids[0], Some(s1), "clickbait", Some("ai"), Origin::Ai, None).unwrap();
-    let row = &s.session_relevance(s1, false, 10).unwrap()[0];
+    let row = &s.session_on_topic(s1, false, 10).unwrap()[0];
     assert_eq!((row.class.as_str(), row.status), ("relevant", Status::Confirmed));
     assert!(s.record_relevance(ids[0], Some(s1), "spam", None, Origin::Ai, None).is_err());
 }
@@ -283,15 +286,15 @@ fn checked_items_include_the_wrong_ones() {
     s.link_entity(ids[0], hki, "mentioned", None, Origin::Ai, Some(sg)).unwrap();
     s.relate(ids[0], ids[1], RelationshipKind::Related, Origin::Ai, None, None, Some(sg)).unwrap();
     s.record_relevance(ids[0], Some(s1), "clickbait", None, Origin::Ai, Some(sg)).unwrap();
-    for kind in [ReviewKind::Entities, ReviewKind::Relationships, ReviewKind::Relevance] {
+    for kind in [ReviewKind::Entities, ReviewKind::Relationships, ReviewKind::Flagged] {
         assert_eq!(s.decide_review(ReviewTarget::All { session: s1, kind }, Status::Rejected).unwrap().len(), 1);
     }
     assert!(s.session_names(s1, true, 10).unwrap().is_empty());
     assert!(s.session_relationships(s1, true, 10).unwrap().is_empty());
-    assert!(s.session_relevance(s1, true, 10).unwrap().is_empty());
+    assert!(s.session_flagged(s1, true, 10).unwrap().is_empty());
     assert_eq!(s.session_names(s1, false, 10).unwrap()[0].mentions[0].status, Status::Rejected);
     assert_eq!(s.session_relationships(s1, false, 10).unwrap()[0].status, Status::Rejected);
-    assert_eq!(s.session_relevance(s1, false, 10).unwrap()[0].status, Status::Rejected);
+    assert_eq!(s.session_flagged(s1, false, 10).unwrap()[0].status, Status::Rejected);
 }
 
 #[test]
@@ -300,16 +303,32 @@ fn clickbait_and_repeats_come_first() {
     for (id, class) in ids.iter().zip(["relevant", "low_information", "clickbait", "duplicate"]) {
         s.record_relevance(*id, Some(s1), class, None, Origin::Ai, None).unwrap();
     }
-    let rows = s.session_relevance(s1, true, 10).unwrap();
+    let rows = s.session_flagged(s1, true, 10).unwrap();
     let classes: Vec<_> = rows.iter().map(|r| r.class.as_str()).collect();
-    assert_eq!(classes, ["clickbait", "duplicate", "low_information", "relevant"]);
+    assert_eq!(classes, ["clickbait", "duplicate", "low_information"]);
+}
+
+#[test]
+fn articles_on_the_topic_are_listed_the_surest_first() {
+    let (mut s, ids, s1, s2) = seeded();
+    for (id, class) in ids.iter().zip(["possibly_relevant", "unrelated", "relevant", "clickbait"]) {
+        s.record_relevance(*id, Some(s1), class, None, Origin::Ai, None).unwrap();
+    }
+    let rows = s.session_on_topic(s1, true, 10).unwrap();
+    let classes: Vec<_> = rows.iter().map(|r| r.class.as_str()).collect();
+    assert_eq!(classes, ["relevant", "possibly_relevant"]);
+    assert!(s.review_counts(s1).unwrap().has_topic && !s.review_counts(s2).unwrap().has_topic);
+    // A run that asked for a topic and found nothing still has the list.
+    let none = s.create_session(&serde_json::json!({"tasks": ["labels", "relevance"]}), &ids).unwrap();
+    let c = s.review_counts(none).unwrap();
+    assert_eq!((c.has_topic, c.on_topic), (true, 0));
 }
 
 #[test]
 fn repeating_a_decision_changes_nothing() {
     let (mut s, ids, s1, _) = seeded();
     s.record_relevance(ids[0], Some(s1), "clickbait", None, Origin::Ai, None).unwrap();
-    let id = s.session_relevance(s1, true, 1).unwrap()[0].id;
+    let id = s.session_flagged(s1, true, 1).unwrap()[0].id;
     assert_eq!(s.decide_review(ReviewTarget::Relevance(id), Status::Rejected).unwrap().len(), 1);
     assert!(s.decide_review(ReviewTarget::Relevance(id), Status::Rejected).unwrap().is_empty());
 }
@@ -321,7 +340,7 @@ fn only_what_can_be_hidden_counts_as_flagged() {
         s.record_relevance(*id, Some(s1), class, None, Origin::Ai, None).unwrap();
     }
     let c = s.review_counts(s1).unwrap();
-    assert_eq!((c.flagged, c.relevance), (2, 4));
+    assert_eq!((c.flagged, c.on_topic), (2, 2));
 }
 
 #[test]

@@ -518,7 +518,8 @@ these notes either way. Look here when something seems wrong.
 
 | Tab | What it holds | **Correct** | **Wrong** |
 | --- | --- | --- | --- |
-| **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin; articles judged relevant come last | The reading list can leave the article out with **Hide dismissed**, unless it was judged relevant | Takes the judgement out of the reports |
+| **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin | The reading list can leave the article out with **Hide dismissed** | Takes the judgement out of the reports |
+| **On topic** | The articles that fit the topic you named, relevant ones first, then possibly relevant; only for runs that looked for **Articles on a topic** | Nothing changes in the reading list; the article always stays | Takes the judgement out of the reports |
 | **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles on the relationship map and in the reports, but not a pin on the Map |
 | **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Takes them out of the story on the timeline and separates them on the relationship map |
 | **Answer** | The AI's answer to your own question, with the articles behind each point; only for runs that have one | Nothing to decide | |
