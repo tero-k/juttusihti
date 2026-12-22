@@ -31,7 +31,8 @@ type Setup = Box<(AiDefaults, Result<(), String>, Option<String>, bool)>;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Loaded(Result<Setup, String>),
+    /// What this opening of the panel found.
+    Loaded(u64, Result<Setup, String>),
     ToggleTask(Task, bool),
     Estimated(u64, Result<Box<Counted>, String>),
     Start,
@@ -69,6 +70,8 @@ pub struct State {
     /// Whether place lookups on Wikidata are switched on.
     place_lookups: bool,
     tasks: BTreeSet<Task>,
+    /// Counts the times the panel was opened; the defaults read for an older one are ignored.
+    loads: u64,
     generation: u64,
     /// What a press of the button sends; none while it is being counted.
     estimate: Option<Counted>,
@@ -94,6 +97,7 @@ impl State {
             server_name: None,
             place_lookups: false,
             tasks: BTreeSet::new(),
+            loads: 0,
             generation: 0,
             estimate: None,
             starting: None,
@@ -145,16 +149,22 @@ impl State {
     }
 
     /// Opens the panel for the list being viewed (or retargets it), with
-    /// fresh defaults and estimate.
+    /// fresh defaults and estimate. Nothing can be sent until those are in:
+    /// AI setup may have changed since the panel was last open.
     pub fn open(&mut self, scope: SearchQuery, label: String) -> Cmd<Msg> {
         self.open = true;
-        if !self.is_running() && (self.scope != scope || self.scope_label != label) {
-            self.scope = scope;
-            self.scope_label = label;
-            self.result = None;
+        if !self.is_running() {
+            if self.scope != scope || self.scope_label != label {
+                self.scope = scope;
+                self.scope_label = label;
+                self.result = None;
+            }
             self.outdated();
         }
-        let db = self.db.clone();
+        self.defaults = None;
+        self.ready = None;
+        self.loads += 1;
+        let (db, loads) = (self.db.clone(), self.loads);
         Cmd::perform(
             async move {
                 let d = ai_setup::defaults(&db).await?;
@@ -164,7 +174,7 @@ impl State {
                 let places = db.call(|s| -> Result<bool, String> { Ok(crate::ai_run::place_lookups_on(s)) }).await?;
                 Ok(Box::new((d, ready, name, places)))
             },
-            Msg::Loaded,
+            move |r| Msg::Loaded(loads, r),
         )
     }
 
@@ -223,7 +233,8 @@ impl State {
 
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
-            Msg::Loaded(Ok(b)) => {
+            Msg::Loaded(loads, _) if loads != self.loads => {}
+            Msg::Loaded(_, Ok(b)) => {
                 let (d, ready, server_name, places) = *b;
                 self.server_name = server_name;
                 self.place_lookups = places;
@@ -234,7 +245,7 @@ impl State {
                 self.ready = Some(ready);
                 return self.estimate();
             }
-            Msg::Loaded(Err(e)) => self.result = Some((Err(e), None)),
+            Msg::Loaded(_, Err(e)) => self.result = Some((Err(e), None)),
             Msg::ToggleTask(t, on) => {
                 if on {
                     self.tasks.insert(t);
@@ -443,10 +454,16 @@ impl State {
     }
 }
 
-/// Remembers the choices and saves a run of exactly the articles counted.
+/// Remembers the ticked tasks and saves a run of exactly the articles counted. Defaults saved
+/// since `remembered` was read keep all but their tasks.
 async fn save(db: Db, remembered: AiDefaults, (config, estimate, articles): Counted) -> Result<i64, String> {
     db.call(move |s| -> juttusihti_core::Result<i64> {
-        s.set_ai_defaults(&remembered)?;
+        // Until some are saved, `remembered` holds the provider that was found to be connected.
+        let defaults = match s.setting("ai_defaults")? {
+            Some(_) => AiDefaults { tasks: remembered.tasks, ..s.ai_defaults()? },
+            None => remembered,
+        };
+        s.set_ai_defaults(&defaults)?;
         s.save_estimated_session(&config, &articles, &estimate)
     })
     .await
@@ -600,7 +617,7 @@ mod tests {
         let mut st = State::new(db.clone());
         st.open = true;
         let d = AiDefaults { tasks: tasks.iter().copied().collect(), ..Default::default() };
-        let _ = st.update(Msg::Loaded(Ok(Box::new((d, Ok(()), None, false)))));
+        let _ = st.update(Msg::Loaded(st.loads, Ok(Box::new((d, Ok(()), None, false)))));
         deliver(&mut st);
         st
     }
@@ -653,7 +670,7 @@ mod tests {
         for write_in in WriteIn::ALL {
             let mut st = panel(&db, &[Task::Summary]);
             let d = AiDefaults { write_in, ..st.defaults.clone().unwrap() };
-            let _ = st.update(Msg::Loaded(Ok(Box::new((d, Ok(()), None, false)))));
+            let _ = st.update(Msg::Loaded(st.loads, Ok(Box::new((d, Ok(()), None, false)))));
             deliver(&mut st);
             let _ = st.update(Msg::Start);
             assert_eq!(st.starting.as_ref().unwrap().0.write_in, Some(write_in));
@@ -691,6 +708,63 @@ mod tests {
         // Another list: what was counted for the old one cannot be sent.
         let _ = st.open(SearchQuery { text: "lumi".into(), ..Default::default() }, "Lumi".into());
         assert!(!st.can_send());
+    }
+
+    #[test]
+    fn nothing_is_sent_with_the_defaults_from_before_reopening() {
+        let db = db_with(&STORIES);
+        let mut st = panel(&db, &[Task::Labels]);
+        let loaded = |loads, d: &AiDefaults| Msg::Loaded(loads, Ok(Box::new((d.clone(), Ok(()), None, false))));
+        let old = st.defaults.clone().unwrap();
+        // The same list again, after a visit to AI setup.
+        let _ = st.update(Msg::Close);
+        let before = st.loads;
+        let _ = st.open(st.scope.clone(), st.scope_label.clone());
+        assert!(!st.can_send());
+        assert_eq!(st.update(Msg::Start).units(), 0);
+        assert_eq!(st.update(Msg::ToggleTask(Task::Summary, true)).units(), 0, "counted once the defaults are in");
+        let _ = st.view();
+        // What an earlier opening read comes late.
+        assert_eq!(st.update(loaded(before, &old)).units(), 0);
+        assert!(st.defaults.is_none());
+
+        let new = AiDefaults { write_in: WriteIn::English, ..old };
+        assert_eq!(st.update(loaded(st.loads, &new)).units(), 1);
+        deliver(&mut st);
+        assert!(st.can_send());
+        let _ = st.update(Msg::Start);
+        assert_eq!(st.starting.as_ref().unwrap().0.write_in, Some(WriteIn::English));
+    }
+
+    #[test]
+    fn reopening_during_a_run_leaves_the_run_alone() {
+        let db = db_with(&STORIES);
+        let mut st = panel(&db, &[Task::Labels]);
+        let _ = st.update(Msg::Start);
+        let _ = st.open(st.scope.clone(), st.scope_label.clone());
+        assert!(st.estimate.is_some(), "still shown beside the run");
+        let _ = st.view();
+        assert!(st.update(Msg::Saved(Ok(5))).units() > 0);
+        // It ends before the defaults are in.
+        finish(&mut st, 5);
+        assert!(!st.can_send() && st.estimate.is_none());
+    }
+
+    #[tokio::test]
+    async fn remembering_the_tasks_changes_no_other_default() {
+        let db = db_with(&STORIES);
+        let st = panel(&db, &[Task::Summary]);
+        let counted = || st.estimate.clone().unwrap();
+        let shown = AiDefaults { provider: Provider::Mistral, tasks: st.tasks.clone(), ..Default::default() };
+        // None saved yet: the provider found to be connected is kept.
+        save(db.clone(), shown.clone(), counted()).await.unwrap();
+        assert_eq!(db.shared().lock().unwrap().ai_defaults().unwrap(), shown);
+
+        let setup = AiDefaults { write_in: WriteIn::English, max_cost: Some(1), ..Default::default() };
+        db.shared().lock().unwrap().set_ai_defaults(&setup).unwrap();
+        save(db.clone(), shown.clone(), counted()).await.unwrap();
+        let kept = AiDefaults { tasks: shown.tasks, ..setup };
+        assert_eq!(db.shared().lock().unwrap().ai_defaults().unwrap(), kept);
     }
 
     #[test]

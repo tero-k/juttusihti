@@ -489,7 +489,7 @@ async fn a_stopped_summary_resumes_with_the_missing_group_and_the_merge() {
 fn language_asked(r: &Recorded) -> Option<&'static str> {
     let user = user_text(Provider::Anthropic, &r.body);
     let (instructions, _) = user.split_once("<articles>").unwrap();
-    ["Write every text field in English", "Write every text field in the language most of the"]
+    ["Write every text field in English", "Write every text field in the language"]
         .into_iter()
         .find(|s| instructions.contains(s))
 }
@@ -500,7 +500,7 @@ async fn every_group_and_the_merge_write_in_the_chosen_language() {
     let choices = [
         (None, None),
         (Some(WriteIn::English), Some("Write every text field in English")),
-        (Some(WriteIn::Articles), Some("Write every text field in the language most of the")),
+        (Some(WriteIn::Articles), Some("Write every text field in the language")),
     ];
     for (write_in, asked) in choices {
         let db = seed(48); // 50 distinct articles → groups of 40 and 10
@@ -510,6 +510,39 @@ async fn every_group_and_the_merge_write_in_the_chosen_language() {
         assert_eq!(run.final_status, Some(SessionStatus::Completed));
         let said: Vec<_> = m.requests().iter().map(language_asked).collect();
         assert_eq!(said, [asked; 6], "two groups and a merge, for the answer and for the summary");
+    }
+}
+
+#[tokio::test]
+async fn a_merge_of_two_groups_is_told_how_many_articles_each_has() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(39); // 41 distinct articles → groups of 40 and 1
+    // By id the group of 40 comes first; with the oldest story last by id, sorting by date turns them.
+    for (write_in, oldest_first) in [(Some(WriteIn::Articles), false), (Some(WriteIn::Articles), true), (None, true)] {
+        let sign = if oldest_first { "-" } else { "+" };
+        let sql = format!("UPDATE articles SET effective_at = {} {sign} id * 3600", OCT1 + 10 * DAY);
+        db.lock().unwrap().conn().execute_batch(&sql).unwrap();
+        let sid = session(&db, &AnalysisConfig { write_in, ..asking(P, &[Task::Summary]) });
+        let m = mock(Arc::new(good_model(P))).await;
+        let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+        assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Completed), 6));
+        let data = |r: &Recorded| -> Value {
+            let user = user_text(P, &r.body);
+            let (_, data) = user.split_once("<articles>\n").unwrap();
+            serde_json::from_str(data.strip_suffix("\n</articles>").unwrap()).unwrap()
+        };
+        let counts = |parts: &Value| -> Vec<Option<u64>> {
+            parts.as_array().unwrap().iter().map(|p| p["article_count"].as_u64()).collect()
+        };
+        let requests = m.requests();
+        let answer = counts(&data(&requests[2])["partial_answers"]);
+        let summary = counts(&data(&requests[5]));
+        // The model cites one article of each group, which is not what is counted.
+        match (write_in, oldest_first) {
+            (None, _) => assert_eq!((answer, summary), (vec![None; 2], vec![None; 2])),
+            (_, false) => assert_eq!((answer, summary), (vec![Some(40), Some(1)], vec![Some(40), Some(1)])),
+            (_, true) => assert_eq!((answer, summary), (vec![Some(40), Some(1)], vec![Some(1), Some(40)])),
+        }
     }
 }
 

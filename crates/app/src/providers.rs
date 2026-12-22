@@ -716,7 +716,7 @@ impl State {
                     text("Write in").size(SIZE_BODY),
                     style::help(
                         "The language of written summaries, and of answers to your own questions in AI analysis, \
-                         where you can change it for one run. \"Same as the articles\" is the language most of the \
+                         where you can choose another without changing this. \"Same as the articles\" is the language most of the \
                          articles are in. A question that asks for an answer in a certain language gets that one."
                     ),
                 ]

@@ -35,7 +35,7 @@ use juttusihti_core::store::Store;
 use juttusihti_core::{EntityKind, Origin, SessionStatus};
 use tokio::sync::{Notify, mpsc};
 
-use crate::prompts::{self, Answer, ArticleOrigin, PartialSummary, Summary};
+use crate::prompts::{self, Answer, ArticleOrigin, PartialAnswer, PartialSummary, Summary};
 use crate::{AiError, Client, Outcome, Reply, Request, decisions};
 
 const EXTRACT_BATCH: usize = 20;
@@ -582,8 +582,12 @@ impl Runner {
                 },
             )
             .await?;
-            let used = groups.iter().zip(&parts).filter(|(_, p)| p.is_some()).map(|(g, _)| g.len()).sum();
-            let partials: Vec<Answer> = parts.into_iter().flatten().collect();
+            let partials: Vec<PartialAnswer> = groups
+                .iter()
+                .zip(parts)
+                .filter_map(|(g, part)| Some(PartialAnswer { articles: g.len(), answer: part? }))
+                .collect();
+            let used = partials.iter().map(|p| p.articles).sum();
             let answer = if partials.is_empty() {
                 None
             } else {
@@ -1219,6 +1223,7 @@ impl Runner {
                 .map(|(g, summary)| PartialSummary {
                     from: local_date(g[g.len() - 1].effective_at),
                     to: local_date(g[0].effective_at),
+                    articles: g.len(),
                     summary,
                 })
                 .collect();

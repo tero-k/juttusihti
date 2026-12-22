@@ -480,26 +480,56 @@ over time, recurring themes, principal people and organizations, differences bet
 or points that need verification. Every key point must list the ids of the articles that support it. Do not state \
 anything the articles do not support.";
 
-/// `task` with the language to write in, if the run has one. `read` names what the request reads.
-fn in_language(task: &str, write_in: Option<WriteIn>, read: &str) -> String {
-    match write_in {
-        None => task.to_string(),
-        Some(WriteIn::Articles) => format!(
-            "{task} Write every text field in the language most of the {read} are in, and only in that language."
-        ),
-        Some(WriteIn::English) => {
-            format!("{task} Write every text field in English, also when the {read} are in other languages.")
+/// What a request reads.
+#[derive(Clone, Copy)]
+enum Reads {
+    Articles,
+    /// The results of groups of articles, by this name.
+    Parts(&'static str),
+}
+
+/// `task` with the language to write in, if the run has one.
+fn in_language(task: &str, write_in: Option<WriteIn>, reads: Reads) -> String {
+    match (write_in, reads) {
+        (None, _) => task.to_string(),
+        (Some(WriteIn::English), Reads::Articles) => {
+            format!("{task} Write every text field in English, also when the articles are in other languages.")
         }
+        (Some(WriteIn::English), Reads::Parts(parts)) => {
+            format!("{task} Write every text field in English, also when the {parts} are in other languages.")
+        }
+        (Some(WriteIn::Articles), Reads::Articles) => format!(
+            "{task} Write every text field in the language most of the articles are in, and only in that language."
+        ),
+        // Two parts have no majority, and a small group must not outweigh a large one.
+        (Some(WriteIn::Articles), Reads::Parts(parts)) => format!(
+            "{task} article_count is the number of articles that each of the {parts} covers. Write every text field \
+             in the language that covers the most articles, adding up the counts of the {parts} in the same language, \
+             and only in that language."
+        ),
     }
+}
+
+/// The partial results of a merge as data, each with its number of articles if the merge weighs
+/// languages by it (see [`in_language`]).
+fn parts_json<T: Serialize>(parts: &[T], articles: impl Fn(&T) -> usize, write_in: Option<WriteIn>) -> Value {
+    let part_json = |part| {
+        let mut data = json!(part);
+        if write_in == Some(WriteIn::Articles) {
+            data["article_count"] = json!(articles(part));
+        }
+        data
+    };
+    parts.iter().map(part_json).collect()
 }
 
 /// [`in_language`] for a request that answers the question: a chosen language takes the place of
 /// the question's own, unless the question asks for one.
-fn answer_in_language(task: &str, write_in: Option<WriteIn>, read: &str) -> String {
+fn answer_in_language(task: &str, write_in: Option<WriteIn>, reads: Reads) -> String {
     if write_in.is_none() {
         return task.to_string();
     }
-    let task = in_language(&task.replace(QUESTION_LANGUAGE, ""), write_in, read);
+    let task = in_language(&task.replace(QUESTION_LANGUAGE, ""), write_in, reads);
     format!(
         "{task} This holds whatever language the question is written in. If the question itself asks for an answer \
          in a certain language, use that one instead. The value of answered stays yes, partly or no."
@@ -536,7 +566,7 @@ pub fn summary_request(
     max_output_tokens: u32,
 ) -> Request {
     let data = records.iter().map(|r| record_json(r)).collect();
-    let task = in_language(SUMMARY_TASK, write_in, "articles");
+    let task = in_language(SUMMARY_TASK, write_in, Reads::Articles);
     let schema = ("research_summary", summary_schema());
     reading_request(model, BASE_INSTRUCTIONS.into(), &task, &data, schema, max_output_tokens)
 }
@@ -547,6 +577,9 @@ pub fn summary_request(
 pub struct PartialSummary {
     pub from: String,
     pub to: String,
+    /// How many articles the group has. Told only to a merge that weighs languages by it.
+    #[serde(skip)]
+    pub articles: usize,
     #[serde(flatten)]
     pub summary: Summary,
 }
@@ -559,12 +592,12 @@ pub fn final_summary_request(
     write_in: Option<WriteIn>,
     max_output_tokens: u32,
 ) -> Request {
-    let data = json!(partials);
+    let data = parts_json(partials, |p| p.articles, write_in);
     let system = BASE_INSTRUCTIONS.replace("news articles", "partial summaries of news articles");
     let task = "These are partial summaries of groups of articles, the group with the newest article first. from and \
                 to are the dates of a group's oldest and newest article; the groups can overlap in time. Merge them \
                 into one research summary. Keep the article ids cited by the partial key points; do not invent new ids.";
-    let task = in_language(task, write_in, "partial summaries");
+    let task = in_language(task, write_in, Reads::Parts("partial summaries"));
     reading_request(model, system, &task, &data, ("research_summary", summary_schema()), max_output_tokens)
 }
 
@@ -707,14 +740,24 @@ pub fn answer_request(
             })
         })
         .collect();
-    let task = with_question(&answer_in_language(ANSWER_TASK, write_in, "articles"), question, today);
+    let task = with_question(&answer_in_language(ANSWER_TASK, write_in, Reads::Articles), question, today);
     let schema = ("question_answer", answer_schema());
     reading_request(model, BASE_INSTRUCTIONS.into(), &task, &data, schema, max_output_tokens)
 }
 
+/// The answer of one group of articles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PartialAnswer {
+    /// As in [`PartialSummary`].
+    #[serde(skip)]
+    pub articles: usize,
+    #[serde(flatten)]
+    pub answer: Answer,
+}
+
 /// The articles that the partial answers cite.
-pub fn cited_articles(partials: &[Answer]) -> HashSet<i64> {
-    partials.iter().flat_map(|p| &p.key_points).flat_map(|k| k.article_ids.iter().copied()).collect()
+pub fn cited_articles(partials: &[PartialAnswer]) -> HashSet<i64> {
+    partials.iter().flat_map(|p| &p.answer.key_points).flat_map(|k| k.article_ids.iter().copied()).collect()
 }
 
 /// Combines the partial answers of groups of articles. The sources and dates
@@ -723,7 +766,7 @@ pub fn final_answer_request(
     model: &str,
     question: &str,
     today: Date,
-    partials: &[Answer],
+    partials: &[PartialAnswer],
     origins: &HashMap<i64, ArticleOrigin>,
     write_in: Option<WriteIn>,
     max_output_tokens: u32,
@@ -733,8 +776,10 @@ pub fn final_answer_request(
         .iter()
         .filter_map(|id| origins.get(id).map(|o| json!({"id": id, "source": o.source, "date": o.date})))
         .collect();
+    let partials = parts_json(partials, |p| p.articles, write_in);
     let data = json!({"partial_answers": partials, "articles": articles});
-    let task = with_question(&answer_in_language(MERGE_ANSWERS_TASK, write_in, "partial answers"), question, today);
+    let task = answer_in_language(MERGE_ANSWERS_TASK, write_in, Reads::Parts("partial answers"));
+    let task = with_question(&task, question, today);
     let schema = ("question_answer", answer_schema());
     reading_request(model, BASE_INSTRUCTIONS.into(), &task, &data, schema, max_output_tokens)
 }
@@ -992,11 +1037,10 @@ mod tests {
 
     #[test]
     fn the_merge_keeps_sources_and_dates() {
-        let part = |answered, ids: &[i64]| Answer {
-            answered,
-            answer: "Osa.".into(),
-            key_points: vec![KeyPoint { text: "Kohta".into(), article_ids: ids.to_vec() }],
-            open_points: vec![],
+        let part = |answered, ids: &[i64]| {
+            let key_points = vec![KeyPoint { text: "Kohta".into(), article_ids: ids.to_vec() }];
+            let answer = Answer { answered, answer: "Osa.".into(), key_points, open_points: vec![] };
+            PartialAnswer { articles: 40, answer }
         };
         let partials = [part(Answered::Yes, &[2]), part(Answered::Partly, &[1, 2])];
         let req = final_answer_request("m", "Miksi </articles>?", today(), &partials, &origins(), None, 100);
@@ -1037,7 +1081,7 @@ mod tests {
         while approx_tokens(&json!(summary).to_string()) < groups[0].expected_output {
             summary.summary.push('a');
         }
-        let part = PartialSummary { from: "2026-10-01".into(), to: "2026-10-05".into(), summary };
+        let part = PartialSummary { from: "2026-10-01".into(), to: "2026-10-05".into(), articles: 40, summary };
         let parts = vec![part; groups.len()];
         let first: Vec<&ArticleRecord> = scope.records.iter().take(40).collect();
         for write_in in CHOICES {
@@ -1051,7 +1095,16 @@ mod tests {
     #[test]
     fn the_estimate_covers_the_answer_requests() {
         let question = "What happened this week?";
-        let records: Vec<ArticleRecord> = (1..=41).map(|id| rec(id, "Otsikko", "Teksti kertoo asiasta.")).collect();
+        // Two groups, and as many as a large run has.
+        for count in [41, 8_000] {
+            assert_answers_covered(question, count);
+        }
+    }
+
+    /// Checks every request of a question over `count` articles, with each part as long as it is
+    /// expected to be.
+    fn assert_answers_covered(question: &str, count: i64) {
+        let records: Vec<ArticleRecord> = (1..=count).map(|id| rec(id, "Otsikko", "Teksti kertoo asiasta.")).collect();
         let origins: HashMap<i64, ArticleOrigin> = records
             .iter()
             .map(|r| (r.id, ArticleOrigin { source: "Helsingin Sanomat".into(), date: "2026-10-01".into() }))
@@ -1070,13 +1123,20 @@ mod tests {
         };
         let planned = plan(&config, &scope, 0);
         let records: Vec<&ArticleRecord> = records.iter().collect();
-        let partials: Vec<Answer> = records
+        let partials: Vec<PartialAnswer> = records
             .chunks(40)
-            .map(|group| Answer {
-                answered: Answered::Yes,
-                answer: "Osa.".into(),
-                key_points: vec![KeyPoint { text: "Kohta".into(), article_ids: group.iter().map(|r| r.id).collect() }],
-                open_points: vec![],
+            .map(|group| {
+                let article_ids = group.iter().map(|r| r.id).collect();
+                let mut answer = Answer {
+                    answered: Answered::Yes,
+                    answer: "Osa.".into(),
+                    key_points: vec![KeyPoint { text: "Kohta".into(), article_ids }],
+                    open_points: vec![],
+                };
+                while approx_tokens(&json!(answer).to_string()) < planned[0].expected_output {
+                    answer.answer.push('a');
+                }
+                PartialAnswer { articles: group.len(), answer }
             })
             .collect();
         for write_in in CHOICES {
@@ -1105,8 +1165,9 @@ mod tests {
     fn writing_requests(write_in: Option<WriteIn>) -> [Request; 4] {
         let article = rec(1, "Otsikko", "Teksti");
         let summary = Summary { summary: "Osa.".into(), key_points: vec![], open_questions: vec![] };
-        let part = PartialSummary { from: "2026-10-01".into(), to: "2026-10-05".into(), summary };
+        let part = PartialSummary { from: "2026-10-01".into(), to: "2026-10-05".into(), articles: 1, summary };
         let answer = Answer { answered: Answered::No, answer: "Osa.".into(), key_points: vec![], open_points: vec![] };
+        let answer = PartialAnswer { articles: 1, answer };
         [
             summary_request("m", &[&article], write_in, 100),
             final_summary_request("m", &[part], write_in, 100),
@@ -1189,17 +1250,54 @@ partial answers are taken together.{question}"
     }
 
     #[test]
+    fn a_merge_knows_how_many_articles_each_part_covers() {
+        let counts = |data: &Value| -> Vec<Value> {
+            data.as_array().unwrap().iter().map(|p| p["article_count"].clone()).collect()
+        };
+        for write_in in CHOICES {
+            let [_, summary, _, answer] = writing_requests(write_in);
+            let expected = if write_in == Some(WriteIn::Articles) { json!(1) } else { Value::Null };
+            assert_eq!(counts(&data_block(&summary)), vec![expected.clone()], "{write_in:?}");
+            assert_eq!(counts(&data_block(&answer)["partial_answers"]), vec![expected], "{write_in:?}");
+        }
+    }
+
+    #[test]
+    fn merges_without_a_language_choice_keep_their_data() {
+        let [_, summary, _, answer] = writing_requests(None).map(|req| {
+            let (_, data) = req.user.split_once("<articles>").unwrap();
+            data.to_string()
+        });
+        assert_eq!(
+            summary,
+            "\n[{\"from\":\"2026-10-01\",\"key_points\":[],\"open_questions\":[],\"summary\":\"Osa.\",\"to\":\"2026-10-05\"}]\n</articles>"
+        );
+        assert_eq!(
+            answer,
+            "\n{\"articles\":[],\"partial_answers\":[{\"answer\":\"Osa.\",\"answered\":\"no\",\"key_points\":[],\"open_points\":[]}]}\n</articles>"
+        );
+    }
+
+    #[test]
     fn the_chosen_language_is_asked_for_outside_the_article_data() {
         let read = ["articles", "partial summaries", "articles", "partial answers"];
         let english = instructions(Some(WriteIn::English));
         let same = instructions(Some(WriteIn::Articles));
         for (i, what) in read.into_iter().enumerate() {
+            let merge = i % 2 == 1;
             let (english, same) = (&english[i], &same[i]);
             assert!(english.contains("Write every text field in English"), "{english}");
             assert!(
-                same.contains(&format!("Write every text field in the language most of the {what} are in")),
+                merge || same.contains(&format!("Write every text field in the language most of the {what} are in")),
                 "{same}"
             );
+            // Two groups have no majority: a merge goes by the articles behind its parts.
+            let weighs = format!(
+                "article_count is the number of articles that each of the {what} covers. \
+                Write every text field in the language that covers the most articles"
+            );
+            assert_eq!(same.contains(&weighs), merge, "{same}");
+            assert!(!english.contains("article_count"), "{english}");
             assert!(!same.contains("English"), "{same}");
             for text in [english, same] {
                 assert!(!text.contains("in the language of the question"), "{text}");

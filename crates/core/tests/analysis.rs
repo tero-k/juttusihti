@@ -676,7 +676,7 @@ fn a_question_is_estimated_as_its_own_stage() {
 
     // Source and date per article and the question itself come on top of what a summary sends.
     let (summary, _) = run(&config(&[Task::Summary]));
-    let extra = 15 * scope.stats.distinct + approx_tokens(question);
+    let extra = 17 * scope.stats.distinct + approx_tokens(question);
     assert_eq!(e.stages[0].expected_input, summary.stages[0].expected_input + extra);
     assert_eq!(e.stages[0].expected_output, summary.stages[0].expected_output);
 
@@ -690,11 +690,12 @@ fn a_question_is_estimated_as_its_own_stage() {
     let e = run(&asking(&[Task::Summary], question));
     assert_eq!(stages(&e), [Stage::Answer, Stage::ChunkSummaries, Stage::FinalSummary]);
     // The three groups and the merge each carry the question, and every article's
-    // source and date go out twice: with its group and in the merge. The merge of a
+    // source and date go out twice: with its group and in the merge, which also has the
+    // number of articles of each group. The merge of a
     // summary has the dates of its three groups instead.
     let summary = run(&config(&[Task::Summary]));
     let of_summary: u64 = summary.stages.iter().map(|st| st.expected_input).sum();
-    let of_question = 2 * 15 * 90 + 4 * approx_tokens(question);
+    let of_question = 2 * 17 * 90 + 4 * approx_tokens(question) + 3 * 6;
     assert_eq!(e.stages[0].expected_input, of_summary - 3 * 20 + of_question);
 
     let thin = "Headlines alone give little to answer a question from; answers will be thin.";

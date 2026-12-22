@@ -37,9 +37,9 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   only partly or not at all. It is on a new Answer tab in Check AI findings. Your question is sent
   with each article's source and date.
 - Choose the language of written summaries and of answers to your own question: the same as the
-  articles, or always English. Set it under Write in on AI setup, which ✨ follows, or for one run
-  in AI analysis. A question can still ask for another language. Runs saved before this go on as
-  they were.
+  articles, or always English. Set it under Write in on AI setup, which ✨ follows; changing it on
+  the AI analysis page does not change AI setup. A question can still ask for another language.
+  Runs saved before this go on as they were.
 
 ### Changed
 

@@ -239,8 +239,9 @@ impl Form {
         self.tasks.contains(&Task::Summary) || !self.question.text().trim().is_empty()
     }
 
-    /// Fills step 3 and the language from the AI defaults the first time and whenever they have
-    /// changed; true if it did. Their tasks are taken only the first time: the ✨ panel saves its own there on
+    /// Fills step 3 from the AI defaults the first time and whenever they have changed; true if
+    /// it did. The language is taken the first time and when the default language itself has
+    /// changed. Their tasks are taken only the first time: the ✨ panel saves its own there on
     /// every run. Maximum articles is not taken, as theirs is meant for ✨.
     pub fn apply_defaults(&mut self, d: &AiDefaults) -> bool {
         let new = AiDefaults { tasks: BTreeSet::new(), ..d.clone() };
@@ -250,7 +251,9 @@ impl Form {
         if self.applied.is_none() {
             self.tasks = d.tasks.clone();
         }
-        self.write_in = d.write_in;
+        if self.applied.as_ref().is_none_or(|applied| applied.write_in != d.write_in) {
+            self.write_in = d.write_in;
+        }
         self.provider = d.provider;
         self.pay_with = d.pay_with();
         self.server = d.server;
@@ -672,10 +675,15 @@ mod tests {
         assert_eq!(config(&f).unwrap().write_in, Some(WriteIn::Articles));
         f.write_in = WriteIn::English;
         assert!(!f.apply_defaults(&d));
-        assert_eq!(f.write_in, WriteIn::English, "chosen for this run");
+        assert!(f.apply_defaults(&AiDefaults { max_cost: Some(500_000), ..d.clone() }));
+        assert_eq!(f.max_cost, "0.50");
+        assert_eq!(f.write_in, WriteIn::English, "only a new default language replaces the one chosen here");
         f.write_in = WriteIn::Articles;
-        assert!(f.apply_defaults(&AiDefaults { write_in: WriteIn::English, ..d }));
+        let english = AiDefaults { write_in: WriteIn::English, ..d.clone() };
+        assert!(f.apply_defaults(&english));
         assert_eq!(config(&f).unwrap().write_in, Some(WriteIn::English));
+        assert!(f.apply_defaults(&d));
+        assert_eq!(config(&f).unwrap().write_in, Some(WriteIn::Articles));
     }
 
     #[test]

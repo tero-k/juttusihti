@@ -40,7 +40,7 @@ const EXTRACT_BATCH: usize = 20;
 const PAIR_BATCH: usize = 10;
 const SUMMARY_CHUNK: usize = 40;
 /// A question's articles each carry their source and date.
-const ORIGIN_TOKENS: u64 = 15;
+const ORIGIN_TOKENS: u64 = 17;
 
 /// Clickbait check: fixed criteria per request, and per headline its question.
 const CHECK_OVERHEAD: u64 = 400;
@@ -53,8 +53,10 @@ const OUT_HEADLINE: u64 = 30;
 const OUT_PAIR: u64 = 50;
 const OUT_CHUNK_SUMMARY: u64 = 500;
 const OUT_FINAL_SUMMARY: u64 = 2_000;
-/// The dates a partial summary's group covers.
+/// The dates and the number of articles of a partial summary's group.
 const PART_DATES: u64 = 20;
+/// The number of articles of a partial answer's group.
+const PART_COUNT: u64 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -223,7 +225,7 @@ pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> 
     // The question goes first, so a spending limit is least likely to cut it off.
     if let Some(question) = config.question() {
         let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id)).collect();
-        let extra = Extra { per_request: approx_tokens(question), per_article: ORIGIN_TOKENS, per_part: 0 };
+        let extra = Extra { per_request: approx_tokens(question), per_article: ORIGIN_TOKENS, per_part: PART_COUNT };
         plan_in_groups(&mut out, &sizes, extra, Stage::Answer, Stage::Answer);
     }
 

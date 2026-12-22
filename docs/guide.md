@@ -458,9 +458,9 @@ that costs. This is worked out on your computer, again after every change.
 | **Clearer headlines** | Rewrites clickbait headlines; the original stays visible |
 
 With a written summary or a question, **Write in** sets the language of the whole summary and
-answer for this run: **Same as the articles**, which is the language most of the articles are in,
-or **English**. It starts from your choice on **AI setup → Default AI and limits**. Clearer
-headlines stay in each article's own language.
+answer: **Same as the articles**, which is the language most of the articles are in, or
+**English**. It starts from your choice on **AI setup → Default AI and limits**, and changing it here
+does not change AI setup. Clearer headlines stay in each article's own language.
 
 **2 Which articles?** Pick the last 7 or 30 days, this month or **Other dates**. All sources are
 included until you press **Change** and tick folders, feeds or labels. **Only articles containing**
