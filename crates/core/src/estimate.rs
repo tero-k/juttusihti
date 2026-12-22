@@ -38,6 +38,8 @@ const TOKENS_PER_LABEL: u64 = 5;
 const EXTRACT_BATCH: usize = 20;
 const PAIR_BATCH: usize = 10;
 const SUMMARY_CHUNK: usize = 40;
+/// A question's articles each carry their source and date.
+const ORIGIN_TOKENS: u64 = 15;
 
 /// Clickbait check: fixed criteria per request, and per headline its question.
 const CHECK_OVERHEAD: u64 = 400;
@@ -54,6 +56,8 @@ const OUT_FINAL_SUMMARY: u64 = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
+    /// Answering the user's own question, its merge included.
+    Answer,
     /// Decisions API clickbait check before headline rewriting.
     ClickbaitCheck,
     Extraction,
@@ -65,6 +69,7 @@ pub enum Stage {
 impl Stage {
     pub fn label(self) -> &'static str {
         match self {
+            Stage::Answer => "Your question",
             Stage::ClickbaitCheck => "Clickbait check",
             Stage::Extraction => "Labels / entities / relevance",
             Stage::RelationshipValidation => "Related-story validation",
@@ -156,12 +161,47 @@ fn max_output(expected: u64) -> u64 {
     expected * 5 + 1_024
 }
 
+/// Plans a read of every article: groups of them and then a merge of the
+/// groups' results, or one request when they fit in a single group. `sizes`
+/// are the articles' tokens; `per_group` is added to each request that reads
+/// articles.
+fn plan_in_groups(
+    out: &mut Vec<PlannedRequest>,
+    sizes: &[u64],
+    per_group: u64,
+    group_stage: Stage,
+    final_stage: Stage,
+) {
+    let request = |stage, content_tokens, expected_output| PlannedRequest {
+        stage,
+        overhead_tokens: REQUEST_OVERHEAD,
+        content_tokens,
+        expected_output,
+        max_output: max_output(expected_output),
+    };
+    let groups: Vec<u64> = sizes.chunks(SUMMARY_CHUNK).map(|c| c.iter().sum::<u64>() + per_group).collect();
+    match groups[..] {
+        [] => {}
+        [all] => out.push(request(final_stage, all, OUT_FINAL_SUMMARY)),
+        _ => {
+            out.extend(groups.iter().map(|&content| request(group_stage, content, OUT_CHUNK_SUMMARY)));
+            out.push(request(final_stage, groups.len() as u64 * OUT_CHUNK_SUMMARY, OUT_FINAL_SUMMARY));
+        }
+    }
+}
+
 /// Builds the request plan for a scope.
 pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> Vec<PlannedRequest> {
     let mut out = Vec::new();
     let by_id: std::collections::HashMap<i64, &crate::analysis::ArticleRecord> =
         scope.records.iter().map(|r| (r.id, r)).collect();
     let record_tokens = |id: &i64| by_id.get(id).map_or(0, |r| approx_tokens(&r.prompt_text()) + RECORD_OVERHEAD);
+
+    // The question goes first, so a spending limit is least likely to cut it off.
+    if let Some(question) = config.question() {
+        let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id) + ORIGIN_TOKENS).collect();
+        plan_in_groups(&mut out, &sizes, approx_tokens(question), Stage::Answer, Stage::Answer);
+    }
 
     // Stage 0: the clickbait check classifies headlines that could be
     // rewritten. The Decisions API does not charge output tokens. The
@@ -234,35 +274,9 @@ pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> 
     }
 
     // Stage 3: hierarchical summary over distinct articles.
-    if config.tasks.contains(&Task::Summary) && !scope.records.is_empty() {
-        let ids: Vec<i64> = scope.records.iter().map(|r| r.id).collect();
-        let chunks: Vec<&[i64]> = ids.chunks(SUMMARY_CHUNK).collect();
-        if chunks.len() == 1 {
-            out.push(PlannedRequest {
-                stage: Stage::FinalSummary,
-                overhead_tokens: REQUEST_OVERHEAD,
-                content_tokens: chunks[0].iter().map(record_tokens).sum(),
-                expected_output: OUT_FINAL_SUMMARY,
-                max_output: max_output(OUT_FINAL_SUMMARY),
-            });
-        } else {
-            for chunk in &chunks {
-                out.push(PlannedRequest {
-                    stage: Stage::ChunkSummaries,
-                    overhead_tokens: REQUEST_OVERHEAD,
-                    content_tokens: chunk.iter().map(record_tokens).sum(),
-                    expected_output: OUT_CHUNK_SUMMARY,
-                    max_output: max_output(OUT_CHUNK_SUMMARY),
-                });
-            }
-            out.push(PlannedRequest {
-                stage: Stage::FinalSummary,
-                overhead_tokens: REQUEST_OVERHEAD,
-                content_tokens: chunks.len() as u64 * OUT_CHUNK_SUMMARY,
-                expected_output: OUT_FINAL_SUMMARY,
-                max_output: max_output(OUT_FINAL_SUMMARY),
-            });
-        }
+    if config.tasks.contains(&Task::Summary) {
+        let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id)).collect();
+        plan_in_groups(&mut out, &sizes, 0, Stage::ChunkSummaries, Stage::FinalSummary);
     }
     out
 }
@@ -327,8 +341,8 @@ fn scenario_totals(
 
 /// How many distinct articles have their text sent in a run over `scope`.
 fn articles_to_send(config: &AnalysisConfig, scope: &Scope) -> u64 {
-    // The summary reads every article, whatever is stored about it.
-    if config.tasks.contains(&Task::Summary) {
+    // A summary and a question read every article, whatever is stored about it.
+    if config.tasks.contains(&Task::Summary) || config.question().is_some() {
         return scope.records.len() as u64;
     }
     let mut ids: BTreeSet<i64> = scope.needs_processing.iter().copied().collect();
@@ -399,7 +413,7 @@ pub fn estimate(
             s.matched, config.max_articles, s.selected
         ));
     }
-    if config.tasks.is_empty() {
+    if config.tasks.is_empty() && config.question().is_none() {
         warnings.push("No analysis tasks are selected.".into());
     }
     match config.depth {
@@ -407,6 +421,9 @@ pub fn estimate(
             if config.tasks.contains(&Task::Summary) || config.tasks.contains(&Task::Entities) {
                 warnings
                     .push("Headlines alone give little factual context for summaries and entity extraction.".into());
+            }
+            if config.question().is_some() {
+                warnings.push("Headlines alone give little to answer a question from; answers will be thin.".into());
             }
         }
         Depth::HeadlinesAndDescriptions if s.selected > 0 && s.with_description * 2 < s.selected => {

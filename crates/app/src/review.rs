@@ -793,6 +793,7 @@ mod tests {
             entities,
             relationships,
             has_summary,
+            ..Default::default()
         };
         assert_eq!(first_tab(c(1, 1, 1, true)), Tab::Clickbait);
         assert_eq!(first_tab(c(0, 1, 1, true)), Tab::Names);

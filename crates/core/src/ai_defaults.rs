@@ -263,6 +263,7 @@ impl AiDefaults {
             relevance_criteria: None,
             clickbait: self.clickbait.clone(),
             parallel_requests: self.parallel_requests,
+            question: None,
         })
     }
 }

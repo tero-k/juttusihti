@@ -154,6 +154,15 @@ pub struct AnalysisConfig {
     /// reserved in the budget before it is sent, so limits still hold.
     #[serde(default = "default_parallel_requests")]
     pub parallel_requests: u32,
+    /// The user's own question, to be answered from the run's articles. Read
+    /// it with [`AnalysisConfig::question`].
+    #[serde(default)]
+    pub question: Option<String>,
+}
+
+/// A stored question, trimmed; a blank one asks nothing.
+fn asked(question: Option<&str>) -> Option<&str> {
+    question.map(str::trim).filter(|q| !q.is_empty())
 }
 
 impl AnalysisConfig {
@@ -175,6 +184,11 @@ impl AnalysisConfig {
     /// the run is on a ChatGPT plan, so it needs both credentials.
     pub fn check_on_api_credit(&self) -> bool {
         self.billing == Billing::ChatGptPlan && self.clickbait_check().is_some()
+    }
+
+    /// The question this run answers, if it asks one.
+    pub fn question(&self) -> Option<&str> {
+        asked(self.question.as_deref())
     }
 
     /// Requests in flight at once (at least one).
@@ -317,6 +331,11 @@ pub struct SessionSummary {
     pub status: crate::SessionStatus,
     pub range_label: String,
     pub model: String,
+    /// What was asked for; tasks this version does not know are left out.
+    pub tasks: Vec<Task>,
+    pub question: Option<String>,
+    /// Size of the article snapshot.
+    pub articles: u64,
 }
 
 /// Which stored results count as done. `session` is the run being started or
@@ -370,6 +389,13 @@ pub fn pair_key(a: &ArticleRecord, b: &ArticleRecord, config: &AnalysisConfig) -
 /// part of it: a new threshold reuses the probabilities already paid for.
 pub fn clickbait_key(content_hash: &str, check: &ClickbaitCheck, depth: Depth) -> String {
     sha256_hex(&format!("{content_hash}|clickbait|{}|{CLICKBAIT_PROMPT_VERSION}|{}", check.model, depth.key()))
+}
+
+/// Cache key for the partial answer of one group of articles. It belongs to
+/// one session: answers are not reused between runs.
+fn answer_part_key(session: i64, articles: &[ArticleId]) -> String {
+    let ids: Vec<String> = articles.iter().map(ToString::to_string).collect();
+    sha256_hex(&format!("answer|{session}|{}", ids.join(",")))
 }
 
 fn cut(s: &str, max: usize) -> (String, bool) {
@@ -687,10 +713,36 @@ impl Store {
     /// Stores an AI result for reuse by later runs. A repeated result counts
     /// as stored by the run that repeated it.
     pub fn cache_result(&self, key: &str, article: ArticleId, task: Task, result: &serde_json::Value) -> Result<()> {
+        self.store_result(key, Some(article), task.key(), result)
+    }
+
+    /// Stores the partial answer to a run's question for one group of its
+    /// articles, so resuming the run does not ask for it again.
+    pub fn cache_answer_part(&self, session: i64, articles: &[ArticleId], part: &serde_json::Value) -> Result<()> {
+        self.store_result(&answer_part_key(session, articles), articles.first().copied(), "answer", part)
+    }
+
+    /// The stored partial answer for exactly this group of a run's articles.
+    pub fn answer_part(&self, session: i64, articles: &[ArticleId]) -> Result<Option<serde_json::Value>> {
+        let json: Option<String> = self
+            .conn()
+            .prepare_cached("SELECT result_json FROM ai_result_cache WHERE cache_key = ?1")?
+            .query_row([answer_part_key(session, articles)], |r| r.get(0))
+            .optional()?;
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    fn store_result(
+        &self,
+        key: &str,
+        article: Option<ArticleId>,
+        task: &str,
+        result: &serde_json::Value,
+    ) -> Result<()> {
         self.conn().execute(
             "INSERT INTO ai_result_cache(cache_key, article_id, task, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(cache_key) DO UPDATE SET result_json = excluded.result_json, created_at = excluded.created_at",
-            rusqlite::params![key, article, task.key(), serde_json::to_string(result)?, crate::now()],
+            rusqlite::params![key, article, task, serde_json::to_string(result)?, crate::now()],
         )?;
         Ok(())
     }
@@ -714,16 +766,25 @@ impl Store {
         let mut stmt = self.conn().prepare(
             "SELECT id, created_at, status,
                     COALESCE(json_extract(config_json, '$.range_label'), ''),
-                    COALESCE(json_extract(config_json, '$.model'), '')
+                    COALESCE(json_extract(config_json, '$.model'), ''),
+                    json_extract(config_json, '$.tasks'),
+                    json_extract(config_json, '$.question'),
+                    (SELECT count(*) FROM analysis_session_articles a WHERE a.session_id = analysis_sessions.id)
              FROM analysis_sessions ORDER BY created_at DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit], |r| {
+            let tasks: Option<String> = r.get(5)?;
+            let tasks: Vec<serde_json::Value> = tasks.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let question: Option<String> = r.get(6)?;
             Ok(SessionSummary {
                 id: r.get(0)?,
                 created_at: r.get(1)?,
                 status: r.get(2)?,
                 range_label: r.get(3)?,
                 model: r.get(4)?,
+                tasks: tasks.into_iter().filter_map(|t| serde_json::from_value(t).ok()).collect(),
+                question: asked(question.as_deref()).map(str::to_string),
+                articles: r.get::<_, i64>(7)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

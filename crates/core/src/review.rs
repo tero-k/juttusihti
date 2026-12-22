@@ -72,6 +72,7 @@ pub struct ReviewCounts {
     /// Those of them that "Hide dismissed" can hide once confirmed.
     pub flagged: u64,
     pub has_summary: bool,
+    pub has_answer: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -222,6 +223,7 @@ impl Store {
                  WHERE session_id = ?1 AND status = 'suggested' AND class IN {DISMISSED_CLASSES}"
             ))?,
             has_summary: count("SELECT count(*) FROM ai_suggestions WHERE session_id = ?1 AND kind = 'summary'")? > 0,
+            has_answer: count("SELECT count(*) FROM ai_suggestions WHERE session_id = ?1 AND kind = 'answer'")? > 0,
         })
     }
 
@@ -416,11 +418,20 @@ impl Store {
 
     /// The stored research summary of a session, if any (latest wins).
     pub fn session_summary(&self, session: i64) -> Result<Option<serde_json::Value>> {
+        self.latest_suggestion(session, "summary")
+    }
+
+    /// The stored answer to a session's question, if any (latest wins).
+    pub fn session_answer(&self, session: i64) -> Result<Option<serde_json::Value>> {
+        self.latest_suggestion(session, "answer")
+    }
+
+    fn latest_suggestion(&self, session: i64, kind: &str) -> Result<Option<serde_json::Value>> {
         let json: Option<String> = self
             .conn()
             .query_row(
-                "SELECT payload_json FROM ai_suggestions WHERE session_id = ?1 AND kind = 'summary' ORDER BY id DESC LIMIT 1",
-                [session],
+                "SELECT payload_json FROM ai_suggestions WHERE session_id = ?1 AND kind = ?2 ORDER BY id DESC LIMIT 1",
+                params![session, kind],
                 |r| r.get(0),
             )
             .optional()?;

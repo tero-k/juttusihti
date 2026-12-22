@@ -405,6 +405,7 @@ impl State {
                 .then(|| self.criteria.trim().to_string()),
             clickbait,
             parallel_requests,
+            question: None,
         })
     }
 

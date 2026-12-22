@@ -336,6 +336,7 @@ fn main() {
         relevance_criteria: None,
         clickbait: juttusihti_core::analysis::ClickbaitCheck::off(),
         parallel_requests: 4,
+        question: None,
     };
     let mut scope = None;
     res.time("Analysis scope: 30 days, max 1,000 (dedup, cache, candidates)", || {

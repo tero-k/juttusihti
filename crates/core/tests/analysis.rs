@@ -4,7 +4,7 @@ use juttusihti_core::analysis::{
     AnalysisConfig, ClickbaitCheck, Depth, Scope, Task, cache_key, clickbait_key, pair_key,
 };
 use juttusihti_core::budget::Limits;
-use juttusihti_core::estimate::{Scenario, Stage, estimate};
+use juttusihti_core::estimate::{Scenario, Stage, approx_tokens, estimate};
 use juttusihti_core::pricing::{Billing, Catalog, Provider};
 use juttusihti_core::search::SearchQuery;
 use juttusihti_core::store::Store;
@@ -99,7 +99,24 @@ fn config(tasks: &[Task]) -> AnalysisConfig {
         relevance_criteria: None,
         clickbait: juttusihti_core::analysis::ClickbaitCheck::off(),
         parallel_requests: 4,
+        question: None,
     }
+}
+
+fn asking(tasks: &[Task], question: &str) -> AnalysisConfig {
+    AnalysisConfig { question: Some(question.into()), ..config(tasks) }
+}
+
+/// 90 articles in the config's date range.
+fn ninety() -> Store {
+    let mut s = Store::open_in_memory().unwrap();
+    let f =
+        s.add_feed(&NewFeed { url: "https://f.example/rss".into(), title: "F".into(), ..Default::default() }).unwrap();
+    let entries: Vec<NewArticle> = (0..90)
+        .map(|i| entry(&format!("{i}"), &format!("https://f.example/{i}"), &format!("Story {i}"), None, Some(OCT1 + i)))
+        .collect();
+    s.ingest(f, &entries).unwrap();
+    s
 }
 
 #[test]
@@ -591,4 +608,101 @@ fn estimates_saved_before_to_send_still_load() {
     assert!(v["stats"].as_object_mut().unwrap().remove("pairs_reused").is_some());
     let old: juttusihti_core::estimate::Estimate = serde_json::from_value(v).unwrap();
     assert_eq!((old.to_send, old.stats.pairs_reused), (0, 0));
+}
+
+#[test]
+fn a_question_is_estimated_as_its_own_stage() {
+    let s = seeded();
+    let run = |cfg: &AnalysisConfig| {
+        let scope = s.analysis_scope(cfg).unwrap();
+        (estimate(cfg, &scope, 0, &Catalog::builtin(), today()), scope)
+    };
+    let stages = |e: &juttusihti_core::estimate::Estimate| e.stages.iter().map(|st| st.stage).collect::<Vec<_>>();
+
+    let question = "What changed for the unemployed?";
+    let (e, scope) = run(&asking(&[], question));
+    assert_eq!(stages(&e), [Stage::Answer]);
+    assert_eq!(Stage::Answer.label(), "Your question");
+    assert_eq!(e.requests, 1);
+    assert_eq!(e.to_send, scope.stats.distinct);
+    assert!(!e.warnings.iter().any(|w| w.contains("No analysis tasks")), "{:?}", e.warnings);
+
+    // Source and date per article and the question itself come on top of what a summary sends.
+    let (summary, _) = run(&config(&[Task::Summary]));
+    let extra = 15 * scope.stats.distinct + approx_tokens(question);
+    assert_eq!(e.stages[0].expected_input, summary.stages[0].expected_input + extra);
+    assert_eq!(e.stages[0].expected_output, summary.stages[0].expected_output);
+
+    let s = ninety();
+    let run = |cfg: &AnalysisConfig| {
+        let scope = s.analysis_scope(cfg).unwrap();
+        estimate(cfg, &scope, 0, &Catalog::builtin(), today())
+    };
+    let e = run(&asking(&[], question));
+    assert_eq!((stages(&e), e.stages[0].requests), (vec![Stage::Answer], 4));
+    let e = run(&asking(&[Task::Summary], question));
+    assert_eq!(stages(&e), [Stage::Answer, Stage::ChunkSummaries, Stage::FinalSummary]);
+    // Three groups carry the question; the merge does not.
+    let summary = run(&config(&[Task::Summary]));
+    let of_summary: u64 = summary.stages.iter().map(|st| st.expected_input).sum();
+    assert_eq!(e.stages[0].expected_input, of_summary + 15 * 90 + 3 * approx_tokens(question));
+
+    let thin = "Headlines alone give little to answer a question from; answers will be thin.";
+    let headlines = |cfg| AnalysisConfig { depth: Depth::Headlines, ..cfg };
+    assert!(run(&headlines(asking(&[], question))).warnings.iter().any(|w| w == thin));
+    assert!(!run(&headlines(config(&[Task::Summary]))).warnings.iter().any(|w| w == thin));
+    assert!(!run(&asking(&[], question)).warnings.iter().any(|w| w == thin));
+    assert!(run(&asking(&[], "  ")).warnings.iter().any(|w| w == "No analysis tasks are selected."));
+}
+
+#[test]
+fn configs_without_a_question_still_load() {
+    let mut v = serde_json::to_value(asking(&[Task::Labels], "  Why?  ")).unwrap();
+    let asked: AnalysisConfig = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(asked.question(), Some("Why?"));
+    assert!(v.as_object_mut().unwrap().remove("question").is_some());
+    let old: AnalysisConfig = serde_json::from_value(v).unwrap();
+    assert_eq!(old.question(), None);
+    assert_eq!(asking(&[], "  ").question(), None);
+}
+
+#[test]
+fn answer_parts_belong_to_a_run_and_its_articles() {
+    let mut s = seeded();
+    let ids = s.analysis_scope(&config(&[])).unwrap().selected_ids;
+    let first = s.create_session(&serde_json::json!({}), &ids).unwrap();
+    let second = s.create_session(&serde_json::json!({}), &ids).unwrap();
+    let part = serde_json::json!({"answer": "A"});
+    s.cache_answer_part(first, &ids[..2], &part).unwrap();
+    assert_eq!(s.answer_part(first, &ids[..2]).unwrap(), Some(part));
+    assert_eq!(s.answer_part(second, &ids[..2]).unwrap(), None);
+    assert_eq!(s.answer_part(first, &ids[..3]).unwrap(), None);
+    // A repeated part replaces the stored one.
+    let again = serde_json::json!({"answer": "B"});
+    s.cache_answer_part(first, &ids[..2], &again).unwrap();
+    assert_eq!(s.answer_part(first, &ids[..2]).unwrap(), Some(again));
+}
+
+#[test]
+fn the_session_list_says_what_was_asked() {
+    let mut s = seeded();
+    let cfg = asking(&[Task::Labels, Task::Summary], " Why? ");
+    let ids = s.analysis_scope(&cfg).unwrap().selected_ids;
+    let mut old = serde_json::to_value(&cfg).unwrap();
+    old.as_object_mut().unwrap().remove("question");
+    old["tasks"] = serde_json::json!(["labels", "from_the_future"]);
+    let asked = s.create_session(&serde_json::to_value(&cfg).unwrap(), &ids).unwrap();
+    let older = s.create_session(&old, &ids[..1]).unwrap();
+    let bare = s.create_session(&serde_json::json!({}), &[]).unwrap();
+
+    let list = s.recent_sessions(10).unwrap();
+    let row = |id| list.iter().find(|r| r.id == id).unwrap();
+    let r = row(asked);
+    assert_eq!(r.tasks, [Task::Labels, Task::Summary]);
+    assert_eq!(r.question.as_deref(), Some("Why?"));
+    assert_eq!(r.articles, ids.len() as u64);
+    let r = row(older);
+    assert_eq!((&r.tasks[..], r.question.as_deref(), r.articles), (&[Task::Labels][..], None, 1));
+    let r = row(bare);
+    assert_eq!((r.tasks.len(), r.question.as_deref(), r.articles), (0, None, 0));
 }

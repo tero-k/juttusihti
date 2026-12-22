@@ -323,3 +323,16 @@ fn only_what_can_be_hidden_counts_as_flagged() {
     let c = s.review_counts(s1).unwrap();
     assert_eq!((c.flagged, c.relevance), (2, 4));
 }
+
+#[test]
+fn review_counts_see_an_answer() {
+    let (s, _, s1, s2) = seeded();
+    assert!(!s.review_counts(s1).unwrap().has_answer);
+    assert_eq!(s.session_answer(s1).unwrap(), None);
+    suggestion(&s, s1, "summary");
+    assert!(!s.review_counts(s1).unwrap().has_answer);
+    suggestion(&s, s1, "answer");
+    assert!(s.review_counts(s1).unwrap().has_answer);
+    assert!(s.session_answer(s1).unwrap().is_some());
+    assert!(!s.review_counts(s2).unwrap().has_answer);
+}

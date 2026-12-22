@@ -191,6 +191,7 @@ fn config(provider: Provider, tasks: &[Task]) -> AnalysisConfig {
         relevance_criteria: Some("työttömyysturva".into()),
         clickbait: juttusihti_core::analysis::ClickbaitCheck::off(),
         parallel_requests: 4,
+        question: None,
     }
 }
 
