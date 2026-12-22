@@ -364,8 +364,8 @@ impl State {
             row![
                 style::check(f.reuse_cache, "Reuse earlier results").on_toggle(|on| edit(Edit::Reuse(on))),
                 style::help(
-                    "An article that already has a result from the same model is not sent again. Turn this off to \
-                     get everything anew."
+                    "Results an article already has from the same model are not asked for again. A summary and your \
+                     own question still read every article."
                 ),
             ]
             .spacing(SPACE[1])

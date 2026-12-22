@@ -68,11 +68,12 @@ Juttusihti talks to the network only when it has to, and only for what you asked
 - **Your feeds**: it fetches them from the publishers, like any reader.
 - **A full article**: only when you press the button, in a fresh browser profile that is
   deleted afterwards. The site still sees your IP address, as with any visit.
-- **AI**: article text is sent only when you start a run (see below). Opening AI setup asks each
-  provider you have set up for its list of models: your API key goes to that provider and every
-  saved server is contacted, but no articles are sent. In Custom analysis, opening the settings
-  under "3 How?" asks only the provider chosen there. Each list is fetched at most once a day
-  unless you press Refresh.
+- **AI**: article text is sent only when you start a run (see below). Opening AI setup asks your
+  default provider and every server you have saved for their lists of models. In Custom analysis,
+  opening the settings under "3 How?" asks only the provider chosen there. Your API key goes along,
+  but no articles are sent, and each list is kept for a day unless you press Refresh. With a
+  ChatGPT plan, your sign-in goes instead of a key: each time AI setup opens, and in Custom analysis
+  only when you press "Load my plan's models".
 - **Map tiles**: off until you turn them on.
 - **New versions**: once a day it asks GitHub for the newest release, to show a small notice
   when there is one. GitHub sees your IP address; nothing else is sent. Turn it off under

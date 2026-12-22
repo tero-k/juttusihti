@@ -380,8 +380,9 @@ says so instead of retrying. The exception is the split choice above: the plan s
 the rewrites, so the run goes on without the check and sends every headline for a rewrite. Add
 credit on
 [OpenAI's billing page](https://platform.openai.com/settings/organization/billing/), then open the
-run under **Earlier runs** in **Custom analysis** and press **Resume with OpenAI**: finished work is
-kept and never paid for twice.
+run under **Earlier runs** in **Custom analysis** and press **Resume with OpenAI**. Finished results
+are kept and not paid for again, but a written summary that was not finished is made again from the
+start.
 
 **Mistral.** Add an API key from [console.mistral.ai](https://console.mistral.ai/api-keys). A
 Mistral Pro or Team plan includes a monthly API allowance; when it is used up, Mistral refuses
@@ -412,12 +413,14 @@ made the default with **Use as default**, and removing one that is not in use fo
 **Choosing models.** The model pickers on **AI setup → Default AI and limits** and in **Custom
 analysis** list the models the provider itself reports. The list is fetched when you open AI setup,
 or **Change** under **3 How?** in Custom analysis, and kept for a day; **Refresh** fetches it again.
+With a ChatGPT plan, AI setup asks for the plan's models each time it opens, and Custom analysis
+only when you press **Load my plan's models**.
 Models that do not produce text (embeddings, speech, moderation and so on) are left out, except on
 your own servers, which show everything. The list starts with the recommended models, then models
 with a known price, then those whose cost is unknown.
-Fetching a list sends your API key to that provider, even when nothing else is running; no articles
-are sent. AI setup also contacts every server you have saved, Custom analysis only the one chosen
-there.
+Fetching a list sends your API key (or your ChatGPT sign-in) to that provider, even when nothing
+else is running; no articles are sent. AI setup asks your default provider and every server you have
+saved, Custom analysis only the provider or server chosen there.
 
 **Models without a known price.** A model whose price Juttusihti does not know can still be
 used, but only with a token limit for the run, since there is no way to turn tokens into money.
@@ -462,8 +465,8 @@ run may cost. It starts from your choices on **AI setup**, so you can often leav
 - what is sent of each article: the headline, the headline and description, or the archived text;
 - limits for the run: articles, tokens and cost. A run takes up to 500 articles unless you change it;
   if more match, the newest are used. (✨ has its own number.)
-- **Reuse earlier results**: an article that already has a result from the same model is not sent
-  again.
+- **Reuse earlier results**: results an article already has from the same model are not asked for
+  again. A written summary and your own question still read every chosen article.
 
 ### Ask your own question
 
@@ -486,7 +489,8 @@ answer says so. You find it in [Check AI findings](#check-ai-findings), on the *
 Articles are sent only when you press **Send N articles to &lt;provider&gt;**, or **Start** or
 **Resume** on an earlier run. That press is your consent, and there is no other step. The line by the
 button says what goes: the chosen part of each article and, if you ask a question, the question and
-each article's source and date. **Details** shows the whole estimate.
+each article's source and date. **Articles on a topic** also sends your topic, and **Label
+suggestions** the names of your labels. **Details** shows the whole estimate.
 
 While the run goes on you can **Pause** or **Cancel** it. When it is done, buttons take you to the
 results.
@@ -497,11 +501,13 @@ Your latest runs are listed at the bottom of the page, ✨ runs too. Click one t
 what it used and why it stopped, and to open its findings.
 
 A run that is paused, failed or was cut off by closing the app has a **Resume with
-&lt;provider&gt;** button. It goes on from where it stopped, and finished parts are not paid for
-again. A run you cancelled cannot be resumed. What a run has already used still counts towards its
-own limits, so one that reached its cost or token limit soon stops again. To go further, raise the
-limit in step 3 and send a new run: articles that already have results are reused, but a question is
-answered from the start.
+&lt;provider&gt;** button. Finished results are kept and not paid for again, and so are the finished
+parts of an answer to your question. A written summary that was not finished is made again from the
+start, and its articles are sent and paid for again. A run you cancelled cannot be resumed.
+
+What a run has already used still counts towards its own limits, so one that reached its cost or
+token limit soon stops again. To go further, raise the limit in step 3 and send a new run. It can
+reuse earlier results, but a written summary and an answer to your question are made from the start.
 
 ## Check AI findings
 
