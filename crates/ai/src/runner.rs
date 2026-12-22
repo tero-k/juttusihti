@@ -35,12 +35,16 @@ use juttusihti_core::store::Store;
 use juttusihti_core::{EntityKind, Origin, SessionStatus};
 use tokio::sync::{Notify, mpsc};
 
-use crate::prompts::{self, Summary};
+use crate::prompts::{self, Answer, ArticleOrigin, Summary};
 use crate::{AiError, Client, Outcome, Reply, Request, decisions};
 
 const EXTRACT_BATCH: usize = 20;
 const PAIR_BATCH: usize = 10;
 const SUMMARY_CHUNK: usize = 40;
+/// Output limits of a summary or an answer: for one group of articles, and
+/// for the whole (a single group or the merge).
+const GROUP_OUTPUT: u32 = 3_524;
+const WHOLE_OUTPUT: u32 = 10_024;
 /// Retries of a batch whose output failed validation or was truncated.
 const OUTPUT_RETRIES: u32 = 1;
 /// Output tokens reserved per clickbait question (they are not charged).
@@ -296,6 +300,12 @@ impl Runner {
 
     async fn execute(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
         let tasks = ctx.config.tasks.clone();
+        // The question goes first, so a spending limit is least likely to cut it
+        // off. Without a usable answer the other tasks still run.
+        let unanswered = match ctx.config.question().map(str::to_string) {
+            Some(question) => self.answer(ctx, scope, &question).await?,
+            None => None,
+        };
         let per_article: BTreeSet<Task> = tasks.iter().copied().filter(|t| t.per_article()).collect();
         if !per_article.is_empty() {
             self.extraction(ctx, scope, &per_article).await?;
@@ -306,7 +316,10 @@ impl Runner {
         if tasks.contains(&Task::Summary) {
             self.summarize(ctx, scope).await?;
         }
-        Ok(())
+        match unanswered {
+            Some(reason) => Err(Stop::Failed(reason)),
+            None => Ok(()),
+        }
     }
 
     fn check_control(&self) -> Result<(), Stop> {
@@ -478,6 +491,102 @@ impl Runner {
             confidence,
             evidence,
         }
+    }
+
+    // ---- the user's own question ---------------------------------------------------
+
+    /// Answers the question from every article, in groups that are then
+    /// merged. Returns why there is no answer when the output was unusable.
+    async fn answer(&self, ctx: &mut Ctx, scope: &Scope, question: &str) -> Result<Option<String>, Stop> {
+        let session = ctx.session;
+        let answered = self.db(|s| s.session_answer(session)).is_ok_and(|a| a.is_some());
+        if answered || scope.records.is_empty() {
+            return Ok(None);
+        }
+        let origins = self.origins(&scope.records)?;
+        let model = ctx.config.model.clone();
+        let records: Vec<&ArticleRecord> = scope.records.iter().collect();
+        let groups: Vec<&[&ArticleRecord]> = records.chunks(SUMMARY_CHUNK).collect();
+        let ids: Vec<Vec<i64>> = groups.iter().map(|g| g.iter().map(|r| r.id).collect()).collect();
+        let stage = |requests| self.emit(Progress::Stage { name: "Your question", requests });
+        let (answer, articles_used) = if groups.len() == 1 {
+            stage(1);
+            let req = prompts::answer_request(&model, question, groups[0], &origins, WHOLE_OUTPUT);
+            let allowed = ids[0].iter().copied().collect();
+            let answer = self.call_validated(ctx, "answer", &req, |v| prompts::validate_answer(v, &allowed)).await?;
+            (answer, records.len())
+        } else {
+            // Groups answered before a stop are not asked again.
+            let mut parts: Vec<Option<Answer>> = ids
+                .iter()
+                .map(|ids| self.db(|s| s.answer_part(session, ids)).ok().flatten())
+                .map(|saved| saved.and_then(|v| serde_json::from_value(v).ok()))
+                .collect();
+            let missing: Vec<usize> = (0..groups.len()).filter(|&g| parts[g].is_none()).collect();
+            stage(missing.len() + 1);
+            let reqs: Vec<Request> = missing
+                .iter()
+                .map(|&g| prompts::answer_request(&model, question, groups[g], &origins, GROUP_OUTPUT))
+                .collect();
+            let allowed: Vec<HashSet<i64>> = missing.iter().map(|&g| ids[g].iter().copied().collect()).collect();
+            self.run_parallel(
+                ctx,
+                "answer_part",
+                &reqs,
+                |i, v| prompts::validate_answer(v, &allowed[i]),
+                |this, _, i, part| {
+                    let g = missing[i];
+                    let payload = serde_json::to_value(&part).unwrap_or_default();
+                    if let Err(e) = this.db(|s| s.cache_answer_part(session, &ids[g], &payload)) {
+                        tracing::error!(error = %e, "could not store a partial answer");
+                    }
+                    parts[g] = Some(part);
+                },
+            )
+            .await?;
+            let used = groups.iter().zip(&parts).filter(|(_, p)| p.is_some()).map(|(g, _)| g.len()).sum();
+            let partials: Vec<Answer> = parts.into_iter().flatten().collect();
+            let answer = if partials.is_empty() {
+                None
+            } else {
+                let req = prompts::final_answer_request(&model, question, &partials, &origins, WHOLE_OUTPUT);
+                // The merge sees only the cited articles, so it can cite no other.
+                let cited = prompts::cited_articles(&partials);
+                self.call_validated(ctx, "answer", &req, |v| prompts::validate_answer(v, &cited)).await?
+            };
+            (answer, used)
+        };
+        let Some(answer) = answer else {
+            return Ok(Some("Your question could not be answered: the AI gave no usable answer.".into()));
+        };
+        let payload = serde_json::json!({
+            "question": question,
+            "answered": answer.answered,
+            "answer": answer.answer,
+            "key_points": answer.key_points,
+            "open_points": answer.open_points,
+            "articles_used": articles_used,
+            "articles_total": records.len(),
+        });
+        let suggestion = self.suggestion(ctx, "answer", payload, None, None);
+        self.db(|s| s.record_suggestion(&suggestion))
+            .map_err(|e| Stop::Failed(format!("could not store the answer: {e}")))?;
+        ctx.summary.suggestions += 1;
+        Ok(None)
+    }
+
+    /// Each article's source name and local date.
+    fn origins(&self, records: &[ArticleRecord]) -> Result<HashMap<i64, ArticleOrigin>, Stop> {
+        let feeds = self.db(|s| s.feeds()).map_err(|e| Stop::Failed(format!("could not read the sources: {e}")))?;
+        let titles: HashMap<i64, &str> = feeds.iter().map(|f| (f.id, f.title.as_str())).collect();
+        let zone = jiff::tz::TimeZone::system();
+        let origin = |r: &ArticleRecord| ArticleOrigin {
+            source: titles.get(&r.feed_id).copied().unwrap_or_default().to_string(),
+            date: jiff::Timestamp::from_second(r.effective_at)
+                .map(|t| t.to_zoned_datetime(zone.clone()).date().to_string())
+                .unwrap_or_default(),
+        };
+        Ok(records.iter().map(|r| (r.id, origin(r))).collect())
     }
 
     // ---- stage 1: labels / entities / relevance ----------------------------------
@@ -1012,11 +1121,11 @@ impl Runner {
         let chunks: Vec<&[&ArticleRecord]> = records.chunks(SUMMARY_CHUNK).collect();
         self.emit(Progress::Stage { name: "Research summary", requests: chunks.len() + usize::from(chunks.len() > 1) });
         let summary = if chunks.len() == 1 {
-            let req = prompts::summary_request(&ctx.config.model, chunks[0], 10_024);
+            let req = prompts::summary_request(&ctx.config.model, chunks[0], WHOLE_OUTPUT);
             self.call_validated(ctx, "summary", &req, |v| prompts::validate_summary(v, &allowed)).await?
         } else {
             let reqs: Vec<Request> =
-                chunks.iter().map(|chunk| prompts::summary_request(&ctx.config.model, chunk, 3_524)).collect();
+                chunks.iter().map(|chunk| prompts::summary_request(&ctx.config.model, chunk, GROUP_OUTPUT)).collect();
             let mut parts: Vec<Option<Summary>> = vec![None; reqs.len()];
             self.run_parallel(
                 ctx,
@@ -1031,7 +1140,7 @@ impl Runner {
             if partials.is_empty() {
                 None
             } else {
-                let req = prompts::final_summary_request(&ctx.config.model, &partials, 10_024);
+                let req = prompts::final_summary_request(&ctx.config.model, &partials, WHOLE_OUTPUT);
                 self.call_validated(ctx, "summary", &req, |v| prompts::validate_summary(v, &allowed)).await?
             }
         };

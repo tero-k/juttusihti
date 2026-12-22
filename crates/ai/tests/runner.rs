@@ -46,10 +46,13 @@ fn user_text(provider: Provider, body: &Value) -> String {
     .to_string()
 }
 
+/// The articles in a request's data block; merging partial answers sends them
+/// beside the partials.
 fn articles_in(text: &str) -> Vec<Value> {
     let start = text.find("<articles>\n").map(|i| i + "<articles>\n".len()).unwrap_or(0);
     let end = text.rfind("\n</articles>").unwrap_or(text.len());
-    serde_json::from_str::<Value>(&text[start..end]).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+    let data = serde_json::from_str::<Value>(&text[start..end]).unwrap_or_default();
+    data.as_array().or(data["articles"].as_array()).cloned().unwrap_or_default()
 }
 
 fn envelope(provider: Provider, payload: &Value, input: u64, output: u64) -> Value {
@@ -79,17 +82,22 @@ fn ok(body: Value) -> MockReply {
     MockReply { status: 200, body, delay: Duration::ZERO }
 }
 
+/// The properties of the output schema a request asks for.
+fn schema_properties(provider: Provider, r: &Recorded) -> Value {
+    match provider {
+        Provider::Anthropic => r.body["output_config"]["format"]["schema"]["properties"].clone(),
+        Provider::Openai => r.body["text"]["format"]["schema"]["properties"].clone(),
+        Provider::Gemini => r.body["generationConfig"]["responseJsonSchema"]["properties"].clone(),
+        Provider::Mistral | Provider::OpenaiCompatible => {
+            r.body["response_format"]["json_schema"]["schema"]["properties"].clone()
+        }
+    }
+}
+
 /// A well-behaved fake model: answers whatever task the request asks for.
 fn good_model(provider: Provider) -> impl Fn(&Recorded, usize) -> MockReply + Send + Sync {
     move |r, _| {
-        let schema_kind = match provider {
-            Provider::Anthropic => r.body["output_config"]["format"]["schema"]["properties"].clone(),
-            Provider::Openai => r.body["text"]["format"]["schema"]["properties"].clone(),
-            Provider::Gemini => r.body["generationConfig"]["responseJsonSchema"]["properties"].clone(),
-            Provider::Mistral | Provider::OpenaiCompatible => {
-                r.body["response_format"]["json_schema"]["schema"]["properties"].clone()
-            }
-        };
+        let schema_kind = schema_properties(provider, r);
         let user = user_text(provider, &r.body);
         let items = articles_in(&user);
         let payload = if schema_kind.get("articles").is_some() {
@@ -110,6 +118,11 @@ fn good_model(provider: Provider) -> impl Fn(&Recorded, usize) -> MockReply + Se
             json!({"pairs": items.iter().map(|p| json!({
                 "a": p["a"]["id"], "b": p["b"]["id"], "relation": "follow_up", "evidence": "työttömyysturva", "confidence": 0.8
             })).collect::<Vec<_>>()})
+        } else if schema_kind.get("answered").is_some() {
+            json!({
+                "answered": "yes", "answer": "Esitys muuttuu.", "open_points": [],
+                "key_points": [{"text": "Esitys", "article_ids": [items[0]["id"]]}],
+            })
         } else {
             let id = items.first().and_then(|a| a["id"].as_i64()).unwrap_or(0);
             json!({"summary": "Hallitus esitti muutoksia.", "key_points": [{"text": "Esitys", "article_ids": [id]}], "open_questions": []})
@@ -217,6 +230,16 @@ fn runner(db: &Arc<Mutex<Store>>, provider: Provider, base: &str, control: Contr
     Runner::new(db.clone(), client, Catalog::builtin(), control)
 }
 
+/// [`runner`], or for a home server one with a key of its own: free, the key
+/// still goes in a header.
+fn any_runner(db: &Arc<Mutex<Store>>, provider: Provider, base: &str) -> Runner {
+    if provider != Provider::OpenaiCompatible {
+        return runner(db, provider, base, Control::default());
+    }
+    let client = Client::new(Endpoint::server(base.into(), Some(API_KEY.into()), true), fast()).unwrap();
+    Runner::new(db.clone(), client, Catalog::builtin(), Control::default())
+}
+
 const YES: Approval = Approval { consent_to_send: true };
 
 fn ledger_rows(db: &Arc<Mutex<Store>>) -> Vec<(String, Option<i64>)> {
@@ -237,14 +260,7 @@ async fn full_run_on_every_provider() {
         }
         let sid = session(&db, &cfg);
         let m = mock(Arc::new(good_model(provider))).await;
-        let run = match provider {
-            // A home server with a key of its own: free, the key still goes in a header.
-            Provider::OpenaiCompatible => {
-                let client = Client::new(Endpoint::server(m.base.clone(), Some(API_KEY.into()), true), fast()).unwrap();
-                Runner::new(db.clone(), client, Catalog::builtin(), Control::default())
-            }
-            _ => runner(&db, provider, &m.base, Control::default()),
-        };
+        let run = any_runner(&db, provider, &m.base);
         let summary = run.run(sid, YES).await.unwrap();
         assert_eq!(summary.final_status, Some(SessionStatus::Completed), "{provider:?}");
         assert_eq!(m.count(), 3, "{provider:?}: extraction, related, summary");
@@ -287,6 +303,151 @@ async fn full_run_on_every_provider() {
         // 3 pairs among the similar "Uutinen N kertoo säästä" headlines + the government pair.
         assert!(counts.entities > 0 && counts.relationships == 4 && counts.has_summary, "{provider:?} {counts:?}");
     }
+}
+
+const QUESTION: &str = "Mitä työttömyysturvassa muuttuu?";
+
+fn asking(provider: Provider, tasks: &[Task]) -> AnalysisConfig {
+    AnalysisConfig { question: Some(QUESTION.into()), ..config(provider, tasks) }
+}
+
+fn is_answer_request(provider: Provider, r: &Recorded) -> bool {
+    schema_properties(provider, r).get("answered").is_some()
+}
+
+fn answer_parts(db: &Arc<Mutex<Store>>) -> i64 {
+    let s = db.lock().unwrap();
+    s.conn().query_row("SELECT count(*) FROM ai_result_cache WHERE task = 'answer'", [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn a_question_is_answered_on_every_provider() {
+    for provider in WIRE_FORMATS {
+        let db = seed(3);
+        let mut cfg = asking(provider, &[]);
+        if provider == Provider::OpenaiCompatible {
+            cfg.billing = Billing::OwnServer;
+        }
+        let sid = session(&db, &cfg);
+        let m = mock(Arc::new(good_model(provider))).await;
+        let run = any_runner(&db, provider, &m.base);
+        let summary = run.run(sid, YES).await.unwrap();
+        assert_eq!(summary.final_status, Some(SessionStatus::Completed), "{provider:?}");
+        assert_eq!((m.count(), summary.suggestions), (1, 1), "{provider:?}");
+        let user = user_text(provider, &m.requests()[0].body);
+        assert!(user.contains(QUESTION), "{provider:?}");
+        for a in articles_in(&user) {
+            assert_eq!(a["source"], "F");
+            assert!(a["date"].as_str().unwrap().parse::<jiff::civil::Date>().is_ok(), "{a}");
+        }
+        let s = db.lock().unwrap();
+        let answer = s.session_answer(sid).unwrap().unwrap();
+        assert_eq!((&answer["question"], &answer["answered"]), (&json!(QUESTION), &json!("yes")));
+        assert_eq!((&answer["articles_used"], &answer["articles_total"]), (&json!(5), &json!(5)));
+        assert!(s.review_counts(sid).unwrap().has_answer);
+    }
+}
+
+#[tokio::test]
+async fn a_long_question_run_merges_and_resumes_by_group() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(88); // 90 distinct articles → groups of 40, 40 and 10
+    let sid = session(&db, &asking(P, &[]));
+    let good = good_model(P);
+    let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if articles_in(&user_text(P, &r.body)).len() == 10 {
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        } else {
+            good(r, n)
+        }
+    }))
+    .await;
+    let first = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(first.final_status, Some(SessionStatus::Failed));
+    assert!(!first.stop_reason.unwrap().starts_with("Your question"), "a provider error keeps its own reason");
+    assert_eq!((failing.count(), answer_parts(&db)), (3, 2));
+
+    let m = mock(Arc::new(good_model(P))).await;
+    let second = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(second.final_status, Some(SessionStatus::Completed));
+    let sent: Vec<usize> = m.requests().iter().map(|r| articles_in(&user_text(P, &r.body)).len()).collect();
+    assert_eq!(sent, [10, 3], "the missing group, then the merge with the three cited articles");
+    let answer = db.lock().unwrap().session_answer(sid).unwrap().unwrap();
+    assert_eq!((&answer["articles_used"], &answer["articles_total"]), (&json!(90), &json!(90)));
+    let operations: Vec<String> = ledger_rows(&db).into_iter().map(|(op, _)| op).collect();
+    assert_eq!(operations, ["answer_part", "answer_part", "answer_part", "answer"]);
+}
+
+#[tokio::test]
+async fn a_group_without_a_usable_answer_is_disclosed() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(88);
+    let sid = session(&db, &asking(P, &[]));
+    let good = good_model(P);
+    let m = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if articles_in(&user_text(P, &r.body)).len() == 10 {
+            ok(envelope(P, &json!({}), 1_000, 200))
+        } else {
+            good(r, n)
+        }
+    }))
+    .await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(run.final_status, Some(SessionStatus::Completed));
+    assert_eq!(m.count(), 5, "two groups, two tries of the third, and the merge");
+    let answer = db.lock().unwrap().session_answer(sid).unwrap().unwrap();
+    assert_eq!((&answer["articles_used"], &answer["articles_total"]), (&json!(80), &json!(90)));
+}
+
+#[tokio::test]
+async fn an_uncited_answer_fails_the_run_but_keeps_the_rest() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(3);
+    let sid = session(&db, &asking(P, &[Task::Labels]));
+    let good = good_model(P);
+    let uncited = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if is_answer_request(P, r) {
+            let payload = json!({"answered": "yes", "answer": "Kyllä.", "key_points": [], "open_points": []});
+            ok(envelope(P, &payload, 1_000, 200))
+        } else {
+            good(r, n)
+        }
+    }))
+    .await;
+    let first = runner(&db, P, &uncited.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(first.final_status, Some(SessionStatus::Failed));
+    assert_eq!(
+        first.stop_reason.as_deref(),
+        Some("Your question could not be answered: the AI gave no usable answer.")
+    );
+    assert_eq!(uncited.count(), 3, "the question twice, then the labels");
+    {
+        let s = db.lock().unwrap();
+        let ids = s.session_articles(sid).unwrap();
+        assert_eq!(s.article_labels(ids[0]).unwrap()[0].label.name, "Politiikka");
+        assert_eq!(s.session_answer(sid).unwrap(), None);
+    }
+
+    let m = mock(Arc::new(good_model(P))).await;
+    let second = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(second.final_status, Some(SessionStatus::Completed));
+    assert_eq!(m.count(), 1, "only the question is asked again");
+}
+
+#[tokio::test]
+async fn the_question_goes_first_and_limits_hold() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(3);
+    let mut cfg = asking(P, &[Task::Labels]);
+    cfg.limits.max_calls = Some(1);
+    let sid = session(&db, &cfg);
+    let m = mock(Arc::new(good_model(P))).await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(run.final_status, Some(SessionStatus::Paused));
+    let requests = m.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(is_answer_request(P, &requests[0]));
+    assert!(db.lock().unwrap().session_answer(sid).unwrap().is_some());
 }
 
 #[tokio::test]

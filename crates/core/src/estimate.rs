@@ -161,17 +161,18 @@ fn max_output(expected: u64) -> u64 {
     expected * 5 + 1_024
 }
 
+/// Tokens on top of the articles' text.
+#[derive(Clone, Copy, Default)]
+struct Extra {
+    per_request: u64,
+    per_article: u64,
+}
+
 /// Plans a read of every article: groups of them and then a merge of the
 /// groups' results, or one request when they fit in a single group. `sizes`
-/// are the articles' tokens; `per_group` is added to each request that reads
-/// articles.
-fn plan_in_groups(
-    out: &mut Vec<PlannedRequest>,
-    sizes: &[u64],
-    per_group: u64,
-    group_stage: Stage,
-    final_stage: Stage,
-) {
+/// are the articles' tokens. What `extra` adds goes out with the groups and
+/// again with the merge.
+fn plan_in_groups(out: &mut Vec<PlannedRequest>, sizes: &[u64], extra: Extra, group_stage: Stage, final_stage: Stage) {
     let request = |stage, content_tokens, expected_output| PlannedRequest {
         stage,
         overhead_tokens: REQUEST_OVERHEAD,
@@ -179,13 +180,15 @@ fn plan_in_groups(
         expected_output,
         max_output: max_output(expected_output),
     };
-    let groups: Vec<u64> = sizes.chunks(SUMMARY_CHUNK).map(|c| c.iter().sum::<u64>() + per_group).collect();
+    let with_extra = |tokens: u64, articles: usize| tokens + extra.per_request + extra.per_article * articles as u64;
+    let groups: Vec<u64> = sizes.chunks(SUMMARY_CHUNK).map(|c| with_extra(c.iter().sum::<u64>(), c.len())).collect();
     match groups[..] {
         [] => {}
         [all] => out.push(request(final_stage, all, OUT_FINAL_SUMMARY)),
         _ => {
             out.extend(groups.iter().map(|&content| request(group_stage, content, OUT_CHUNK_SUMMARY)));
-            out.push(request(final_stage, groups.len() as u64 * OUT_CHUNK_SUMMARY, OUT_FINAL_SUMMARY));
+            let merged = with_extra(groups.len() as u64 * OUT_CHUNK_SUMMARY, sizes.len());
+            out.push(request(final_stage, merged, OUT_FINAL_SUMMARY));
         }
     }
 }
@@ -199,8 +202,9 @@ pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> 
 
     // The question goes first, so a spending limit is least likely to cut it off.
     if let Some(question) = config.question() {
-        let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id) + ORIGIN_TOKENS).collect();
-        plan_in_groups(&mut out, &sizes, approx_tokens(question), Stage::Answer, Stage::Answer);
+        let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id)).collect();
+        let extra = Extra { per_request: approx_tokens(question), per_article: ORIGIN_TOKENS };
+        plan_in_groups(&mut out, &sizes, extra, Stage::Answer, Stage::Answer);
     }
 
     // Stage 0: the clickbait check classifies headlines that could be
@@ -276,7 +280,7 @@ pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> 
     // Stage 3: hierarchical summary over distinct articles.
     if config.tasks.contains(&Task::Summary) {
         let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id)).collect();
-        plan_in_groups(&mut out, &sizes, 0, Stage::ChunkSummaries, Stage::FinalSummary);
+        plan_in_groups(&mut out, &sizes, Extra::default(), Stage::ChunkSummaries, Stage::FinalSummary);
     }
     out
 }
