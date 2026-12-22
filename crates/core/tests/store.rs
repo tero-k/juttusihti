@@ -313,7 +313,7 @@ fn entities_resolve_conservatively_and_merge() {
 
 #[test]
 fn relationships_are_typed_symmetric_and_reviewable() {
-    let (s, _, _) = seeded();
+    let (mut s, _, _) = seeded();
     let ids = matching_ids(s.conn(), &SearchQuery::default(), 10).unwrap();
     let r1 = s
         .relate(ids[0], ids[1], RelationshipKind::SameEvent, Origin::Ai, Some("both mention snow"), Some(0.7), None)
@@ -329,7 +329,7 @@ fn relationships_are_typed_symmetric_and_reviewable() {
     let rels = s.relationships(ids[0]).unwrap();
     assert_eq!(rels.len(), 3);
     assert_eq!(rels[0].status, Status::Suggested);
-    s.decide_relationship(r1, Status::Rejected).unwrap();
+    s.decide_review(juttusihti_core::review::ReviewTarget::Relationship(r1), Status::Rejected).unwrap();
     assert_eq!(s.relationships(ids[0]).unwrap().len(), 2, "rejected links are hidden");
 }
 
@@ -346,6 +346,9 @@ fn locations_require_coordinate_provenance() {
         confidence: Some(0.6),
         coordinate_source: None,
         ambiguous: false,
+        lookup_name: None,
+        town: None,
+        language: None,
     };
     assert!(s.add_location(id, &loc, Origin::Ai).is_err(), "coordinates without source");
     loc.coordinate_source = Some("user".into());
@@ -368,7 +371,9 @@ fn sessions_snapshot_articles_and_enforce_lifecycle() {
     assert!(s.set_session_status(sid, SessionStatus::Running, None).is_err(), "no run without estimate + approval");
     s.set_session_estimate(sid, &serde_json::json!({"input_tokens": 1200})).unwrap();
     s.set_session_status(sid, SessionStatus::AwaitingApproval, None).unwrap();
+    assert!(s.running_sessions().unwrap().is_empty());
     s.set_session_status(sid, SessionStatus::Running, None).unwrap();
+    assert_eq!(s.running_sessions().unwrap(), [sid]);
     s.set_session_status(sid, SessionStatus::Cancelled, None).unwrap();
     assert!(s.set_session_status(sid, SessionStatus::Running, None).is_err());
     let mut snap = s.session_articles(sid).unwrap();
@@ -459,4 +464,33 @@ fn ingest_lookups_use_exact_indexes() {
             "ingest lookup must use a (feed, key) index, not a feed scan: {sql} -> {plan}"
         );
     }
+}
+
+#[test]
+fn article_ids_limit_the_results() {
+    let (s, _, _) = seeded();
+    let all = matching_ids(s.conn(), &SearchQuery::default(), 10).unwrap();
+    let mut want = vec![all[0], all[2]];
+    let q = SearchQuery { article_ids: want.clone(), ..Default::default() };
+    let mut got = matching_ids(s.conn(), &q, 10).unwrap();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn article_ids_are_not_saved() {
+    let q = SearchQuery { article_ids: vec![1, 2], ..Default::default() };
+    let back: SearchQuery = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+    assert!(back.article_ids.is_empty());
+}
+
+#[test]
+fn many_article_ids_still_work() {
+    let (s, _, _) = seeded();
+    let all = matching_ids(s.conn(), &SearchQuery::default(), 10).unwrap();
+    let mut ids: Vec<i64> = (1_000_000..1_039_998).collect();
+    ids.extend([all[0], all[1]]);
+    let q = SearchQuery { article_ids: ids, ..Default::default() };
+    assert_eq!(matching_ids(s.conn(), &q, 10).unwrap().len(), 2);
 }

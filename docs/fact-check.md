@@ -84,7 +84,7 @@ local settings and whether a Google key is stored. It shows:
 - what goes where, for example "Sends the article to OpenAI, its claims to Google Fact Check and
   searches to Wikipedia." (the Google part appears only when a key is stored);
 - the estimate: "About $0.05, at most about $0.40", "On your ChatGPT plan", or "Cost unknown";
-- "Web searches can run slightly over the limit." for OpenAI and Gemini, or a note that the check
+- "Web searches can run slightly over the limit." for OpenAI, Gemini and Mistral, or a note that the check
   runs without web search when the model's search price is unknown;
 - the limit, "Limit $1.00 per check" on an API key; on a ChatGPT plan, "Your ChatGPT plan's usage
   limits apply." instead, since a plan check costs no money;
@@ -109,7 +109,7 @@ marks articles whose latest check found contradicted or misleading claims.
 
 | Recipient | What it receives | When |
 | --- | --- | --- |
-| AI provider (OpenAI, Anthropic or Google Gemini) | The article's title and text, its URL, each claim, and the Wikipedia and Google results for that claim | Every check |
+| AI provider (OpenAI, Anthropic, Google Gemini or Mistral; not a self-hosted server) | The article's title and text, its URL, each claim, and the Wikipedia and Google results for that claim | Every check |
 | The provider's web search | Search queries the model writes | When the model supports search and its price is known |
 | Wikipedia (`<lang>.wikipedia.org` REST search) | A short search phrase per claim | Every check |
 | Google Fact Check Tools (`claims:search`) | A short search phrase per claim, and the user's key | Only when a key is stored |
@@ -377,7 +377,7 @@ A budget `Guard` enforces the limit by **reserve, then settle**:
    claims.
 
 The limit can be exceeded slightly: Gemini cannot cap its searches, and a provider may report more
-usage than reserved. The panel says so for OpenAI and Gemini.
+usage than reserved. The panel says so for OpenAI, Gemini and Mistral.
 
 ### The ledger
 
@@ -469,9 +469,21 @@ newer schema.
   Tools API). Stored in the secret store, with a remove button.
 
 The provider and billing (API key or ChatGPT sign-in) come from the AI defaults. The model is the
-provider's **Quality** tier model: `gpt-6.1-sol` (OpenAI), `claude-sonnet-5-5` (Anthropic) or
-`gemini-3.8-flash` (Gemini), or the explicitly chosen model when the defaults are already on the
-Quality tier ([`fact_check_model`](../crates/app/src/fact_check.rs)).
+provider's **Quality** tier model: `gpt-6.2-sol` (OpenAI), `claude-sonnet-5-5` (Anthropic),
+`gemini-3.8-flash` (Gemini) or `mistral-small-2603` (Mistral), or the explicitly chosen model when the defaults are already on the
+Quality tier ([`fact_check_model`](../crates/app/src/fact_check.rs)). A chosen model whose price is
+unknown is replaced by the provider's recommended Quality model, since a check needs a price to
+reserve its worst case. Self-hosted servers have no web search, so there the check is unavailable
+("Fact check needs web search. Web search isn't available on a self-hosted server.").
+
+On Mistral, claim checks that search go to the Conversations API (`/v1/conversations`, in
+[`conversations.rs`](../crates/ai/src/conversations.rs)) with `store: false`, because Mistral's
+`web_search` tool is not available on Chat Completions; extraction stays on Chat Completions. The
+searched pages come from the reply's `tool.execution` entries, and the result ids the model cites
+under the strict schema are replaced with their URLs before the usual source rules apply.
+Mistral publishes no search price: the catalog prices a search at $0 per call and the reply's
+`connector_tokens` are counted as input tokens, so the cost is an estimate (the panel says so).
+Mistral cannot cap searches per request, so a call may exceed its reservation, as with Gemini.
 
 ## Code map
 

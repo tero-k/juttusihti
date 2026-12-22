@@ -18,17 +18,21 @@ pub mod estimate;
 pub mod factcheck;
 pub mod feed;
 pub mod fulltext;
-pub mod graph;
 pub mod headlines;
+pub mod map_places;
 pub mod model;
 pub mod normalize;
 pub mod opml_io;
+pub mod places;
 pub mod pricing;
 pub mod research;
 pub mod review;
 pub mod search;
+pub mod servers;
 pub mod store;
+pub mod stories;
 pub mod timeline;
+pub mod timeline_period;
 
 pub use model::*;
 

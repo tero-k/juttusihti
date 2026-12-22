@@ -1,16 +1,24 @@
 //! Writes a database of made-up news for screenshots and demos.
 //!
-//! Every feed, town, person and story here is invented; the addresses are on
-//! the reserved `.example` domain. Run:
+//! Every feed, person and story here is invented; the addresses are on the reserved `.example`
+//! domain. The towns are invented too, except in the travel feed "Slow Rails": its stories are
+//! about real towns, so that the map has places to show. Run:
 //!
 //! ```sh
 //! cargo run -p juttusihti-core --example demo_data -- <empty data dir> [simplify]
 //! JUTTUSIHTI_DATA_DIR=<that dir> cargo run --release -p juttusihti
 //! ```
 //!
+//! The AI results ([`research`]) are written here as well, not by an AI: places, linked stories,
+//! rewritten headlines, a fact check, and a finished run with a summary and an answer. The default
+//! provider is Mistral, with its list of models saved, so that nothing is fetched for a day.
+//! It shows as connected only when the computer's secret store has a key for it.
+//!
 //! The detail level is Simple, so News (six categories) is over its limit. With `simplify`, a
 //! Simplify proposal for News is waiting as well (written here, not by an AI), so the Categories
 //! screen opens on its preview.
+
+mod research;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,7 +28,7 @@ use juttusihti_core::category_limits::Detail;
 use juttusihti_core::category_simplify::{DraftGroup, DraftTarget, SimplifyDraft};
 use juttusihti_core::pricing::Provider;
 use juttusihti_core::store::Store;
-use juttusihti_core::{NewArticle, NewFeed, NewTerm, Origin, now};
+use juttusihti_core::{NewArticle, NewFeed, NewTerm, now};
 
 /// A feed: title, host, folder, and its stories.
 struct Feed {
@@ -32,6 +40,32 @@ struct Feed {
 
 /// A story: headline, publisher categories, hours ago, read, and its text.
 struct Story(&'static str, &'static [&'static str], i64, bool, &'static str);
+
+/// Older, already read stories, so that the timeline has some history: feed, days ago, headline
+/// and publisher categories.
+const OLDER: &[(&str, i64, &str, &[&str])] = &[
+    ("Harbour Herald", 2, "Tram line vote moves to this week", &["Politics", "Transport"]),
+    ("Harbour Herald", 2, "Council debates parking fees until midnight", &["Politics"]),
+    ("Harbour Herald", 3, "Old crane in the harbour gets a new coat of paint", &["City"]),
+    ("Harbour Herald", 4, "Mayor answers questions on the budget", &["Politics"]),
+    ("Harbour Herald", 5, "Residents see the first plans for the tram line", &["Politics", "Transport"]),
+    ("Harbour Herald", 6, "Choir festival fills the market square", &["Culture"]),
+    ("Harbour Herald", 8, "Committee asks for a cheaper swimming hall", &["Politics"]),
+    ("Harbour Herald", 11, "Ferry timetable changes for the winter", &["Transport"]),
+    ("Harbour Herald", 13, "Two parties agree on the school network", &["Politics"]),
+    ("The Northern Ledger", 2, "Harbour traffic grew in the autumn", &["Economy"]),
+    ("The Northern Ledger", 4, "Sawmill hires forty people", &["Economy"]),
+    ("The Northern Ledger", 6, "Fewer empty shops on Main Street", &["Economy"]),
+    ("The Northern Ledger", 9, "Electricity costs less than a year ago", &["Energy"]),
+    ("The Northern Ledger", 5, "Shipyard among two finalists for the ferry order", &["Economy", "Industry"]),
+    ("Coast Radio News", 3, "Harbour authority offers land for a tram depot", &["Politics", "Transport"]),
+    ("Coast Radio News", 12, "Ferry company asks for bids on two hybrid ferries", &["Transport"]),
+    ("Pitchside", 3, "United win away for the first time since spring", &[]),
+    ("Pitchside", 6, "Late goal settles the local derby", &[]),
+    ("Pitchside", 10, "Goalkeeper returns after a long injury", &[]),
+    ("Science Lantern", 4, "Old lake mud tells of a warmer century", &[]),
+    ("Science Lantern", 12, "Bats found wintering under the railway bridge", &[]),
+];
 
 const FEEDS: &[Feed] = &[
     Feed {
@@ -52,7 +86,10 @@ const FEEDS: &[Feed] = &[
                  <p>Opponents argued the cost, estimated at 214 million, is too high for a city of this size, and \
                  asked for an independent review of the passenger forecasts. The council promised to publish the \
                  forecasts in full before the first contracts are signed.</p>\
-                 <p>Shop owners along Quay Street will be offered rent support while the street is closed to cars.                  The harbour authority, which owns the land at the Saltmarsh end, has agreed to give up a strip                  of the old rail yard for the final stop and a small depot.</p>                 <p>The first trams are expected to carry passengers in the spring of 2030.</p>",
+                 <p>Shop owners along Quay Street will be offered rent support while the street is closed to cars. \
+                 The harbour authority, which owns the land at the Saltmarsh end, has agreed to give up a strip \
+                 of the old rail yard for the final stop and a small depot.</p>\
+                 <p>The first trams are expected to carry passengers in the spring of 2030.</p>",
             ),
             Story(
                 "Old ferry terminal to become a public library",
@@ -110,6 +147,14 @@ const FEEDS: &[Feed] = &[
                  people until the end of the decade.</p>",
             ),
             Story(
+                "Saltmarsh tram approved: who pays the 214 million",
+                &["Economy", "Transport"],
+                2,
+                false,
+                "<p>The city pays 60 percent of the new tram line and the region the rest, spread over twenty \
+                 years. Port Linden's council approved the line today after a four-hour meeting.</p>",
+            ),
+            Story(
                 "Rents in Port Linden rose more slowly last year",
                 &["Economy", "Housing"],
                 5,
@@ -140,6 +185,37 @@ const FEEDS: &[Feed] = &[
                 false,
                 "<p>All 24 turbines are now connected. The farm is expected to cover the yearly use of 90,000 \
                  homes.</p>",
+            ),
+        ],
+    },
+    Feed {
+        title: "Coast Radio News",
+        host: "coastradio.example",
+        folder: "Daily",
+        stories: &[
+            Story(
+                "Council says yes to the Saltmarsh tram",
+                &["Politics", "Transport"],
+                3,
+                false,
+                "<p>Port Linden gets its first tram line. The council approved it today by 31 votes to 20. \
+                 Councillor Mira Hollis called it the end of a ten-year debate.</p>",
+            ),
+            Story(
+                "You won't believe what divers found under the old pier",
+                &["City"],
+                6,
+                false,
+                "<p>Divers checking the old pier in Port Linden found a wooden fishing boat from the 1920s, \
+                 almost whole. The harbour authority plans to raise it next summer.</p>",
+            ),
+            Story(
+                "This one simple trick keeps your windows from freezing",
+                &["Housing"],
+                14,
+                false,
+                "<p>Wipe the frame with a dry cloth and air the room for five minutes a day, says the caretaker \
+                 of a block of 90 flats.</p>",
             ),
         ],
     },
@@ -285,6 +361,97 @@ const FEEDS: &[Feed] = &[
             ),
         ],
     },
+    Feed {
+        title: "Slow Rails",
+        host: "slowrails.example",
+        folder: "Weekend",
+        stories: &[
+            Story(
+                "A day in Tampere, from the market hall to the lake saunas",
+                &[],
+                5,
+                false,
+                "<p>Start in Tampere's market hall and end the day in a public sauna by the lake.</p>",
+            ),
+            Story(
+                "Night train to Rovaniemi: what to pack",
+                &[],
+                9,
+                false,
+                "<p>The sleeper to Rovaniemi leaves in the evening. Bring slippers, a thermos and a book.</p>",
+            ),
+            Story(
+                "Turku by riverboat, one stop at a time",
+                &[],
+                16,
+                false,
+                "<p>The river through Turku is short enough to see in an afternoon and slow enough to enjoy.</p>",
+            ),
+            Story(
+                "Oulu in winter, on two wheels",
+                &[],
+                22,
+                false,
+                "<p>In Oulu the cycle paths are cleared before the roads. We rode for two days in the snow.</p>",
+            ),
+            Story(
+                "Three slow days in Tallinn's old town",
+                &[],
+                28,
+                true,
+                "<p>Tallinn rewards those who walk the same street twice. A route with many benches.</p>",
+            ),
+            Story(
+                "By rail to Bergen: the window seat to book",
+                &[],
+                35,
+                true,
+                "<p>The line to Bergen climbs over the mountains. Sit on the left, and keep the camera ready.</p>",
+            ),
+            Story(
+                "Stockholm's quiet islands out of season",
+                &[],
+                40,
+                true,
+                "<p>Outside summer the ferries from Stockholm are half empty, and the cafes have time to talk.</p>",
+            ),
+            Story(
+                "Helsinki's trams, line by line",
+                &[],
+                46,
+                true,
+                "<p>We rode every tram in Helsinki from end to end and ranked them by view.</p>",
+            ),
+            Story(
+                "Gothenburg for people who like harbours",
+                &[],
+                52,
+                true,
+                "<p>Cranes, ferries and fish: a long walk along the water in Gothenburg.</p>",
+            ),
+            Story(
+                "From Trondheim north: a week without a car",
+                &[],
+                58,
+                true,
+                "<p>Trains, buses and one boat. The plan for a week that starts in Trondheim.</p>",
+            ),
+            Story(
+                "Second time in Tampere: the towers and the trails",
+                &[],
+                64,
+                true,
+                "<p>You have seen the market hall. This time, see Tampere from above and from the woods.</p>",
+            ),
+            Story(
+                "Helsinki with children on a rainy day",
+                &[],
+                70,
+                true,
+                "<p>Four museums in Helsinki where nobody minds wet boots.</p>",
+            ),
+        ],
+    },
 ];
 
 /// Groups with their categories and the publisher terms filed under each.
@@ -306,7 +473,7 @@ const GROUPS: &[(&str, &[Member])] = &[
     ),
     ("Sport", &[("Football", &[])]),
     ("Technology", &[("AI", &["AI", "Open data"]), ("Security", &["Security"]), ("Gadgets", &["Gadgets"])]),
-    ("Life", &[("Culture", &["Culture"]), ("Food", &["Food", "Recipes"]), ("Science", &[])]),
+    ("Life", &[("Culture", &["Culture"]), ("Food", &["Food", "Recipes"]), ("Science", &[]), ("Travel", &[])]),
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -354,6 +521,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         s.ingest(feed, &entries)?;
     }
+    for (i, (feed, days, title, terms)) in OLDER.iter().enumerate() {
+        let guid = format!("older-{i}");
+        let entry = NewArticle {
+            url: Some(format!("https://archive.example/stories/{i}")),
+            guid: guid.clone(),
+            title: (*title).into(),
+            summary: Some((*title).into()),
+            content: None,
+            author: None,
+            published_at: Some(t - days * 86_400 - 1_800),
+            terms: terms.iter().map(|n| NewTerm { name: (*n).into(), scheme: String::new() }).collect(),
+        };
+        s.ingest(feed_ids[feed], &[entry])?;
+        read.push(guid);
+    }
     for guid in read {
         let id = s.conn().query_row("SELECT id FROM articles WHERE guid = ?1", [guid], |r| r.get(0))?;
         s.set_read(id, true)?;
@@ -384,6 +566,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     s.set_feed_default_category(feed_ids["Science Lantern"], Some(categories["Science"]))?;
+    s.set_feed_default_category(feed_ids["Slow Rails"], Some(categories["Travel"]))?;
     s.add_favourite(Favourite::Category(categories["Politics"]))?;
     s.set_category_detail(Detail::Simple)?;
 
@@ -408,13 +591,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         s.save_simplify_draft(&draft, Provider::Anthropic, "claude-sonnet-5-5")?;
     }
 
-    // Two labels on the first story.
-    let tram: i64 =
-        s.conn().query_row("SELECT id FROM articles WHERE guid = 'harbourherald.example-0'", [], |r| r.get(0))?;
-    for name in ["Tram line", "City council"] {
-        let label = s.create_label(name)?;
-        s.tag_article(tram, label, Origin::User, None)?;
-    }
+    research::write(&mut s)?;
 
     println!("{}", path.display());
     Ok(())

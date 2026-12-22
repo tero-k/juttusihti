@@ -59,7 +59,7 @@ small panel shows what is sent (their headlines and descriptions and your group 
 names), the estimate and the per-run limit before anything is sent. The AI gives each article one
 main category and may create new ones, filed under one of your groups (Ungrouped when none fits;
 it never creates groups, and never a category in a group that is full); the results are saved
-directly, without Review.
+directly, without asking you to check them.
 Articles it has checked are not sent again, and each press handles the next newest ones.
 
 On the Categories screen, **+ New group** and **+ New category** add them; drag a category onto
@@ -210,8 +210,8 @@ not work, the reader says why: "Couldn't find the article text on the page." (th
 what a site that refuses the visit looks like) or "The site took too long to answer." The
 teaser and **Open in browser** stay as they were.
 
-Fetched text is included in search, and in **Custom analysis** when you choose **Archived
-article text**.
+Fetched text is included in search, and in **AI analysis** when you choose **Archived
+article text** there (**Change** under **3 How?**).
 
 ### Privacy
 
@@ -278,14 +278,24 @@ contradicted or misleading claims.
 
 ![A fact check result, expanded (fictional example)](screenshots/fact-check.png)
 
-**AI setup → Fact check** sets the limit per check ($1.00 by default) and the optional Google
+**AI setup → Fact check settings** sets the limit per check ($1.00 by default) and the optional Google
 Fact Check Tools API key (free from Google Cloud), kept in the system's secret store. Each claim
 sets aside the most it could cost before it starts; if a check reaches the limit, the remaining
 claims are marked Not checked, so raise the limit to check more. On a ChatGPT plan the limit does
 not apply (a plan check costs no money) and the plan's own usage limits apply instead. Web
-searches can run slightly over the limit with OpenAI and Gemini. Any article language works;
+searches can run slightly over the limit with OpenAI, Gemini and Mistral. Any article language works;
 explanations are in English. Only the latest check per article is kept, and if credit or sign-in
 runs out the check stops without replacing an earlier result.
+
+Fact check needs the provider's web search and a model with a known price, so it is not available
+on a self-hosted server; the panel says so. If the model you picked has no known price, the check
+uses the provider's recommended Quality model instead.
+
+On Mistral, fact check uses Mistral's web search through its Conversations API. Mistral publishes
+no price for web search, so its search results (about 6,000 tokens per search) are counted at the
+model's input price and the cost shown is an estimate; the panel says so. These requests ask
+Mistral not to store the conversation (`store: false`); Mistral's zero data retention option does
+not cover the Conversations API.
 
 How the check works in detail (prompts, evidence rules, cost limits, storage and code) is in
 [fact-check.md](fact-check.md).
@@ -321,6 +331,7 @@ not pending AI suggestions); it works with or without search text, and **Clear**
 | `m` | mark read or unread |
 | `n` / `p` | next / previous page |
 | `/` or `Ctrl+F` | search |
+| `c` | show or hide the categories sidebar |
 | `Ctrl+R` | refresh all feeds |
 | `Esc` | close menus and panels |
 | `F1` | help |
@@ -329,15 +340,21 @@ not pending AI suggestions); it works with or without search text, and **Clear**
 
 Nothing is sent to an AI provider until you ask.
 
-1. Connect a provider on **AI setup** (the robot icon): sign in with ChatGPT, or add an
-   OpenAI, Anthropic (Claude) or Gemini API key. The screen explains step by step how to get a
-   key. Keys are stored in the system's secret store, never in the database. Set the default
-   provider, Fast/Quality model and per-run spending limits here too.
+1. Connect a provider on **AI setup → Sign-in and API keys** (the robot icon): sign in with
+   ChatGPT, or add an OpenAI, Anthropic (Claude), Gemini or Mistral API key. Open a service's row
+   to see its key box; **How do I get a key?** explains the steps. Keys are stored in the
+   system's secret store, never in the database. A server of your own goes on **Your own
+   servers** (see below). Set the default provider, Fast/Quality model and per-run spending
+   limits on **AI setup → Default AI and limits**, the tab the screen opens on. If the provider
+   you pick isn't connected yet, **Connect it** takes you to its row.
 2. Press **✨** above the article list. It works on what the list shows: a feed, a folder, a
    view or a search.
 3. Pick tasks (clickbait headlines, labels, related stories, people and places, summary), check the
    local estimate of articles, requests, tokens and cost, and press **Send N articles to
    &lt;provider&gt;**. That button is your consent for that run.
+
+A summary is written in the language most of the articles are in, or always in English: choose
+under **Result language** on **AI setup → Default AI and limits**.
 
 ![The AI panel](screenshots/ai-panel.png)
 
@@ -349,11 +366,11 @@ spending limits.
 a fast, cheap classifier (OpenAI's Decisions API, `gpt-6-luna`) rates how likely each headline
 is clickbait, in batches, and only those at or above the threshold (70% by default) are sent
 to the rewriting model. Ratings are cached, so a new threshold costs nothing. Turn the check off
-or change the threshold on **AI setup**. With Claude or Gemini, headlines are rewritten in one
-step without the check.
+or change the threshold on **AI setup → Default AI and limits**. With any other
+provider or your own server, headlines are rewritten in one step without the check.
 
-**Ways to pay with OpenAI.** **Pay with** on **AI setup** and in **Custom analysis** has three
-choices:
+**Ways to pay with OpenAI.** There are three, under **Pay with** on **AI setup → Default AI and
+limits** and under **3 How?** → **Change** in **AI analysis**:
 
 - **My ChatGPT plan**: everything counts against the plan, and headlines are rewritten in one
   step without the check.
@@ -366,31 +383,188 @@ ChatGPT plan is not. If your OpenAI API account runs out of credit, the run paus
 says so instead of retrying. The exception is the split choice above: the plan still pays for
 the rewrites, so the run goes on without the check and sends every headline for a rewrite. Add
 credit on
-[OpenAI's billing page](https://platform.openai.com/settings/organization/billing/), then press
-**Resume** under **Custom analysis**: finished work is kept and never paid for twice.
+[OpenAI's billing page](https://platform.openai.com/settings/organization/billing/), then open the
+run under **Earlier runs** in **AI analysis** and press **Resume with OpenAI**. Finished results
+are kept and not paid for again, and so are the finished parts of a written summary.
+
+**Mistral.** Add an API key from [console.mistral.ai](https://console.mistral.ai/api-keys). A
+Mistral Pro or Team plan includes a monthly API allowance; when it is used up, Mistral refuses
+requests (HTTP 402) and the run stops with a message saying so, until next month or until
+pay-as-you-go is enabled in the Mistral console. Costs are shown at Mistral's list price, which
+is what an API key pays after any allowance.
+
+**Your own servers.** On **AI setup → Your own servers** you can add
+any number of named servers, for example a Spark or AMD AI Max machine at home. Any server that
+offers an OpenAI-compatible API works; Ollama, llama.cpp server and vLLM are known to work. Give
+the server a name and its address (for example `http://192.168.1.50:11434`), add a key if it
+wants one, and press **Test connection**, which lists the models it found. Each server can be
+made the default with **Use as default**, and removing one that is not in use forgets it quietly.
+
+- **Plain `http` is only accepted for home addresses**: your own network (such as 192.168.x.x),
+  the computer itself, and Tailscale (100.64.x.x). For any other address the server must use
+  `https`. The address is checked again before each run.
+- **Cost.** A server at a home address costs $0. A server at a public address has an unknown
+  cost, like any model without a known price.
+- Big local models can be slow, so a request may take up to 15 minutes. Requests go one at a time
+  by default, and "Waiting for the model to load…" shows while the server loads a model.
+- The server's own key is kept in the system's secret store, one per server.
+- Changing a server's address fetches its model list again. Results from earlier runs stay with
+  the server, even those made at its old address.
+- Fact check is not available on a server, because there is no web search (see
+  [Fact check](#fact-check)).
+
+![Your own servers on AI setup](screenshots/ai-servers.png)
+
+**Choosing models.** The model pickers on **AI setup → Default AI and limits** and in **AI
+analysis** list the models the provider itself reports. The list is fetched when you open AI setup,
+or **Change** under **3 How?** in AI analysis, and kept for a day; **Refresh** fetches it again.
+With a ChatGPT plan, AI setup asks for the plan's models each time it opens, and AI analysis
+only when you press **Load my plan's models**.
+Models that do not produce text (embeddings, speech, moderation and so on) are left out, except on
+your own servers, which show everything. The list starts with the recommended models, then models
+with a known price, then those whose cost is unknown.
+Fetching a list sends your API key (or your ChatGPT sign-in) to that provider, even when nothing
+else is running; no articles are sent. AI setup asks your default provider and every server you have
+saved, AI analysis only the provider or server chosen there.
+
+**Models without a known price.** A model whose price Juttusihti does not know can still be
+used, but only with a token limit for the run, since there is no way to turn tokens into money.
+In **AI analysis** the cost limit then gives way to the token limit, which cannot be left empty, and
+you also tick **I accept running with unknown pricing** above the button.
+Its cost shows as unknown in the estimate, in the organise views and in the usage report, which
+also has a server column.
 
 ![AI setup](screenshots/ai-setup.png)
 
-## Custom analysis
+## AI analysis
 
-For a larger study, **Custom analysis** chooses a date range, feeds, folders, labels or a
-search, the model, how much of each article to send, tasks and limits. Its preview is
-computed locally; the analysis is saved and waits for your approval before anything is sent.
-Recent runs are listed there too, including ✨ runs; a paused or stopped run shows why it
-stopped and has a **Resume** button.
+**AI analysis** (the chart icon in the left rail) has AI go through many articles at once and
+pull out what you need: an overview of last month's news, every article on a topic, or the answer
+to a question of your own. You choose the dates and sources. The work is done by your AI provider,
+or by a server of your own, not by Juttusihti. For just the list you are reading, **✨** above the
+article list is enough.
 
-![Custom analysis](screenshots/analysis.png)
+The page asks three questions. Below them it shows how many articles would be sent and about what
+that costs. This is worked out on your computer, again after every change.
 
-## Review
+![AI analysis, with a question of one's own](screenshots/analysis.png)
 
-Everything AI produces starts as a suggestion. On **Review** you confirm or reject entities,
-relationships, relevance and summaries, one by one or in bulk. AI never overrides a choice you
-have made. The one exception is the ✨ on Uncategorized, which saves the categories it
-finds directly.
+**1 What do you want to get?** Tick one or more, or [ask your own question](#ask-your-own-question):
+
+| Result | What it does |
+| --- | --- |
+| **A written summary** | An overview of the main events, with the articles behind each point |
+| **Linked stories** | Joins articles about the same event, on the Timeline and Relationship map |
+| **People and places** | Finds who and what is mentioned, for the Map, the reports and searching the Relationship map |
+| **Articles on a topic** | You name a topic; AI marks which articles fit it |
+| **Label suggestions** | Suggests labels, which you can accept on **Labels** or on the article |
+| **Clearer headlines** | Rewrites clickbait headlines; the original stays visible |
+
+With a written summary or a question, **Result language** sets the language of the whole summary and
+answer: **Same as the articles**, which is the language most of the articles are in, or
+**English**. It starts from your choice on **AI setup → Default AI and limits**, and changing it here
+does not change AI setup. Clearer headlines stay in each article's own language.
+
+**2 Which articles?** Pick the last 7 or 30 days, this month or **Other dates**. All sources are
+included until you press **Change** and tick folders, feeds or labels. **Only articles containing**
+narrows the choice to articles with certain words; it works like the [search bar](#searching).
+
+**3 How?** One line shows the provider, the model, what is sent of each article and the most the
+run may cost, or its token limit when the run would reach that first or the model has no known
+price. It starts from your choices on
+**AI setup**, so you can often leave it as it is. **Change** opens the settings:
+
+- the provider, the model and, with OpenAI, the way to pay;
+- what is sent of each article: the headline, the headline and description, or the archived text;
+- limits for the run: articles, tokens and cost. A run takes up to 500 articles unless you change it;
+  if more match, the newest are used. (✨ has its own number.)
+- **Reuse earlier results**: results an article already has from the same model are not asked for
+  again. A written summary and your own question still read every chosen article.
+
+### Ask your own question
+
+Open **Ask your own question** in step 1 and type what you want to know, or click an example:
+
+- "How do Yle and Helsingin Sanomat differ in how they cover Russia?"
+- "Which companies announced layoffs, and how many?"
+
+A good question names the thing you mean, the period, and what to compare. Then choose articles
+that can answer it: to compare two papers, include both in step 2. For detailed questions, choose
+**Archived article text** in step 3. It is used for the articles whose text is on your computer.
+
+The AI answers only from the articles you chose, not from the web. Each point names its articles, so
+you can open them and check. If the articles answer the question only partly, or not at all, the
+answer says so. The answer is in the language chosen under **Result language**, whatever language you ask
+in; if the question itself asks for a language ("answer in Swedish"), you get that one. You find the
+answer in [Check AI findings](#check-ai-findings), on the **Answer** tab;
+**Read the answer** takes you there when the run is done.
+
+![The answer to a question: the arguments for and against, each with its articles](screenshots/answer.png)
+
+### What is sent, and when
+
+Articles are sent only when you press **Send N articles to &lt;provider&gt;**, or **Start** or
+**Resume** on an earlier run. That press is your consent, and there is no other step. The line by the
+button says what goes: the chosen part of each article; if you ask a question, the question and each
+article's source and date; for **Articles on a topic**, your topic; and for **Label suggestions**,
+the names of your labels. **Details** shows the whole estimate.
+
+While the run goes on you can **Pause** or **Cancel** it. When it is done, buttons take you to the
+results.
+
+### Earlier runs
+
+Your latest runs are listed at the bottom of the page, ✨ runs too. Click one to see what it sent,
+what it used and why it stopped, and to open its findings.
+
+A run that is paused, failed or was cut off by closing the app has a **Resume with
+&lt;provider&gt;** button. Finished results are kept and not paid for again, and so are the finished
+parts of a written summary and of an answer to your question. If one of the run's articles has been
+deleted since, only its part and those of articles stored before it are made again. A run you
+cancelled cannot be resumed. Requests that were on their way when the app was closed are not
+counted, so each time that happens a resumed run can go over its limits by what they cost.
+
+What a run has already used still counts towards its own limits. A run that stopped at its token or
+cost limit shows both there, in boxes you can change, and says how much it needs at least.
+**Resume with &lt;provider&gt;** works once the limits leave room, and saves them with the run. The app
+never raises a limit by itself. If the model's price is not known, a cost limit could not stop the
+run, so there is only the token box and it cannot be left empty; a run saved without a token limit
+asks for one. Some runs were sent with a cost limit, and the price is not known now. A ✨ run with a
+token limit goes on under that limit alone, and its cost limit no longer holds; the run says so. Any
+other, and a ✨ run sent with version 0.8.2 or earlier, cannot go on: send a new one instead.
+
+A run that an earlier version of the app stopped at a limit has no boxes at first: press **Resume
+with &lt;provider&gt;** once, and they show if it stops there again.
+
+## Check AI findings
+
+This screen is optional. When you run an analysis, the AI notes who and what your articles
+mention, which stories belong together, and which look like clickbait or repeats. The app uses
+these notes either way. Look here when something seems wrong.
+
+| Tab | What it holds | **Correct** | **Wrong** |
+| --- | --- | --- | --- |
+| **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin | The reading list can leave the article out with **Hide dismissed** | Takes the judgement out of the reports |
+| **On topic** | The articles that fit the topic you named, relevant ones first, then possibly relevant; only for runs that looked for **Articles on a topic** | Hides nothing from the reading list | Takes the judgement out of the reports |
+| **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles in the reports and in the relationship map's search, but not a pin on the Map |
+| **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Takes them out of the story on the timeline and separates them on the relationship map |
+| **Answer** | The AI's answer to your own question, with the articles behind each point; only for runs that have one | Nothing to decide | |
+| **Summary** | The AI's overview of the run | Nothing to decide | |
+
+![Check AI findings: linked stories, each with Correct and Wrong](screenshots/findings.png)
+
+- Click a name to see its articles and decide them one by one.
+- **Undo** at the bottom takes back your latest choice, also after **Mark all correct** or
+  **Mark all wrong**.
+- **Show checked items** lists what you have already decided, where you can change it.
+
+Labels are checked on **Labels** or on the article, categories on **Categories** and places on
+the **Map**. AI never overrides a choice you have made. The ✨ on Uncategorized saves the
+categories it finds directly.
 
 ## Reports
 
-Charts of your news: volume per source, topics, labels, entities that appear together,
+Charts of your news: volume per source, topics, labels, names that appear together,
 relevance and clickbait trends, and AI usage and cost. Choose 7, 30, 90 or 365 days and day,
 week or month buckets, and export any report as CSV.
 
@@ -398,16 +572,97 @@ week or month buckets, and export any report as CSV.
 
 ## Timeline, map and relationship map
 
-- **Timeline** shows articles per source, story threads and dated events. Drag to pan, scroll
-  to zoom.
+- **Timeline** shows how much news each category got, and when. Darker squares have more news.
+  - Rows are your groups, in the sidebar's order; click a group to open its categories. Only rows
+    with news in the period are shown. An article in several categories counts in each of them,
+    but once in its group and once in **All news**.
+  - A square is a day in **Week** and **Month**, a week in **Quarter** and a month in **Year**.
+    **‹** and **›** move one period, **Today** returns.
+  - Click a square to list its headlines beside the grid, the newest 200, and click a headline to
+    read it. **Show in reading list** opens all of the square's articles, with a chip such as
+    "Politics · 19.12."; its ✕ shows everything again. Click the square again or press Esc to
+    clear it.
+  - "part of a story, 3 articles" marks linked articles; click it to see the whole story from its
+    first mention. **Only linked stories** counts only those.
+  - The label and source lists hold only those with news in the period, with the number of
+    articles. Labels suggested by AI count too, unless you marked them wrong.
+  - Events with a known date get their own row (◆). Events without a date in the period are listed
+    beside the grid when no square is selected.
+  - Articles are placed by publication time, or by the time they were fetched when the feed gives
+    no date. Articles in a hidden category are left out, also when they are in another category
+    too, so a category can show fewer articles here than in the reading list. Articles that
+    **Hide dismissed** leaves out of the reading list still count here.
 - **Map** shows places from articles. Map tiles stay off until you turn them on, because the
   area you view is then sent to the tile server; without them a coordinate grid is shown.
-  Places named by AI have no coordinates: check the evidence and use **Place on map**.
-- **Relationship map** draws people, organisations and places and how they connect: solid
-  lines are confirmed, dashed lines are AI suggestions.
+  Places named by AI have no coordinates of their own, so Juttusihti can look them up; see
+  below. Each place is one marker, with its number of stories ("Oulu · 5"). Click a marker, or a
+  place in the list, to see its stories beside the map, newest first, with why each one is
+  there and the quote it came from. Click a title to read the story; **Not this place** drops a
+  wrong match. **Confirm all**, **Place on map** and **Clear** act on the whole place.
+  **Show in reading list** opens the stories in the reading list with a "Place: Oulu ✕" chip.
+  Only stories the AI has analysed for people and places are listed. Esc, **‹ All places** or a
+  click on empty map goes back to all places.
+- **Relationship map** shows which articles belong together. Each story is a row, the oldest
+  article first, and the last updated story is on top.
+  - The line between two cards says how they are linked and how much later the next one came. Solid
+    lines are confirmed, dashed lines are AI suggestions. A thin line only shows the time: those two
+    are not linked directly.
+  - Click a line, or **Why?**, to see the AI's reason and mark the link **Correct** or **Wrong**.
+    **Undo** takes it back.
+  - Duplicates, the same event and follow-ups build a story. The Timeline follows the same rule.
+    Looser links (related, citation, conflicting claim) join two articles that have no other story;
+    the rest are lines under the story, such as "Related: War in Ukraine · 9 articles". Click one to
+    go there.
+  - A long story folds its middle. **+ N more** or **Show all** opens it.
+  - When at least three sources tell the same news within a day, they share one card, such as
+    "5 sources". Click it to see them all.
+  - Choose the period, category or type of link, or search for a headline, a source or a name. A
+    story that matches is always shown whole.
+  - **Connections** on an article opens the page at its story.
+  - Only articles that AI analysis has linked are here, with **Linked stories** on. Articles in a
+    hidden category are left out.
 
-![Timeline](screenshots/timeline.png)
-![Map](screenshots/map.png)
+![Timeline: news by category and day, with the headlines of one square](screenshots/timeline.png)
+![Map: one marker per place, and the stories behind one of them](screenshots/map.png)
+![Relationship map: a story from its first article to the latest, with the reason for a link](screenshots/relationship-map.png)
+
+### Where map data comes from
+
+- **The AI** finds the places when you run an analysis with **People & places** on. It reads
+  the articles you chose and notes, for each place, the words that name it, whether the story
+  happened there or only mentions it, and the country when it can tell. It also rewrites the
+  names to their base form. It never gives coordinates. Articles you have not analysed are not
+  on the map. The Map says this too, behind the "?" at the top.
+- **Wikidata** (run by the Wikimedia Foundation) gives coordinates, and a built-in country
+  list made from Wikidata needs no request at all. Place lookups are off until you turn them
+  on: until then the Map shows only a notice with **Turn on place lookups**, and nothing is
+  sent. Once on, the **Look up places on Wikidata** checkbox on the Map turns them off again.
+- **OpenStreetMap** gives the map tiles, only when you turn them on.
+
+With lookups on, places without coordinates are looked up after an AI run that finished and
+included People & places, and when you press **Look up places** on the Map. Right after you
+turn lookups on, that button reads **Look up the places already found**, so places found
+earlier are placed too. The country list and places saved on this computer are tried first;
+Wikidata is asked only for the rest, one request at a time. What is sent is the place name and
+the language to search in, and in a second request the IDs of the Wikidata items that search
+found. Article text, titles and links are never sent. Pause or Cancel stops a lookup after an
+AI run.
+
+Only towns, villages and municipalities with exactly that name count, and the most populous
+one in the country the AI gave wins. When the AI gave no country, the one this name has in
+other stories is used. Failing that, the news site's own country comes first (Finland for
+yle.fi), and a town abroad is used only when it is well known. Each place shows its country
+("Ruka, Finland"). If several are close, or the population is unknown, the place is flagged
+"Several places have this name". Results are AI suggestions: confirm them, place them by
+hand, or clear them. A cleared place stays cleared, and a place you placed by hand is never
+moved.
+
+Found places are saved on this computer so the same name is not asked twice. Places not
+mentioned for 180 days are deleted, and names not found on Wikidata are tried again after 30
+days. Each place says where its coordinates came from: **Wikidata** (with a link to the
+item), **Country list (from Wikidata)**, **Placed by you**, **Not found on Wikidata**,
+**Not placed (cleared)** or **Not placed**. The map's credit strip always shows
+"Places: Wikidata".
 
 ## Settings and your data
 

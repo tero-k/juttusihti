@@ -7,6 +7,11 @@
 //!   JUTTUSIHTI_LIVE_OPENAI_KEY=...    cargo test -p juttusihti-ai --test live -- --ignored openai
 //!   JUTTUSIHTI_LIVE_GEMINI_KEY=...    cargo test -p juttusihti-ai --test live -- --ignored gemini
 //! Optional JUTTUSIHTI_LIVE_MODEL overrides the model.
+//!
+//! Mistral and self-hosted servers also list their models first:
+//!   MISTRAL_API_KEY=...               cargo test -p juttusihti-ai --test live -- --ignored mistral_live
+//!   JUTTUSIHTI_SERVER_URL=http://192.168.1.50:11434 cargo test -p juttusihti-ai --test live -- --ignored server_live
+//! A server may also set JUTTUSIHTI_SERVER_KEY and JUTTUSIHTI_SERVER_MODEL (default: its first model).
 
 use std::collections::BTreeSet;
 
@@ -74,4 +79,51 @@ async fn openai() {
 #[ignore = "calls the real Gemini API; needs JUTTUSIHTI_LIVE_GEMINI_KEY"]
 async fn gemini() {
     live(Provider::Gemini, "JUTTUSIHTI_LIVE_GEMINI_KEY", "gemini-3.8-flash").await;
+}
+
+/// List the models, then run one tiny extraction on `model` (or the first listed).
+async fn list_and_complete(client: Client, model: Option<String>) {
+    let models = client.list_models().await.expect("model list");
+    eprintln!("{} models listed", models.len());
+    assert!(!models.is_empty(), "the model list is empty");
+    let model = model.unwrap_or_else(|| models[0].id.clone());
+    let tasks: BTreeSet<Task> = [Task::Labels].into_iter().collect();
+    let rec = record();
+    let req = extraction_request(&model, &tasks, &[&rec], &[], None, 1_024);
+    let reply = client.complete(&req).await.expect("completion");
+    eprintln!("{model}: usage {:?}", reply.usage);
+    match reply.outcome {
+        Outcome::Json(v) => {
+            let items = validate_extraction(&v, &[&rec], &tasks).expect("valid output");
+            assert_eq!(items.len(), 1);
+        }
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "calls the real Mistral API; needs MISTRAL_API_KEY"]
+async fn mistral_live() {
+    let Ok(key) = std::env::var("MISTRAL_API_KEY") else {
+        eprintln!("MISTRAL_API_KEY not set; skipping");
+        return;
+    };
+    let model = std::env::var("JUTTUSIHTI_LIVE_MODEL").unwrap_or_else(|_| "mistral-small-2603".into());
+    let client = Client::new(Endpoint::official(Provider::Mistral, key), RetryPolicy::default()).unwrap();
+    list_and_complete(client, Some(model)).await;
+}
+
+#[tokio::test]
+#[ignore = "calls your own OpenAI-compatible server; needs JUTTUSIHTI_SERVER_URL"]
+async fn server_live() {
+    let Ok(url) = std::env::var("JUTTUSIHTI_SERVER_URL") else {
+        eprintln!("JUTTUSIHTI_SERVER_URL not set; skipping");
+        return;
+    };
+    let key = std::env::var("JUTTUSIHTI_SERVER_KEY").ok().filter(|k| !k.is_empty());
+    let model = std::env::var("JUTTUSIHTI_SERVER_MODEL").ok().filter(|m| !m.is_empty());
+    let url = juttusihti_ai::server_address::normalize(&url).expect("valid server address");
+    let reach = juttusihti_ai::server_address::check(&url).await.expect("address allowed");
+    let client = Client::new(Endpoint::server(url, key, reach.home), RetryPolicy::default()).unwrap();
+    list_and_complete(client, model).await;
 }

@@ -485,6 +485,9 @@ pub struct SearchQuery {
     /// Only articles with no mapped or unsorted publisher terms (none, or only ignored ones).
     #[serde(default)]
     pub without_terms: bool,
+    /// Only these articles, when not empty. A passing filter: saved searches leave it out.
+    #[serde(skip)]
+    pub article_ids: Vec<i64>,
     pub entity_ids: Vec<i64>,
     pub event_ids: Vec<i64>,
     /// Also match AI suggestions that the user has not yet confirmed.
@@ -523,7 +526,7 @@ pub struct SearchResults {
 /// publisher terms; with none mapped, its feed's default category; with
 /// neither, its AI category. `target` is a condition on a category id (`= ?`,
 /// `IN (...)`, `IS NOT NULL`); it appears [`MEMBERSHIP_TARGETS`] times, so a
-/// parameter is bound that many times.
+/// parameter is bound that many times. It is true or false, never NULL, so `NOT` works on it.
 pub(crate) fn category_membership(target: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM article_categories ac WHERE ac.article_id = a.id AND ac.user_category_id {target})
@@ -532,7 +535,7 @@ pub(crate) fn category_membership(target: &str) -> String {
                           WHERE t.article_id = a.id AND ft.category_id {target})
                   OR (NOT EXISTS (SELECT 1 FROM article_terms t JOIN feed_terms ft ON ft.id = t.term_id
                                   WHERE t.article_id = a.id AND ft.category_id IS NOT NULL)
-                      AND (f.default_category_id {target}
+                      AND ((f.default_category_id IS NOT NULL AND f.default_category_id {target})
                            OR (f.default_category_id IS NULL
                                AND EXISTS (SELECT 1 FROM article_categories ac
                                            WHERE ac.article_id = a.id AND ac.ai_category_id {target}))))))"
@@ -579,6 +582,11 @@ pub(crate) fn build_where(q: &SearchQuery) -> Result<(String, Vec<Value>, Option
     };
     in_list(&mut sql, &mut params, "a.feed_id", &q.feed_ids);
     in_list(&mut sql, &mut params, "f.folder_id", &q.folder_ids);
+    if !q.article_ids.is_empty() {
+        // Written into the SQL, not bound: a long list would pass SQLite's parameter limit.
+        let ids: Vec<String> = q.article_ids.iter().map(i64::to_string).collect();
+        sql.push_str(&format!(" AND a.id IN ({})", ids.join(",")));
+    }
     if let Some(feed) = q.category_feed_id {
         sql.push_str(" AND a.feed_id = ?");
         params.push(Value::Integer(feed));

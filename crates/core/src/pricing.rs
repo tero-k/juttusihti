@@ -20,17 +20,28 @@ pub enum Provider {
     Anthropic,
     Openai,
     Gemini,
+    Mistral,
+    /// A self-hosted or home-server endpoint speaking the OpenAI Chat Completions API.
+    OpenaiCompatible,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 3] = [Provider::Anthropic, Provider::Openai, Provider::Gemini];
+    pub const ALL: [Provider; 5] =
+        [Provider::Anthropic, Provider::Openai, Provider::Gemini, Provider::Mistral, Provider::OpenaiCompatible];
 
     pub fn label(self) -> &'static str {
         match self {
             Provider::Anthropic => "Anthropic Claude",
             Provider::Openai => "OpenAI",
             Provider::Gemini => "Google Gemini",
+            Provider::Mistral => "Mistral AI",
+            Provider::OpenaiCompatible => "OpenAI-compatible server",
         }
+    }
+
+    /// Whether the provider's API offers web search to this app.
+    pub fn supports_web_search(self) -> bool {
+        self != Provider::OpenaiCompatible
     }
 }
 
@@ -51,6 +62,8 @@ pub enum Billing {
     /// Usage counts against the plan's allowance; there is no per-token
     /// API charge.
     ChatGptPlan,
+    /// A model on the user's own server (OpenAI-compatible only): no charge.
+    OwnServer,
 }
 
 impl Billing {
@@ -58,6 +71,7 @@ impl Billing {
         match self {
             Billing::ApiKey => "API key",
             Billing::ChatGptPlan => "ChatGPT plan",
+            Billing::OwnServer => "your server",
         }
     }
 }
@@ -123,6 +137,26 @@ impl Price {
             reasoning: true,
             web_search_per_1k: zero,
             source: "charged to your ChatGPT plan, no API cost".into(),
+            verified_on: None,
+            manual: false,
+        }
+    }
+
+    /// Requests to the user's own server cost nothing: a known zero.
+    pub fn own_server(model: &str) -> Self {
+        let zero = Some(0);
+        Price {
+            provider: Provider::OpenaiCompatible,
+            model: model.to_string(),
+            currency: "USD".into(),
+            valid_from: None,
+            valid_until: None,
+            rates: Rates { input: zero, cached_input: zero, cache_write: zero, output: zero },
+            long_context: None,
+            batch_permille: None,
+            reasoning: true,
+            web_search_per_1k: None,
+            source: "your own server, no API cost".into(),
             verified_on: None,
             manual: false,
         }
@@ -197,7 +231,8 @@ impl Price {
         // Gemini implicit caching); Anthropic entries always list it.
         let write_rate = r.cache_write.or(if self.provider == Provider::Anthropic { None } else { r.input });
         let base = charge(usage.input, r.input)?
-            + charge(usage.cached_input, r.cached_input)?
+            // No separate cached price listed (Mistral Small 4): charge cached tokens as input, an upper bound.
+            + charge(usage.cached_input, r.cached_input.or(r.input))?
             + charge(usage.cache_write, write_rate)?
             + charge(usage.output, r.output)?;
         if batch {
@@ -334,8 +369,17 @@ impl Catalog {
         match billing {
             Billing::ChatGptPlan if provider == Provider::Openai => Some(Price::chatgpt_plan(model)),
             Billing::ChatGptPlan => None,
+            Billing::OwnServer if provider == Provider::OpenaiCompatible => Some(Price::own_server(model)),
+            Billing::OwnServer => None,
             Billing::ApiKey => self.lookup(provider, model, day).cloned(),
         }
+    }
+
+    /// Whether a run with `billing` has a cost that can be worked out; a plan or a server at home
+    /// costs a known nothing.
+    pub fn knows_cost(&self, provider: Provider, model: &str, billing: Billing, day: Date) -> bool {
+        let sample = Usage { input: 1, output: 1, ..Default::default() };
+        self.price_for(provider, model, billing, day).and_then(|p| p.cost(&sample, false)).is_some()
     }
 
     pub fn models(&self, provider: Provider) -> Vec<String> {
@@ -399,10 +443,31 @@ mod tests {
     #[test]
     fn dated_prices_switch_on_their_date() {
         let c = Catalog::builtin();
-        let before = c.lookup(Provider::Gemini, "gemini-4-argon", day("2026-11-30")).unwrap();
-        let after = c.lookup(Provider::Gemini, "gemini-4-argon", day("2026-12-01")).unwrap();
-        assert_eq!(before.rates.input, Some(2_000_000));
-        assert_eq!(after.rates.input, Some(4_000_000));
+        let before = c.lookup(Provider::Gemini, "gemini-3.8-flash", day("2026-12-31")).unwrap();
+        let after = c.lookup(Provider::Gemini, "gemini-3.8-flash", day("2027-01-01")).unwrap();
+        assert_eq!(before.rates.input, Some(750_000));
+        assert_eq!(after.rates.input, Some(1_500_000));
+    }
+
+    #[test]
+    fn mistral_searches_are_offered_at_no_per_call_price() {
+        assert!(Provider::Mistral.supports_web_search());
+        assert!(!Provider::OpenaiCompatible.supports_web_search());
+        let c = Catalog::builtin();
+        for model in ["mistral-small-2603", "mistral-large-4-0"] {
+            let p = c.lookup(Provider::Mistral, model, day("2026-12-19")).unwrap();
+            assert_eq!(p.search_cost(3), Some(0), "{model}");
+        }
+    }
+
+    #[test]
+    fn cached_input_without_its_own_price_costs_the_input_price() {
+        // Mistral Small 4 lists no cached-input price, yet Mistral reports cached tokens.
+        let c = Catalog::builtin();
+        let small = c.lookup(Provider::Mistral, "mistral-small-2603", day("2026-12-19")).unwrap();
+        assert_eq!(small.rates.cached_input, None);
+        let u = Usage { input: 1_000_000, cached_input: 1_000_000, output: 1_000_000, ..Default::default() };
+        assert_eq!(small.cost(&u, false), Some(150_000 + 150_000 + 600_000));
     }
 
     #[test]
@@ -425,6 +490,25 @@ mod tests {
             c.lookup(Provider::Anthropic, "claude-opus-5-5", day("2026-10-25")).unwrap().rates.input,
             Some(1_000_000)
         );
+    }
+
+    #[test]
+    fn new_providers_round_trip_and_old_values_load() {
+        assert_eq!(serde_json::to_string(&Provider::OpenaiCompatible).unwrap(), "\"openai_compatible\"");
+        assert_eq!(serde_json::to_string(&Provider::Mistral).unwrap(), "\"mistral\"");
+        assert_eq!(serde_json::to_string(&Billing::OwnServer).unwrap(), "\"own_server\"");
+        assert_eq!(serde_json::from_str::<Provider>("\"gemini\"").unwrap(), Provider::Gemini);
+    }
+
+    #[test]
+    fn own_server_is_known_zero_and_public_server_unknown() {
+        let c = Catalog::builtin();
+        let day = "2026-12-19".parse().unwrap();
+        let p = c.price_for(Provider::OpenaiCompatible, "llama3", Billing::OwnServer, day).unwrap();
+        assert_eq!(p.rates.input, Some(0));
+        assert!(c.price_for(Provider::OpenaiCompatible, "llama3", Billing::ApiKey, day).is_none());
+        assert!(c.price_for(Provider::Mistral, "no-such-model", Billing::ApiKey, day).is_none());
+        assert!(c.price_for(Provider::Mistral, "mistral-large-4-0", Billing::OwnServer, day).is_none());
     }
 
     #[test]
@@ -461,7 +545,10 @@ mod tests {
     fn catalog_web_search_prices_are_positive_or_absent() {
         let c = Catalog::builtin();
         for p in &c.entries {
-            if let Some(v) = p.web_search_per_1k {
+            // Mistral bills its search results as tokens, with no per-call price.
+            if let Some(v) = p.web_search_per_1k
+                && p.provider != Provider::Mistral
+            {
                 assert!(v > 0, "{}", p.model);
             }
         }

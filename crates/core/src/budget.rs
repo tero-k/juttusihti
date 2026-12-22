@@ -17,7 +17,29 @@ pub struct Limits {
     pub max_calls: Option<u32>,
     /// The user accepted running with unknown pricing. Without this, calls
     /// whose cost cannot be computed are refused whenever a cost limit is set.
+    /// They always need a token limit: see [`Limits::allow_unpriced`].
     pub allow_unknown_cost: bool,
+}
+
+impl Limits {
+    /// Whether requests of unknown cost may be sent. Only a token limit can stop those, and a cost
+    /// limit, which could not, must have been given up. The guard asks this for every request.
+    pub fn allow_unpriced(&self) -> bool {
+        self.max_tokens.is_some() && (self.max_cost.is_none() || self.allow_unknown_cost)
+    }
+
+    /// Whether a request still fits when `used` is spent, by the same rule that stops a run.
+    pub fn leave_room(&self, used: &Totals, next: WorstCase) -> bool {
+        Guard::new(*self, used.clone()).reserve(next.tokens, next.cost).is_ok()
+    }
+}
+
+/// The most a request can use: its prompt and the longest reply it allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorstCase {
+    pub tokens: u64,
+    /// `None` if unpriced.
+    pub cost: Option<Micros>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -28,7 +50,7 @@ pub enum Refusal {
     Cost { needed: Micros, remaining: Micros },
     #[error("call limit reached")]
     Calls,
-    #[error("cost of this call is unknown and unknown pricing was not accepted")]
+    #[error("no price is known for the model, and the limits do not allow that")]
     UnknownCost,
     #[error("budget is paused")]
     Paused,
@@ -110,17 +132,15 @@ impl Guard {
                 return Err(Refusal::Tokens { needed: worst_tokens, remaining });
             }
         }
-        if let Some(max) = self.limits.max_cost {
-            match worst_cost {
-                None if !self.limits.allow_unknown_cost => return Err(Refusal::UnknownCost),
-                None => {}
-                Some(c) => {
-                    let remaining = max.saturating_sub(self.spent.cost + self.reserved_cost);
-                    if c > remaining {
-                        return Err(Refusal::Cost { needed: c, remaining });
-                    }
+        match (self.limits.max_cost, worst_cost) {
+            (_, None) if !self.limits.allow_unpriced() => return Err(Refusal::UnknownCost),
+            (Some(max), Some(c)) => {
+                let remaining = max.saturating_sub(self.spent.cost + self.reserved_cost);
+                if c > remaining {
+                    return Err(Refusal::Cost { needed: c, remaining });
                 }
             }
+            _ => {}
         }
         self.reserved_tokens += worst_tokens;
         self.reserved_cost += worst_cost.unwrap_or(0);
@@ -188,6 +208,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unpriced_run_needs_a_token_limit() {
+        for max_cost in [None, Some(500)] {
+            let l = Limits { max_tokens: None, max_cost, max_calls: None, allow_unknown_cost: true };
+            assert_eq!(Guard::new(l, Totals::default()).reserve(10, None), Err(Refusal::UnknownCost), "{max_cost:?}");
+            assert!(Guard::new(l, Totals::default()).reserve(10, Some(0)).is_ok(), "a known price of nothing");
+        }
+    }
+
+    #[test]
+    fn unpriced_run_stops_at_token_limit() {
+        let mut g = Guard::new(Limits { allow_unknown_cost: true, ..limits(1000, 500) }, Totals::default());
+        let r = g.reserve(600, None).unwrap();
+        assert!(matches!(g.reserve(600, None), Err(Refusal::Tokens { remaining: 400, .. })));
+        g.settle(r, Some((600, None)));
+        assert!(matches!(g.reserve(600, None), Err(Refusal::Tokens { remaining: 400, .. })));
+    }
+
+    #[test]
     fn unknown_actual_usage_charges_worst_case() {
         let mut g = Guard::new(limits(1000, 1000), Totals::default());
         let r = g.reserve(300, Some(200)).unwrap();
@@ -196,6 +234,16 @@ mod tests {
         let r = g.reserve(100, Some(100)).unwrap();
         g.release(r);
         assert_eq!(g.spent().calls, 1);
+    }
+
+    #[test]
+    fn room_is_what_the_guard_allows() {
+        let used = Totals { tokens: 900, cost: 400, cost_unknown: false, calls: 2 };
+        let next = WorstCase { tokens: 100, cost: Some(100) };
+        assert!(limits(1_000, 500).leave_room(&used, next));
+        assert!(!limits(999, 500).leave_room(&used, next));
+        assert!(!limits(1_000, 499).leave_room(&used, next));
+        assert!(Limits::default().leave_room(&used, next), "no limits");
     }
 
     #[test]

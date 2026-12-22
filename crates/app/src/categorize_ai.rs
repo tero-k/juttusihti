@@ -7,24 +7,26 @@
 use iced::widget::{column, row, text};
 use iced::{Center, Element, Fill};
 use juttusihti_ai::categorize_articles::{self, MAX_ARTICLES};
-use juttusihti_ai::{Client, RetryPolicy};
 use juttusihti_core::ai_defaults::AiDefaults;
 use juttusihti_core::budget::Limits;
 use juttusihti_core::categories::{ApplyStats, ArticleForCategorizing, Vocabulary};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage};
+use juttusihti_core::servers::ServerId;
 use juttusihti_core::store::ListFilter;
 
+use crate::ai_run::{cost_text, thousands};
 use crate::category_sidebar::Msg;
 use crate::db::Db;
-use crate::organise_compare::{limit_line, over_limit, run_limits};
-use crate::research::{cost_text, thousands};
+use crate::organise_compare::{limit_line, over_limit, run_limits, unknown_note};
 use crate::style::{self, SIZE_SMALL, SPACE};
-use crate::{ai_setup, research};
+use crate::{ai_run, ai_setup};
 
 /// What a run would send and cost, worked out when the panel opens.
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub provider: Provider,
+    /// The self-hosted server, when the provider is one.
+    pub server: Option<ServerId>,
     pub billing: Billing,
     pub model: String,
     /// Exactly the articles that are sent.
@@ -54,8 +56,9 @@ impl Plan {
         let worst = Usage { input: worst_in, output: worst_out, ..Default::default() };
         Self {
             provider: d.provider,
+            server: d.server,
             billing: d.billing(),
-            model: d.model(),
+            model: d.model().unwrap_or_default(),
             tokens: worst.total(),
             cost: price.as_ref().and_then(|p| p.cost(&worst, false)),
             price,
@@ -94,7 +97,7 @@ impl Plan {
     }
 
     pub fn limit_line(&self) -> String {
-        limit_line(self.billing, &self.limits)
+        limit_line(self.billing, self.cost, &self.limits)
     }
 }
 
@@ -116,24 +119,25 @@ pub async fn plan(db: Db, catalog: Catalog, filter: ListFilter) -> Result<Box<Pl
     let mut d = ai_setup::defaults(&db).await?;
     // The clickbait check plays no part here, so its key is not needed.
     d.clickbait.enabled = false;
-    let ready = ai_setup::readiness(&d).await;
+    let ready = ai_setup::readiness(&db, &d).await;
     let (articles, eligible, vocabulary) = db
         .call(move |s| -> juttusihti_core::Result<_> {
             let (articles, eligible) = s.articles_to_categorize(filter, MAX_ARTICLES)?;
             Ok((articles, eligible, s.category_vocabulary()?))
         })
         .await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
+    let price =
+        catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(Plan::build(&d, articles, eligible, vocabulary, price, ready)))
 }
 
 /// Sends the consented request, saves what came back and returns the summary line.
 pub async fn run(db: Db, plan: Plan) -> Result<String, String> {
-    let endpoint = research::endpoint(plan.provider, plan.billing).await?;
-    let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| e.to_string())?;
+    let model = ai_run::model_to_send(&plan.model)?;
+    let client = ai_run::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
     let result = categorize_articles::categorize(
         &client,
-        &plan.model,
+        &model,
         &plan.articles,
         &plan.vocabulary,
         plan.price.as_ref(),
@@ -155,9 +159,9 @@ pub async fn run(db: Db, plan: Plan) -> Result<String, String> {
             let done = sent.len();
             let found = e.found;
             let stats = db.call(move |s| s.apply_article_categories(&found, &sent)).await?;
-            Err(format!("{} The rest failed: {}", summary(stats, done, 0), e.error))
+            Err(format!("{} The rest failed: {}", summary(stats, done, 0), client.describe_error(&model, &e.error)))
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(client.describe_error(&model, &e.error)),
     }
 }
 
@@ -202,6 +206,9 @@ pub fn view(panel: &Panel) -> Element<'_, Msg> {
                 style::note(p.limit_line()),
             ]
             .spacing(SPACE[1]);
+            if let Some(note) = unknown_note(p.billing, p.cost, &p.model, &p.limits) {
+                col = col.push(small(note));
+            }
             let blocker = p.blocker();
             if let Some(why) = &blocker {
                 col = col.push(text(why.clone()).size(SIZE_SMALL).style(style::danger));
@@ -239,10 +246,29 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_carries_the_chosen_server() {
+        let d = AiDefaults {
+            provider: Provider::OpenaiCompatible,
+            server: Some(4),
+            model: Some("m".into()),
+            ..Default::default()
+        };
+        let p = Plan::build(&d, Vec::new(), 0, Vocabulary::default(), None, Ok(()));
+        assert_eq!((p.provider, p.server, p.model.as_str()), (Provider::OpenaiCompatible, Some(4), "m"));
+    }
+
+    #[test]
     fn the_plan_is_bounded_and_mirrors_the_limits() {
         let d = AiDefaults { billing: Billing::ChatGptPlan, max_tokens: Some(10), ..Default::default() };
         let one = vec![ArticleForCategorizing { id: 1, title: "T".into(), text: "D".into() }];
-        let p = Plan::build(&d, one, 7, Vocabulary::default(), Some(Price::chatgpt_plan(&d.model())), Ok(()));
+        let p = Plan::build(
+            &d,
+            one,
+            7,
+            Vocabulary::default(),
+            Some(Price::chatgpt_plan(&d.model().unwrap_or_default())),
+            Ok(()),
+        );
         assert_eq!(p.heading(), "Find categories for the next article");
         assert!(p.blocker().unwrap().contains("more than the per-run limit"));
         let p = Plan { limits: Limits { max_tokens: None, ..p.limits }, ..p };

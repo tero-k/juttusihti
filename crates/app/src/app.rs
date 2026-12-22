@@ -99,7 +99,7 @@ pub enum Screen {
     Labels,
     Organise,
     Review,
-    Graph,
+    Stories,
     Timeline,
     Map,
     Providers,
@@ -326,10 +326,20 @@ async fn load_preview(db: Db, data_dir: PathBuf, id: ArticleId, mark_read: bool)
 /// The article picture strip across the top of the reading pane.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HeroLayout {
-    /// Height of the strip, which the picture fills edge to edge.
+    /// Height of the strip, which the fade covers and the picture fills to
+    /// [`HeroLayout::picture_height`].
     strip: f32,
     /// The part of the picture (in its pixels) that shows; `None` for all of it.
     crop: Option<iced::Rectangle<u32>>,
+}
+
+impl HeroLayout {
+    /// The picture stops a pixel above the bottom of its fade. The strip's height
+    /// is rarely a whole number of pixels, and the renderer then fades the last
+    /// row only partly, while the picture fills it: a bright line under the buttons.
+    fn picture_height(&self) -> f32 {
+        self.strip - 1.0
+    }
 }
 
 /// Lays out the article picture for the pane's size. The strip is the
@@ -442,6 +452,8 @@ pub enum Message {
     /// Removes one search term chip and searches with the rest.
     RemoveSearchTerm(usize),
     ClearSearch,
+    /// Removes the chip of a map place or timeline square.
+    ClearFixedList,
     FocusSearch,
     /// Shows only articles with this confirmed label, or any label.
     FilterLabel(LabelChoice),
@@ -478,7 +490,7 @@ pub enum Message {
     Labels(crate::labels::Msg),
     Organise(crate::organise::Msg),
     Review(crate::review::Msg),
-    Graph(crate::graph_view::Msg),
+    Stories(crate::story_view::Msg),
     Timeline(crate::timeline_view::Msg),
     Map(crate::map_view::Msg),
     MapArticle,
@@ -493,6 +505,7 @@ pub enum Message {
     OpenQuick,
     Settings(crate::settings::Msg),
     RetentionApplied(Result<usize, String>),
+    PlacesPruned(Result<usize, String>),
     LabelInput(String),
     AddLabel,
     RemoveLabel(juttusihti_core::LabelId),
@@ -531,6 +544,36 @@ pub enum Message {
     OpenLink(&'static str),
 }
 
+/// Where a fixed list came from.
+enum ListName {
+    /// A place on the map.
+    Place(String),
+    /// A square of the timeline: "Politics · 19.12."
+    Square(String),
+}
+
+/// A set of articles the reading list is narrowed to.
+struct FixedList {
+    name: ListName,
+    ids: Vec<ArticleId>,
+}
+
+impl FixedList {
+    fn chip(&self) -> String {
+        match &self.name {
+            ListName::Place(name) => format!("Place: {name}"),
+            ListName::Square(name) => name.clone(),
+        }
+    }
+
+    fn scope(&self) -> String {
+        match &self.name {
+            ListName::Place(name) => format!("at “{name}”"),
+            ListName::Square(name) => format!("from “{name}”"),
+        }
+    }
+}
+
 pub struct App {
     db: Db,
     /// Where the database, tiles and full article pictures live.
@@ -550,6 +593,8 @@ pub struct App {
     search_terms: Vec<String>,
     /// The label the list is filtered by.
     label_filter: Option<LabelId>,
+    /// A map place's or timeline square's articles, which the list is narrowed to.
+    fixed_list: Option<FixedList>,
     /// The group or category the list is narrowed to (the categories sidebar).
     category: Selection,
     categories: category_sidebar::State,
@@ -565,7 +610,7 @@ pub struct App {
     status: Option<String>,
     /// Whether the status line reports an error (drawn in the danger colour).
     status_error: bool,
-    /// Session of an AI run whose result line is the status, for its "Review" button.
+    /// Session of an AI run whose result line is the status, for its "Check AI findings" button.
     status_review: Option<i64>,
     label_input: String,
     feed_edit: Option<FeedEdit>,
@@ -581,7 +626,7 @@ pub struct App {
     labels: crate::labels::State,
     organise: crate::organise::State,
     review: crate::review::State,
-    graph: crate::graph_view::State,
+    stories: crate::story_view::State,
     timeline: crate::timeline_view::State,
     map: crate::map_view::State,
     hide_dismissed: bool,
@@ -609,7 +654,7 @@ impl App {
             organise: crate::organise::State::new(db.clone()),
             categories: category_sidebar::State::new(db.clone()),
             review: crate::review::State::new(db.clone()),
-            graph: crate::graph_view::State::new(db.clone()),
+            stories: crate::story_view::State::new(db.clone()),
             timeline: crate::timeline_view::State::new(db.clone()),
             map: crate::map_view::State::new(
                 db.clone(),
@@ -634,6 +679,7 @@ impl App {
             search: String::new(),
             search_terms: Vec::new(),
             label_filter: None,
+            fixed_list: None,
             category: Selection::All,
             page: Page::first(PAGE_SIZE),
             list_generation: 0,
@@ -803,6 +849,9 @@ impl App {
         if let Some(name) = self.label_filter_name() {
             scope = format!("{scope} labelled “{name}”");
         }
+        if let Some(list) = &self.fixed_list {
+            scope = format!("{scope} {}", list.scope());
+        }
         let search = self.active_search();
         if search.is_empty() { scope } else { format!("{scope} matching “{search}”") }
     }
@@ -817,9 +866,12 @@ impl App {
         self.sidebar.labels.iter().find(|l| l.id == id).map(|l| l.name.as_str())
     }
 
-    /// Whether search text, a label or a category narrows the list.
+    /// Whether search text, a label, a map place, a timeline square or a category narrows the list.
     fn is_filtered(&self) -> bool {
-        !self.search_terms.is_empty() || self.label_filter.is_some() || self.category != Selection::All
+        !self.search_terms.is_empty()
+            || self.label_filter.is_some()
+            || self.fixed_list.is_some()
+            || self.category != Selection::All
     }
 
     /// Replaces the status bar line.
@@ -857,9 +909,11 @@ impl App {
                 Selection::Feed(f) => Some(f),
                 _ => None,
             },
-            hide_dismissed: self.hide_dismissed,
+            // A map place or timeline square lists every story its panel does.
+            article_ids: self.fixed_list.as_ref().map(|l| l.ids.clone()).unwrap_or_default(),
+            hide_dismissed: self.hide_dismissed && self.fixed_list.is_none(),
             // A hidden category's articles show only when that category is viewed.
-            hide_hidden_categories: !matches!(self.category, Selection::Category(_)),
+            hide_hidden_categories: !matches!(self.category, Selection::Category(_)) && self.fixed_list.is_none(),
             ..Default::default()
         }
     }
@@ -985,6 +1039,20 @@ impl App {
         Task::batch([self.load_list(), self.load_categories()])
     }
 
+    /// Narrows the reading list to these articles, read or not, and nothing else.
+    fn show_fixed_list(&mut self, list: FixedList) -> Task<Message> {
+        self.close_overlays();
+        self.search.clear();
+        self.search_terms.clear();
+        self.label_filter = None;
+        self.category = Selection::All;
+        self.unread_only = false;
+        self.place = Place::News;
+        self.scope = Scope::All;
+        self.fixed_list = Some(list);
+        self.show_list().chain(list_to_top())
+    }
+
     /// Handles the categories sidebar and what it asks of the app.
     fn on_categories(&mut self, msg: category_sidebar::Msg) -> Task<Message> {
         let (task, event) = self.categories.update(msg);
@@ -993,6 +1061,7 @@ impl App {
             None => Task::none(),
             Some(category_sidebar::Event::Select(s)) => {
                 self.category = s;
+                self.fixed_list = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.screen = Screen::Reader;
                 self.load_list().chain(list_to_top())
@@ -1041,6 +1110,7 @@ impl App {
                 self.close_feeds_menu();
                 self.place = Place::News;
                 self.scope = scope;
+                self.fixed_list = None;
                 self.show_list().chain(list_to_top())
             }
             Message::SetUnreadOnly(unread) => {
@@ -1205,11 +1275,18 @@ impl App {
                 self.search.clear();
                 self.search_terms.clear();
                 self.label_filter = None;
+                self.fixed_list = None;
+                self.page = Page::first(PAGE_SIZE);
+                self.load_list()
+            }
+            Message::ClearFixedList => {
+                self.fixed_list = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.load_list()
             }
             Message::FilterLabel(LabelChoice(id, _)) => {
                 self.label_filter = id;
+                self.fixed_list = None;
                 self.page = Page::first(PAGE_SIZE);
                 self.screen = Screen::Reader;
                 self.load_list()
@@ -1351,7 +1428,11 @@ impl App {
                     self.show_error(format!("{name}: {e}"));
                 }
                 if self.refreshing == 0 {
-                    return Task::batch([self.load_sidebar(), self.load_list()]);
+                    let timeline = match self.screen {
+                        Screen::Timeline => self.timeline.load().map(Message::Timeline),
+                        _ => Task::none(),
+                    };
+                    return Task::batch([self.load_sidebar(), self.load_list(), timeline]);
                 }
                 Task::none()
             }
@@ -1423,20 +1504,26 @@ impl App {
                     Screen::Labels => self.labels.load().map(Message::Labels),
                     Screen::Organise => self.organise.load().map(Message::Organise),
                     Screen::Review => self.review.load().map(Message::Review),
-                    Screen::Graph => self.graph.load().map(Message::Graph),
-                    Screen::Timeline => self.timeline.load().map(Message::Timeline),
+                    Screen::Stories => self.stories.load().map(Message::Stories),
+                    Screen::Timeline => self.timeline.show().map(Message::Timeline),
                     Screen::Map => self.map.load().map(Message::Map),
-                    Screen::Providers => self.providers.load().map(Message::Providers),
+                    Screen::Providers => self.providers.open().map(Message::Providers),
                     Screen::Settings => self.settings.load().map(Message::Settings),
                     Screen::Reader | Screen::Help => Task::none(),
                 }
             }
             Message::Reports(msg) => self.reports.update(msg).map(Message::Reports),
-            Message::Research(crate::research::Msg::ReviewSession(id)) => {
+            Message::Research(crate::research::Msg::OpenFindings(id, tab)) => {
                 self.screen = Screen::Review;
-                self.review.open(id).map(Message::Review)
+                self.review.open(id, tab).map(Message::Review)
             }
-            Message::Research(msg) => self.research.update(msg).map(Message::Research),
+            Message::Research(crate::research::Msg::OpenScreen(screen)) => self.update(Message::ShowScreen(screen)),
+            Message::Research(msg) => {
+                // A finished run may have rewritten headlines and added labels and categories.
+                let finished = matches!(msg, crate::research::Msg::Run(crate::ai_run::RunEvent::Finished(_)));
+                let task = self.research.update(msg).map(Message::Research);
+                if finished { Task::batch([task, self.load_list(), self.load_categories()]) } else { task }
+            }
             Message::Labels(msg) => {
                 // Creates, renames, merges and deletes change the label filter's choices.
                 let changed = matches!(msg, crate::labels::Msg::Done(_));
@@ -1453,21 +1540,38 @@ impl App {
                 self.screen = Screen::Reader;
                 self.update(Message::Open(id))
             }
+            Message::Review(crate::review::Msg::OpenScreen(screen)) => self.update(Message::ShowScreen(screen)),
             Message::Review(msg) => self.review.update(msg).map(Message::Review),
-            Message::Graph(crate::graph_view::Msg::OpenArticle(id))
+            Message::Stories(crate::story_view::Msg::OpenArticle(id))
             | Message::Timeline(crate::timeline_view::Msg::OpenArticle(id))
             | Message::Map(crate::map_view::Msg::OpenArticle(id)) => {
                 self.screen = Screen::Reader;
                 self.update(Message::Open(id))
             }
-            Message::Graph(msg) => self.graph.update(msg).map(Message::Graph),
+            Message::Stories(crate::story_view::Msg::OpenAnalysis) => {
+                self.update(Message::ShowScreen(Screen::Research))
+            }
+            Message::Stories(msg) => self.stories.update(msg).map(Message::Stories),
+            Message::Timeline(crate::timeline_view::Msg::OpenOrganise) => {
+                self.update(Message::ShowScreen(Screen::Organise))
+            }
+            Message::Timeline(crate::timeline_view::Msg::ShowList(name, ids)) => {
+                // A late answer must not pull the user back from another screen.
+                if self.screen != Screen::Timeline {
+                    return Task::none();
+                }
+                self.show_fixed_list(FixedList { name: ListName::Square(name), ids })
+            }
             Message::Timeline(msg) => self.timeline.update(msg).map(Message::Timeline),
+            Message::Map(crate::map_view::Msg::ShowInReader(name, ids)) => {
+                self.show_fixed_list(FixedList { name: ListName::Place(name), ids })
+            }
             Message::Map(msg) => self.map.update(msg).map(Message::Map),
             Message::MapArticle => {
                 let Some(p) = &self.preview else { return Task::none() };
-                let (id, title) = (p.article.id, p.article.title.clone());
-                self.screen = Screen::Graph;
-                self.graph.focus_article(id, &title).map(Message::Graph)
+                let id = p.article.id;
+                self.screen = Screen::Stories;
+                self.stories.focus_article(id).map(Message::Stories)
             }
             Message::ToggleAiHeadlines => {
                 self.ai_headlines = !self.ai_headlines;
@@ -1516,16 +1620,16 @@ impl App {
             Message::Quick(crate::quick::Msg::Review(id)) => {
                 self.close_overlays();
                 self.screen = Screen::Review;
-                self.review.open(id).map(Message::Review)
+                self.review.open(id, None).map(Message::Review)
             }
             Message::Quick(msg) => {
                 // Show results as they arrive: rewritten headlines and labels.
                 // The clickbait check changes nothing shown, so it does not reload the list.
                 let refresh = matches!(
                     msg,
-                    crate::quick::Msg::Run(crate::research::RunEvent::Progress(juttusihti_ai::Progress::Call { stage, .. }))
+                    crate::quick::Msg::Run(crate::ai_run::RunEvent::Progress(juttusihti_ai::Progress::Call { stage, .. }))
                         if stage != "clickbait_check"
-                ) || matches!(msg, crate::quick::Msg::Run(crate::research::RunEvent::Finished(_)));
+                ) || matches!(msg, crate::quick::Msg::Run(crate::ai_run::RunEvent::Finished(_)));
                 let task = self.quick.update(msg).map(Message::Quick);
                 // A run that finished while the popover was closed reports in the status bar.
                 if let Some((line, session, failed)) = self.quick.take_finished() {
@@ -1577,16 +1681,24 @@ impl App {
                 // Apply retention once settings are known at startup, and
                 // reload lists after a save (retention may remove articles).
                 let follow_up = match &msg {
-                    crate::settings::Msg::Loaded(Ok(v)) => match v.retention_days {
-                        Some(days) => {
-                            let db = self.db.clone();
-                            Task::perform(
-                                async move { db.call(move |s| s.apply_retention(days)).await },
-                                Message::RetentionApplied,
-                            )
-                        }
-                        None => Task::none(),
-                    },
+                    crate::settings::Msg::Loaded(Ok(v)) => {
+                        let db = self.db.clone();
+                        let prune = Task::perform(
+                            async move { db.call(|s| s.prune_saved_places(180)).await },
+                            Message::PlacesPruned,
+                        );
+                        let retention = match v.retention_days {
+                            Some(days) => {
+                                let db = self.db.clone();
+                                Task::perform(
+                                    async move { db.call(move |s| s.apply_retention(days)).await },
+                                    Message::RetentionApplied,
+                                )
+                            }
+                            None => Task::none(),
+                        };
+                        Task::batch([retention, prune])
+                    }
                     crate::settings::Msg::Saved(Ok((v, _))) => {
                         // Turning the check off hides the notice; turning it on checks (daily at most).
                         let update = if v.check_updates {
@@ -1605,6 +1717,12 @@ impl App {
                 if n > 0 {
                     tracing::info!(removed = n, "retention applied");
                     return Task::batch([self.load_sidebar(), self.load_list()]);
+                }
+                Task::none()
+            }
+            Message::PlacesPruned(Ok(n)) => {
+                if n > 0 {
+                    tracing::info!(removed = n, "unused saved places pruned");
                 }
                 Task::none()
             }
@@ -1785,6 +1903,7 @@ impl App {
             | Message::Imported(Err(e))
             | Message::Exported(Err(e))
             | Message::RetentionApplied(Err(e))
+            | Message::PlacesPruned(Err(e))
             | Message::LabelsChanged(Err(e))
             | Message::CategoryChanged(Err(e))
             | Message::FeedSaved(Err(e)) => {
@@ -1838,7 +1957,16 @@ impl App {
             Key::Character("c") if self.screen == Screen::Reader => {
                 self.update(Message::Categories(category_sidebar::Msg::Toggle))
             }
-            Key::Named(keyboard::key::Named::Escape) => self.update(Message::CloseOverlays),
+            Key::Named(keyboard::key::Named::Escape) => {
+                let close = self.update(Message::CloseOverlays);
+                if self.screen == Screen::Map && self.map.has_selection() {
+                    return close.chain(self.update(Message::Map(crate::map_view::Msg::Deselect)));
+                }
+                if self.screen == Screen::Timeline && self.timeline.has_selection() {
+                    return close.chain(self.update(Message::Timeline(crate::timeline_view::Msg::Deselect)));
+                }
+                close
+            }
             Key::Named(keyboard::key::Named::F1) => self.update(Message::ShowScreen(Screen::Help)),
             _ => Task::none(),
         }
@@ -1877,7 +2005,7 @@ impl App {
             Screen::Labels => self.labels.view().map(Message::Labels),
             Screen::Organise => self.organise.view().map(Message::Organise),
             Screen::Review => self.review.view().map(Message::Review),
-            Screen::Graph => self.graph.view().map(Message::Graph),
+            Screen::Stories => self.stories.view().map(Message::Stories),
             Screen::Timeline => self.timeline.view().map(Message::Timeline),
             Screen::Map => self.map.view().map(Message::Map),
             Screen::Providers => self.providers.view().map(Message::Providers),
@@ -1893,7 +2021,7 @@ impl App {
             if let Some(id) = self.status_review {
                 line = line.push(style::quiet_button(
                     None,
-                    "Review",
+                    "Check AI findings",
                     style::quiet,
                     Some(Message::Quick(crate::quick::Msg::Review(id))),
                 ));
@@ -2006,8 +2134,17 @@ impl App {
                 .padding(SPACE[1])
                 .width(LABEL_FILTER_WIDTH)
         });
-        // Clear clears the search and the label; the category stays picked in the sidebar.
-        let clear = (!self.search_terms.is_empty() || self.label_filter.is_some())
+        let fixed_list = self.fixed_list.as_ref().map(|list| {
+            let chip = row![
+                text(feeds_menu::shorten(&list.chip(), 40)).size(SIZE_SMALL),
+                style::icon_button(Icon::Close, "Remove", SIZE_SMALL, Some(Message::ClearFixedList)),
+            ]
+            .spacing(SPACE[0])
+            .align_y(Center);
+            container(chip).padding([2.0, SPACE[1]]).style(style::chip)
+        });
+        // Clear clears the search, the label and the fixed list; the category stays picked in the sidebar.
+        let clear = (!self.search_terms.is_empty() || self.label_filter.is_some() || self.fixed_list.is_some())
             .then(|| style::quiet_button(None, "Clear", style::quiet, Some(Message::ClearSearch)));
         let refresh_tip =
             if self.refreshing > 0 { format!("Refreshing {}", self.refreshing) } else { "Refresh all feeds".into() };
@@ -2055,6 +2192,7 @@ impl App {
                 .push(search)
                 .push(help)
                 .push(label_filter)
+                .push(fixed_list)
                 .push(clear)
                 .push(update)
                 .push(refresh)
@@ -2505,7 +2643,9 @@ impl App {
                     iced::widget::image::Handle::Rgba { width, height, .. } => (*width, *height),
                     _ => (0, 0),
                 };
-                let HeroLayout { strip, crop } = hero_layout(pane, pic_w, pic_h);
+                let layout = hero_layout(pane, pic_w, pic_h);
+                let HeroLayout { strip, crop } = layout;
+                let pic_height = layout.picture_height();
                 // The text sets the hero's height (at least the picture's), and the
                 // picture and its fade sit under it.
                 let text_over = row![
@@ -2520,7 +2660,7 @@ impl App {
                         .max_width(width),
                 ];
                 let mut picture =
-                    iced::widget::image(handle.clone()).content_fit(ContentFit::Cover).width(Fill).height(strip);
+                    iced::widget::image(handle.clone()).content_fit(ContentFit::Cover).width(Fill).height(pic_height);
                 if let Some(crop) = crop {
                     picture = picture.crop(crop);
                 }
@@ -2530,7 +2670,9 @@ impl App {
                     // The CPU renderer (tiny-skia) ignores an image's own clip
                     // bounds, so the cropped picture would spill below the hero.
                     // A clipping stack draws it in a layer cut to the hero instead.
-                    .push_under(stack![Space::new().width(Fill).height(strip), picture].height(strip).clip(true))
+                    .push_under(
+                        stack![Space::new().width(Fill).height(pic_height), picture].height(pic_height).clip(true),
+                    )
                     .width(Fill);
                 column![hero, container(rest).padding(SPACE[4]).max_width(width)].spacing(0).into()
             }
@@ -2868,6 +3010,156 @@ mod tests {
         assert!(!app.is_filtered());
     }
 
+    fn show_place(app: &mut App, name: &str, ids: &[ArticleId]) {
+        let _ = app.update(Message::Map(crate::map_view::Msg::ShowInReader(name.into(), ids.to_vec())));
+    }
+
+    #[test]
+    fn show_in_reader_filters_to_the_place_and_clears_other_filters() {
+        let (mut app, a, b) = app_with_articles();
+        let feed = app.sidebar.feeds.first().map_or(1, |f| f.id);
+        app.scope = Scope::Feed(feed);
+        app.place = Place::Saved;
+        app.search_terms = vec!["vaalit".into()];
+        app.label_filter = Some(1);
+        app.category = Selection::Uncategorized;
+        app.unread_only = true;
+        app.hide_dismissed = true;
+        app.screen = Screen::Map;
+        show_place(&mut app, "Oulu", &[a, b]);
+        assert_eq!(app.screen, Screen::Reader);
+        let q = app.list_query();
+        assert_eq!(q.article_ids, vec![a, b]);
+        assert!(q.text.is_empty() && q.label_ids.is_empty() && q.feed_ids.is_empty());
+        assert_eq!((app.category, app.unread_only, app.place), (Selection::All, false, Place::News));
+        assert!(!q.hide_dismissed && !q.hide_hidden_categories, "all of the place's stories are listed");
+        assert!(app.is_filtered());
+        assert_eq!(listed(&app).len(), 2);
+        let _ = app.view();
+    }
+
+    #[test]
+    fn clearing_the_place_chip_removes_the_filter() {
+        let (mut app, a, _) = app_with_articles();
+        show_place(&mut app, "Oulu", &[a]);
+        assert_eq!(listed(&app), vec![a]);
+        let _ = app.update(Message::ClearFixedList);
+        assert!(!app.is_filtered());
+        assert_eq!(listed(&app).len(), 2);
+    }
+
+    #[test]
+    fn another_filter_choice_replaces_the_place() {
+        let (mut app, a, _) = app_with_articles();
+        let choices = [
+            Message::ClearSearch,
+            Message::SetScope(Scope::All),
+            Message::FilterLabel(LabelChoice(None, "Any label".into())),
+        ];
+        for message in choices {
+            show_place(&mut app, "Oulu", &[a]);
+            let _ = app.update(message);
+            assert!(app.fixed_list.is_none());
+        }
+        // Like a label, the place stays when going to Saved and back.
+        show_place(&mut app, "Oulu", &[a]);
+        let _ = app.update(Message::GoPlace(Place::News));
+        assert!(app.fixed_list.is_some());
+        select(&mut app, Selection::Uncategorized);
+        assert!(app.fixed_list.is_none());
+    }
+
+    #[test]
+    fn quick_label_names_the_place() {
+        let (mut app, a, _) = app_with_articles();
+        show_place(&mut app, "Oulu", &[a]);
+        assert_eq!(app.quick_label(), "All feeds at “Oulu”");
+        assert_eq!(app.fixed_list.as_ref().unwrap().chip(), "Place: Oulu");
+    }
+
+    #[test]
+    fn the_timeline_answers_esc_and_organise() {
+        use crate::timeline_view::Msg;
+        let (mut app, _, _) = app_with_articles();
+        app.screen = Screen::Timeline;
+        app.timeline.select_something();
+        assert!(app.timeline.has_selection());
+        let _ = app.update(Message::Key(Key::Named(keyboard::key::Named::Escape), Default::default()));
+        assert!(!app.timeline.has_selection());
+        assert_eq!(app.screen, Screen::Timeline);
+        let _ = app.update(Message::Timeline(Msg::OpenOrganise));
+        assert_eq!(app.screen, Screen::Organise);
+    }
+
+    #[test]
+    fn refreshed_feeds_show_on_the_open_timeline() {
+        let (mut app, _) = app_with_feed();
+        let mut loads = |screen, refreshing| {
+            app.screen = screen;
+            app.refreshing = refreshing;
+            let before = app.timeline.loads();
+            let _ = app.update(Message::Refreshed(1, Err("offline".into())));
+            app.timeline.loads() - before
+        };
+        assert_eq!(loads(Screen::Timeline, 2), 0, "a feed is still on its way");
+        assert_eq!(loads(Screen::Timeline, 1), 1);
+        assert_eq!(loads(Screen::Reader, 1), 0);
+    }
+
+    #[test]
+    fn a_late_square_does_not_leave_another_screen() {
+        let (mut app, a, _) = app_with_articles();
+        app.screen = Screen::Settings;
+        app.search_terms = vec!["vaalit".into()];
+        let square = crate::timeline_view::Msg::ShowList("Politics".into(), vec![a]);
+        let _ = app.update(Message::Timeline(square));
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(app.fixed_list.is_none() && app.search_terms == ["vaalit"]);
+    }
+
+    #[test]
+    fn a_timeline_square_opens_in_the_reading_list() {
+        let (mut app, a, b) = app_with_articles();
+        app.scope = Scope::Feed(1);
+        app.place = Place::Saved;
+        app.search_terms = vec!["vaalit".into()];
+        app.label_filter = Some(1);
+        app.category = Selection::Uncategorized;
+        app.unread_only = true;
+        app.screen = Screen::Timeline;
+        let square = crate::timeline_view::Msg::ShowList("Politics · 19.12.".into(), vec![a, b]);
+        let _ = app.update(Message::Timeline(square));
+        assert_eq!(app.screen, Screen::Reader);
+        let q = app.list_query();
+        assert_eq!(q.article_ids, vec![a, b]);
+        assert!(q.text.is_empty() && q.label_ids.is_empty() && q.feed_ids.is_empty());
+        assert_eq!((app.category, app.unread_only, app.place), (Selection::All, false, Place::News));
+        assert_eq!(app.fixed_list.as_ref().unwrap().chip(), "Politics · 19.12.");
+        assert_eq!(app.quick_label(), "All feeds from “Politics · 19.12.”");
+        let _ = app.view();
+    }
+
+    #[test]
+    fn the_relationship_map_opens_articles_and_the_analysis() {
+        let (mut app, _) = app_with_feed();
+        let _ = app.update(Message::ShowScreen(Screen::Stories));
+        assert_eq!(app.screen, Screen::Stories);
+        let _ = app.update(Message::Stories(crate::story_view::Msg::OpenArticle(1)));
+        assert_eq!(app.screen, Screen::Reader);
+        let _ = app.update(Message::Stories(crate::story_view::Msg::OpenAnalysis));
+        assert_eq!(app.screen, Screen::Research);
+    }
+
+    #[test]
+    fn escape_on_the_map_returns_to_all_places() {
+        let (mut app, _) = app_with_feed();
+        app.screen = Screen::Map;
+        let _ = app.update(Message::Map(crate::map_view::Msg::SelectPlace(vec![1])));
+        assert!(app.map.has_selection());
+        let _ = app.update(Message::Key(Key::Named(keyboard::key::Named::Escape), Default::default()));
+        assert!(!app.map.has_selection());
+    }
+
     #[test]
     fn label_filter_drops_a_deleted_label() {
         let (mut app, label) = app_with_label();
@@ -3133,7 +3425,7 @@ mod tests {
         let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
         let (articles, eligible) =
             app.db.shared().lock().unwrap().articles_to_categorize(app.list_filter(), 100).unwrap();
-        let price = Some(Price::chatgpt_plan(&d.model()));
+        let price = Some(Price::chatgpt_plan(&d.model().unwrap_or_default()));
         Box::new(crate::categorize_ai::Plan::build(&d, articles, eligible, Default::default(), price, Ok(())))
     }
 
@@ -3495,7 +3787,7 @@ mod tests {
         let (mut app, _) = app_with_feed();
         app.quick.start_test_run(7);
         assert!(!app.quick.open);
-        let finished = crate::research::RunEvent::Finished(Ok(juttusihti_ai::RunSummary::default()));
+        let finished = crate::ai_run::RunEvent::Finished(Ok(juttusihti_ai::RunSummary::default()));
         let _ = app.update(Message::Quick(crate::quick::Msg::Run(finished)));
         assert_eq!(
             app.status.as_deref(),
@@ -3505,6 +3797,29 @@ mod tests {
         assert_eq!(app.status_review, Some(7));
         let _ = app.update(Message::DismissStatus);
         assert_eq!((app.status.as_deref(), app.status_review), (None, None));
+    }
+
+    #[test]
+    fn check_ai_findings_links_to_the_other_screens() {
+        let (mut app, _) = app_with_feed();
+        for screen in [Screen::Labels, Screen::Organise, Screen::Map] {
+            let _ = app.update(Message::ShowScreen(Screen::Review));
+            let _ = app.update(Message::Review(crate::review::Msg::OpenScreen(screen)));
+            assert_eq!(app.screen, screen);
+        }
+    }
+
+    #[test]
+    fn custom_analysis_opens_the_screens_it_links_to() {
+        let (mut app, _) = app_with_feed();
+        for screen in [Screen::Providers, Screen::Map, Screen::Labels, Screen::Reader] {
+            let _ = app.update(Message::ShowScreen(Screen::Research));
+            let _ = app.update(Message::Research(crate::research::Msg::OpenScreen(screen)));
+            assert_eq!(app.screen, screen);
+        }
+        let tab = Some(crate::review::Tab::Answer);
+        let _ = app.update(Message::Research(crate::research::Msg::OpenFindings(7, tab)));
+        assert_eq!(app.screen, Screen::Review);
     }
 
     #[test]
@@ -3810,6 +4125,16 @@ mod tests {
         // Empty sizes keep the least height and crop nothing.
         for (w, pw, ph) in [(0.0, 1600, 900), (800.0, 0, 900), (800.0, 1600, 0)] {
             assert_eq!(lay(w, 1000.0, pw, ph), HeroLayout { strip: 300.0, crop: None });
+        }
+    }
+
+    #[test]
+    fn hero_picture_ends_above_the_bottom_of_its_fade() {
+        // Window sizes give the strip a fractional height, so its last pixel row
+        // is only partly faded; picture in that row shows as a bright line.
+        for height in 400..1200 {
+            let l = hero_layout(Size::new(1306.0, height as f32), 1600, 900);
+            assert!(l.picture_height() <= l.strip - 1.0, "pane height {height}: {l:?}");
         }
     }
 

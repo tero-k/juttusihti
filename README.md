@@ -26,6 +26,8 @@ opposite.
   sometimes by accident and sometimes on purpose. So Juttusihti has a fact check: one button
   has an AI check an article's factual claims against other sources and show you what it
   found, with links.
+- **Your news can answer questions.** Ask what the papers disagree about, or what changed in a
+  story, and get an answer from the articles you chose, each point with its sources.
 - **Your reading stays yours.** Everything is stored in one database on your own computer.
   There is no account, no ads and no tracking of what you read.
 
@@ -51,13 +53,20 @@ The name is Finnish: *juttu* is a story, *sihti* a sieve.
 - **Check a claim.** One button has an AI check an article's factual claims against web
   sources, Wikipedia and published fact checks, and shows its sources.
   ([How it works](docs/fact-check.md))
-- **Step back and see the picture.** Labels, people and places, story threads, a timeline, a
-  map and reports of what your sources write about.
+- **Ask your own question.** AI analysis goes through many articles at once: a written summary,
+  every article on a topic, or the answer to a question of yours, in the articles' language or in
+  English.
+- **Follow a story.** The relationship map shows each story as a row, from its first article to the
+  latest, with how the articles are linked and why.
+- **Step back and see the picture.** A timeline of how much news each category got and when, a map
+  of the places in the news with the stories behind each, and reports of what your sources write
+  about.
 
 | | |
 | --- | --- |
-| ![Organising categories](docs/screenshots/categories.png) | ![A fact check result (fictional example)](docs/screenshots/fact-check.png) |
-| ![Reports](docs/screenshots/reports.png) | ![Timeline](docs/screenshots/timeline.png) |
+| ![Relationship map: each story as a row of linked articles](docs/screenshots/relationship-map.png) | ![Map: places in the news and the stories behind one](docs/screenshots/map.png) |
+| ![Timeline: news by category and day](docs/screenshots/timeline.png) | ![The answer to a question, with the articles behind each point](docs/screenshots/answer.png) |
+| ![A fact check result](docs/screenshots/fact-check.png) | ![Organising categories](docs/screenshots/categories.png) |
 
 Screenshots use made-up demo news.
 
@@ -68,8 +77,15 @@ Juttusihti talks to the network only when it has to, and only for what you asked
 - **Your feeds**: it fetches them from the publishers, like any reader.
 - **A full article**: only when you press the button, in a fresh browser profile that is
   deleted afterwards. The site still sees your IP address, as with any visit.
-- **AI**: only when you start a run. See below.
-- **Map tiles**: off until you turn them on.
+- **AI**: article text is sent only when you start a run (see below). Opening AI setup asks your
+  default provider and every server you have saved for their lists of models. In AI analysis,
+  opening the settings under "3 How?" asks only the provider chosen there. Your API key goes along,
+  but no articles are sent, and each list is kept for a day unless you press Refresh. With a
+  ChatGPT plan, your sign-in goes instead of a key: each time AI setup opens, and in AI analysis
+  only when you press "Load my plan's models".
+- **Map tiles**: off until you turn them on; the tile server then sees which area you view.
+- **Places on the map**: off until you turn it on. Names of places that AI found are then looked up
+  on Wikidata: only the name and the language to search in are sent, never article text.
 - **New versions**: once a day it asks GitHub for the newest release, to show a small notice
   when there is one. GitHub sees your IP address; nothing else is sent. Turn it off under
   Settings → Updates.
@@ -80,13 +96,15 @@ data is one SQLite file you can copy, back up or delete.
 ## AI is optional, and you stay in charge
 
 Juttusihti works fully without AI. If you want it, connect your own provider: sign in with
-ChatGPT, or use an OpenAI, Anthropic or Gemini API key (kept in your system's secret store).
+ChatGPT, or use an OpenAI, Anthropic, Gemini or Mistral API key (kept in your system's secret store),
+or point it at your own OpenAI-compatible server such as Ollama, llama.cpp or vLLM, at home or
+anywhere you can reach.
 
 - **Nothing is sent until you press the button.** Before every run you see what will be sent,
   to whom, and an estimate of the cost.
 - **Spending limits** stop a run before it goes over.
-- **AI suggests, you decide.** What AI produces waits for your review, and it never overrides
-  a choice you have made. The one exception is the ✨ on Uncategorized, which files articles
+- **AI suggests, you decide.** What AI produces stays a suggestion you can correct, and it never
+  overrides a choice you have made. The one exception is the ✨ on Uncategorized, which files articles
   into categories directly.
 - **The original is never changed.** Rewritten headlines and summaries sit beside the
   publisher's text, marked as AI.
@@ -138,9 +156,8 @@ gh attestation verify juttusihti_X.Y.Z_amd64.deb --repo tero-k/juttusihti
 
 ## Build from source
 
-Requirements: Rust 1.85+ (2024 edition) and a C/C++ toolchain, because SQLite and DuckDB are
-bundled and compiled from source. The full-article browser engine `juttusihti-browser` (see below)
-needs Rust 1.89+. On Windows this means MSVC (VS 2022 Build Tools); CMake and
+Requirements: Rust 1.89+ (2024 edition) and a C/C++ toolchain, because SQLite and DuckDB are
+bundled and compiled from source. On Windows this means MSVC (VS 2022 Build Tools); CMake and
 NASM are not needed. A first build of bundled DuckDB takes several minutes.
 
 On Linux, install the development libraries first:
@@ -157,7 +174,7 @@ cargo run --release -p juttusihti
 
 **Full articles need one more build command.** The app's browser engine, based on
 [Servo](https://servo.org), is built as `juttusihti-browser` from its own cargo workspace
-(`crates/browser`, with its own `Cargo.lock`, Rust 1.89+), so `cargo build --workspace` does not
+(`crates/browser`, with its own `Cargo.lock`), so `cargo build --workspace` does not
 build it. Build it into the same `target` folder, so the app finds it next to itself (or point
 `JUTTUSIHTI_BROWSER` at it):
 

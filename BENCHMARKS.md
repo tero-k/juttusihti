@@ -32,10 +32,11 @@ Query rows are the median of 7 runs. Measured 2026-10-26.
 | Analysis scope: 30 days, max 1,000 (dedup, cache, candidates) | 4.2 ms | 30.0 ms | 32.0 ms | 32.9 ms |
 | matched / distinct / candidate pairs | 379 / 379 / 895 | 3963 / 1000 / 2470 | 40295 / 1000 / 2470 | 40295 / 1000 / 2470 |
 | Estimate for that scope | 0.8 ms | 2.2 ms | 2.4 ms | 2.4 ms |
-| Timeline: 30 days (≤2,000 articles) | 6.8 ms | 41.9 ms | 46.5 ms | 50.8 ms |
-| Graph: 2 hops around a linked article | 0.1 ms | 0.1 ms | 0.1 ms | 0.1 ms |
-| Graph layout (2 nodes) | 0.0 ms | 0.0 ms | 0.0 ms | 0.0 ms |
-| Graph layout (150 nodes, cap) | 5.7 ms | 5.7 ms | 5.7 ms | 5.7 ms |
+| Timeline: month (measured 2026-12-21) | 0.8 ms | 9.4 ms | 118.4 ms | – |
+| Timeline: year (measured 2026-12-21) | 4.7 ms | 50.4 ms | 649.7 ms | – |
+| Timeline: one day's headlines (measured 2026-12-21) | 0.3 ms | 2.5 ms | 12.3 ms | – |
+| Relationship map: 30 days (measured 2026-12-22) | 2.1 ms | 22.8 ms | – | – |
+| Relationship map: all time (measured 2026-12-22) | 2.0 ms | 23.0 ms | – | – |
 | DuckDB snapshot (copy from SQLite) | 43.1 ms | 180.5 ms | 1.58 s | 1.65 s |
 | Report: volume by source, 1 year/week | 2.3 ms | 4.1 ms | 9.6 ms | 9.9 ms |
 | Report: topic evolution, 1 year/month | 3.8 ms | 4.7 ms | 9.6 ms | 10.2 ms |
@@ -82,5 +83,5 @@ amount.
 
 - AI request throughput and cost per article against real providers. Only fake local servers
   have been used so far.
-- Graph rendering frame times in the running GUI.
+- Relationship map frame times in the running GUI.
 - Linux figures.

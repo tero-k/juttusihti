@@ -15,10 +15,12 @@ use std::time::{Duration, Instant};
 
 use juttusihti_analytics::{Analytics, Bucket, Limits, Window};
 use juttusihti_core::analysis::{AnalysisConfig, Depth, Task};
-use juttusihti_core::graph::{GraphQuery, NodeRef};
 use juttusihti_core::pricing::{Catalog, Provider};
 use juttusihti_core::search::SearchQuery;
 use juttusihti_core::store::{ListFilter, Store};
+use juttusihti_core::stories::StoryFilter;
+use juttusihti_core::timeline::{TimelineFilter, TimelineRow};
+use juttusihti_core::timeline_period::{Period, PeriodKind};
 use juttusihti_core::{EntityKind, NewArticle, NewFeed, NewTerm, Origin, Page, RelationshipKind, View};
 
 const FEEDS: usize = 50;
@@ -322,6 +324,7 @@ fn main() {
         scope: SearchQuery { from: Some(END - 30 * 86_400), to: Some(END), ..Default::default() },
         range_label: "bench".into(),
         provider: Provider::Anthropic,
+        server: None,
         model: "claude-haiku-5-5".into(),
         depth: Depth::HeadlinesAndDescriptions,
         tasks: [Task::Labels, Task::Related, Task::Summary].into_iter().collect::<BTreeSet<_>>(),
@@ -333,6 +336,8 @@ fn main() {
         relevance_criteria: None,
         clickbait: juttusihti_core::analysis::ClickbaitCheck::off(),
         parallel_requests: 4,
+        question: None,
+        write_in: None,
     };
     let mut scope = None;
     res.time("Analysis scope: 30 days, max 1,000 (dedup, cache, candidates)", || {
@@ -347,33 +352,27 @@ fn main() {
     res.time("Estimate for that scope", || {
         juttusihti_core::estimate::estimate(&config, &scope, 8, &catalog, jiff::civil::date(2026, 10, 25));
     });
-    res.time("Timeline: 30 days (≤2,000 articles)", || {
-        store
-            .timeline(&SearchQuery { from: Some(END - 30 * 86_400), to: Some(END), ..Default::default() }, 2_000)
-            .unwrap();
+    let period = |kind| Period::ending(kind, jiff::civil::date(2026, 10, 24), &jiff::tz::TimeZone::UTC).unwrap();
+    let everything = TimelineFilter::default();
+    let (month, year) = (period(PeriodKind::Month), period(PeriodKind::Year));
+    res.time("Timeline: month", || {
+        store.timeline_grid(&everything, &month).unwrap();
     });
-    let linked = ids[2];
-    let mut graph = None;
-    res.time("Graph: 2 hops around a linked article", || {
-        graph = Some(
-            store
-                .graph(&GraphQuery {
-                    seeds: vec![NodeRef::Article(linked)],
-                    hops: 2,
-                    max_nodes: 150,
-                    ..Default::default()
-                })
-                .unwrap(),
-        );
+    res.time("Timeline: year", || {
+        store.timeline_grid(&everything, &year).unwrap();
     });
-    let g = graph.unwrap();
-    let edges: Vec<(usize, usize)> = g.edges.iter().map(|e| (e.a, e.b)).collect();
-    res.time(&format!("Graph layout ({} nodes)", g.nodes.len()), || {
-        juttusihti_core::graph::layout(g.nodes.len(), &edges, 300);
+    res.time("Timeline: one day's headlines", || {
+        store.timeline_square(&everything, &month, TimelineRow::All, 29).unwrap();
     });
-    let full: Vec<(usize, usize)> = (0..150).flat_map(|i| [(i, (i + 1) % 150), (i, (i * 7 + 3) % 150)]).collect();
-    res.time("Graph layout (150 nodes, cap)", || {
-        juttusihti_core::graph::layout(150, &full, 300);
+    let map = |from: Option<i64>| {
+        let map = store.story_map(&StoryFilter { from, ..Default::default() }).unwrap();
+        map.stories.iter().map(|s| s.cards().len()).sum::<usize>()
+    };
+    res.time("Relationship map: 30 days", || {
+        map(Some(month.edges[0]));
+    });
+    res.time("Relationship map: all time", || {
+        map(None);
     });
 
     // ---- DuckDB -----------------------------------------------------------------------

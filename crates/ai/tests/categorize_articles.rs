@@ -207,7 +207,16 @@ async fn run_with(
     let client = Client::new(endpoint, RetryPolicy { max_attempts: 1, ..Default::default() }).unwrap();
     let db = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
     let items: Vec<_> = (1..=n).map(|i| article(i, &format!("Title {i}"), "Text")).collect();
-    let r = categorize(&client, "gpt-test", &items, &vocabulary(), None, Limits::default(), db.clone()).await;
+    let r = categorize(
+        &client,
+        "gpt-test",
+        &items,
+        &vocabulary(),
+        None,
+        Limits { max_tokens: Some(1_000_000), ..Default::default() },
+        db.clone(),
+    )
+    .await;
     (server, r, db)
 }
 

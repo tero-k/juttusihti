@@ -34,11 +34,11 @@ pub fn view<'a>(place: Place, screen: Screen) -> Element<'a, Message> {
         reading(Place::News),
         reading(Place::Saved),
         tool(Icon::Reports, "Reports", Screen::Reports),
-        tool(Icon::Review, "Review", Screen::Review),
+        tool(Icon::Review, "Check AI findings", Screen::Review),
         tool(Icon::Timeline, "Timeline", Screen::Timeline),
         tool(Icon::Map, "Map", Screen::Map),
-        tool(Icon::Connections, "Relationship map", Screen::Graph),
-        tool(Icon::Analysis, "Custom analysis", Screen::Research),
+        tool(Icon::Connections, "Relationship map", Screen::Stories),
+        tool(Icon::Analysis, "AI analysis", Screen::Research),
     ];
     let bottom = [
         tool(Icon::AiSetup, "AI setup", Screen::Providers),

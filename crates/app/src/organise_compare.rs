@@ -8,7 +8,6 @@ use std::rc::Rc;
 use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text, text_input, tooltip};
 use iced::{Center, Element, Fill, Length};
 use juttusihti_ai::categorize::{self, MAX_TERMS};
-use juttusihti_ai::{Client, RetryPolicy};
 use juttusihti_core::ai_defaults::AiDefaults;
 use juttusihti_core::budget::Limits;
 use juttusihti_core::categories::{CategoryId, Group, TermId, TermRow};
@@ -21,14 +20,16 @@ use juttusihti_core::category_compare_merge::{
     MergedView, addable, effective_merge, effective_merges, merge_name, mergeable, merged_rows,
 };
 use juttusihti_core::category_limits::{Detail, Fill as Room};
+use juttusihti_core::estimate::unknown_price_note;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
+use juttusihti_core::servers::ServerId;
 
+use crate::ai_run::{cost_text, thousands};
 use crate::db::Db;
 use crate::icons::{Icon, icon};
 use crate::organise::{Msg, NAME_ID};
-use crate::research::{cost_text, thousands};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
-use crate::{ai_setup, research};
+use crate::{ai_run, ai_setup};
 
 // ---- consent -------------------------------------------------------------
 
@@ -36,6 +37,8 @@ use crate::{ai_setup, research};
 #[derive(Debug, Clone)]
 pub struct ComparePlan {
     pub provider: Provider,
+    /// The self-hosted server, when the provider is one.
+    pub server: Option<ServerId>,
     pub billing: Billing,
     pub model: String,
     /// Exactly what is sent.
@@ -55,8 +58,9 @@ impl ComparePlan {
         let cost = price.as_ref().and_then(|p| p.cost(&worst, false));
         Self {
             provider: d.provider,
+            server: d.server,
             billing: d.billing(),
-            model: d.model(),
+            model: d.model().unwrap_or_default(),
             input,
             tokens: worst.total(),
             cost,
@@ -105,14 +109,19 @@ impl ComparePlan {
     }
 
     pub fn limit_line(&self) -> String {
-        limit_line(self.billing, &self.limits)
+        limit_line(self.billing, self.cost, &self.limits)
     }
 }
 
 /// The per-run limits of a category run, as the quick analysis: the user's
 /// token and cost limits, and a known price.
 pub(crate) fn run_limits(d: &AiDefaults) -> Limits {
-    Limits { max_tokens: d.max_tokens, max_cost: d.max_cost, max_calls: None, allow_unknown_cost: false }
+    Limits {
+        max_tokens: d.max_tokens,
+        max_cost: d.max_cost,
+        max_calls: None,
+        allow_unknown_cost: d.max_tokens.is_some(),
+    }
 }
 
 /// Why a run of at most `tokens` costing `cost` may not be sent under `limits`.
@@ -121,7 +130,11 @@ pub(crate) fn over_limit(limits: &Limits, tokens: u64, cost: Option<Micros>, mod
         return Some(format!("This could use up to {} tokens, more than the per-run limit.", thousands(tokens)));
     }
     match (limits.max_cost, cost) {
-        (Some(_), None) => Some(format!("The price of {model} is unknown, so its cost cannot be limited.")),
+        // No price and no token limit: nothing bounds the run.
+        (_, None) if limits.max_tokens.is_none() => Some(unknown_price_note(model, None)),
+        (Some(_), None) if !limits.allow_unknown_cost => {
+            Some(format!("The price of {model} is unknown, so its cost cannot be limited."))
+        }
         (Some(max), Some(c)) if c > max => {
             Some(format!("This could cost up to {}, more than the per-run limit.", format_usd(c)))
         }
@@ -129,9 +142,17 @@ pub(crate) fn over_limit(limits: &Limits, tokens: u64, cost: Option<Micros>, mod
     }
 }
 
-pub(crate) fn limit_line(billing: Billing, limits: &Limits) -> String {
+/// The note for an unpriced API-key run that goes ahead under a token limit.
+pub(crate) fn unknown_note(billing: Billing, cost: Option<Micros>, model: &str, limits: &Limits) -> Option<String> {
+    (billing == Billing::ApiKey && cost.is_none() && limits.max_tokens.is_some())
+        .then(|| unknown_price_note(model, limits.max_tokens))
+}
+
+/// The limits that hold for a run of at most `cost`; a cost limit cannot without a known price.
+pub(crate) fn limit_line(billing: Billing, cost: Option<Micros>, limits: &Limits) -> String {
     let mut parts = Vec::new();
     if billing == Billing::ApiKey
+        && cost.is_some()
         && let Some(c) = limits.max_cost
     {
         parts.push(format_usd(c));
@@ -147,6 +168,7 @@ pub(crate) fn limit_line(billing: Billing, limits: &Limits) -> String {
     match billing {
         Billing::ChatGptPlan => format!("{limit} Your ChatGPT plan's usage limits apply."),
         Billing::ApiKey => limit,
+        Billing::OwnServer => format!("{limit} No charge on your own server."),
     }
 }
 
@@ -165,9 +187,10 @@ pub async fn plan(db: Db, catalog: Catalog) -> Result<Box<ComparePlan>, String> 
     let mut d = ai_setup::defaults(&db).await?;
     // The clickbait check plays no part here, so its key is not needed.
     d.clickbait.enabled = false;
-    let ready = ai_setup::readiness(&d).await;
+    let ready = ai_setup::readiness(&db, &d).await;
     let input = db.call(|s| s.compare_input(MAX_TERMS, MAX_HEADLINES)).await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
+    let price =
+        catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(ComparePlan::build(&d, input, price, ready)))
 }
 
@@ -189,12 +212,11 @@ pub struct Proposed {
 
 /// Sends the consented request and saves the validated answer as the pending draft.
 pub async fn run(db: Db, plan: ComparePlan) -> Result<Proposed, String> {
-    let endpoint = research::endpoint(plan.provider, plan.billing).await?;
-    let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| e.to_string())?;
-    let proposal =
-        categorize::propose(&client, &plan.model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
-            .await
-            .map_err(|e| e.to_string())?;
+    let model = ai_run::model_to_send(&plan.model)?;
+    let client = ai_run::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
+    let proposal = categorize::propose(&client, &model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
+        .await
+        .map_err(|e| client.describe_error(&model, &e))?;
     let draft = CompareDraft::from_proposal(nonempty(proposal)?);
     let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
     let (id, mine) = db
@@ -226,6 +248,9 @@ pub fn view_panel(panel: &Panel) -> Element<'_, Msg> {
                 style::note(p.limit_line()),
             ]
             .spacing(SPACE[1]);
+            if let Some(note) = unknown_note(p.billing, p.cost, &p.model, &p.limits) {
+                col = col.push(small(note));
+            }
             let blocker = p.blocker();
             if let Some(why) = &blocker {
                 col = col.push(text(why.clone()).size(SIZE_SMALL).style(style::danger));
@@ -1366,7 +1391,7 @@ mod tests {
 
     fn plan(input: CompareInput) -> ComparePlan {
         let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
-        let price = Some(juttusihti_core::pricing::Price::chatgpt_plan(&d.model()));
+        let price = Some(juttusihti_core::pricing::Price::chatgpt_plan(&d.model().unwrap_or_default()));
         ComparePlan::build(&d, input, price, Ok(()))
     }
 
@@ -1492,6 +1517,54 @@ mod tests {
             .insert(1, RowEdit { pairing: Pairing::With(12), choice: Some(Choice::Yours), ..RowEdit::default() });
         let Outcome::Approve(frozen) = c.update(CompareMsg::Apply, &m) else { panic!("Apply runs") };
         assert_eq!(frozen.edits[&1].pairing, Pairing::With(12));
+    }
+
+    #[test]
+    fn unpriced_run_needs_a_token_limit() {
+        let p = plan(input(3, 5));
+        let unpriced = ComparePlan { billing: Billing::ApiKey, cost: None, price: None, model: "m1".into(), ..p };
+        let none = Limits { max_tokens: None, max_cost: None, max_calls: None, allow_unknown_cost: false };
+        let no_limits = ComparePlan { limits: none, ..unpriced.clone() };
+        assert_eq!(
+            no_limits.blocker().as_deref(),
+            Some("No price is known for m1. Set a token limit under AI setup to run it.")
+        );
+        let with_tokens = ComparePlan {
+            limits: Limits { max_tokens: Some(1_000_000), allow_unknown_cost: true, ..none },
+            ..unpriced.clone()
+        };
+        assert_eq!(with_tokens.blocker(), None);
+        assert_eq!(
+            unknown_note(with_tokens.billing, with_tokens.cost, "m1", &with_tokens.limits).unwrap(),
+            "No price is known for m1. This run is limited to 1000000 tokens, not by cost; its cost will show as unknown."
+        );
+        assert_eq!(unknown_note(Billing::OwnServer, Some(0), "m1", &with_tokens.limits), None);
+    }
+
+    #[test]
+    fn the_limit_line_names_only_limits_that_hold() {
+        let limits =
+            Limits { max_tokens: Some(50_000), max_cost: Some(1_000_000), max_calls: None, allow_unknown_cost: true };
+        let priced = ComparePlan { billing: Billing::ApiKey, cost: Some(1), limits, ..plan(input(3, 5)) };
+        let tokens = format!("{} tokens", thousands(50_000));
+        assert_eq!(priced.limit_line(), format!("Limit $1.00 and {tokens} per run."));
+        let unpriced = ComparePlan { cost: None, price: None, ..priced };
+        assert_eq!(unpriced.limit_line(), format!("Limit {tokens} per run."));
+        let none = ComparePlan { limits: Limits { max_tokens: None, ..limits }, ..unpriced };
+        assert_eq!(none.limit_line(), "No per-run limit.");
+    }
+
+    #[test]
+    fn own_server_limit_line_says_no_charge() {
+        let tokens = Limits { max_tokens: Some(50_000), max_cost: Some(1_000_000), ..Default::default() };
+        assert_eq!(
+            limit_line(Billing::OwnServer, Some(0), &tokens),
+            format!("Limit {} tokens per run. No charge on your own server.", thousands(50_000))
+        );
+        assert_eq!(
+            limit_line(Billing::OwnServer, Some(0), &Limits::default()),
+            "No per-run limit. No charge on your own server."
+        );
     }
 
     #[test]

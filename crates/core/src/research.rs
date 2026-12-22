@@ -33,6 +33,11 @@ pub struct NewLocation {
     pub confidence: Option<f64>,
     pub coordinate_source: Option<String>,
     pub ambiguous: bool,
+    /// The name to look up when it differs from `place_name`.
+    pub lookup_name: Option<String>,
+    pub town: Option<String>,
+    /// Language to search in.
+    pub language: Option<String>,
 }
 
 /// An AI suggestion with provenance.
@@ -493,12 +498,6 @@ impl Store {
         )?)
     }
 
-    pub fn decide_relationship(&self, id: i64, status: Status) -> Result<()> {
-        let n =
-            self.conn().execute("UPDATE article_relationships SET status = ?2 WHERE id = ?1", params![id, status])?;
-        if n == 0 { Err(Error::NotFound) } else { Ok(()) }
-    }
-
     pub fn remove_relationship(&self, id: i64) -> Result<()> {
         let n = self.conn().execute("DELETE FROM article_relationships WHERE id = ?1", [id])?;
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
@@ -541,8 +540,9 @@ impl Store {
         }
         self.conn().execute(
             "INSERT INTO article_locations(article_id, place_name, country, latitude, longitude, role, evidence,
-                                           confidence, coordinate_source, ambiguous, origin, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                           confidence, coordinate_source, ambiguous, origin, status, created_at,
+                                           lookup_name, town, language)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 article,
                 loc.place_name.trim(),
@@ -556,7 +556,10 @@ impl Store {
                 loc.ambiguous,
                 origin,
                 initial_status(origin),
-                now()
+                now(),
+                loc.lookup_name,
+                loc.town,
+                loc.language
             ],
         )?;
         Ok(self.conn().last_insert_rowid())
@@ -619,6 +622,7 @@ impl Store {
     // ---- analysis sessions ---------------------------------------------
 
     /// Creates a draft session with a stable snapshot of its article ids.
+    /// Articles deleted since they were chosen are left out.
     pub fn create_session(&mut self, config: &serde_json::Value, articles: &[ArticleId]) -> Result<i64> {
         let tx = self.conn_mut().transaction()?;
         tx.execute(
@@ -627,8 +631,10 @@ impl Store {
         )?;
         let id = tx.last_insert_rowid();
         {
-            let mut ins =
-                tx.prepare("INSERT OR IGNORE INTO analysis_session_articles(session_id, article_id) VALUES (?1, ?2)")?;
+            let mut ins = tx.prepare(
+                "INSERT OR IGNORE INTO analysis_session_articles(session_id, article_id)
+                 SELECT ?1, id FROM articles WHERE id = ?2",
+            )?;
             for a in articles {
                 ins.execute(params![id, a])?;
             }
@@ -661,6 +667,13 @@ impl Store {
             .conn()
             .prepare("SELECT article_id FROM analysis_session_articles WHERE session_id = ?1 ORDER BY article_id")?;
         let rows = stmt.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sessions whose status is "running", also when their run was cut off.
+    pub fn running_sessions(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn().prepare("SELECT id FROM analysis_sessions WHERE status = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([SessionStatus::Running], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

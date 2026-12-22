@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use iced::widget::{button, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Task as Cmd};
+use jiff::civil::Date;
+use juttusihti_ai::Control;
 use juttusihti_ai::factcheck::{ArticleForCheck, FactCheckError, FactCheckJob, FactCheckProgress, run_fact_check};
 use juttusihti_ai::sources::Sources;
-use juttusihti_ai::{Client, Control, RetryPolicy};
 use juttusihti_core::ArticleId;
 use juttusihti_core::ai_defaults::{AiDefaults, Tier, recommended};
 use juttusihti_core::factcheck::{
@@ -18,11 +19,11 @@ use juttusihti_core::factcheck::{
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, format_usd};
 use juttusihti_core::store::Store;
 
+use crate::ai_run::cost_text;
 use crate::db::Db;
 use crate::icons::{Icon, icon};
-use crate::research::cost_text;
 use crate::style::{self, SEMIBOLD, SIZE_BODY, SIZE_SMALL, SPACE};
-use crate::{ai_setup, format, research, secrets};
+use crate::{ai_run, ai_setup, format, secrets};
 
 /// Shortest article text worth checking, in characters.
 pub const MIN_CHECK_CHARS: usize = 300;
@@ -41,11 +42,43 @@ pub fn can_check(has_fulltext: bool, feed_content: Option<&str>, body: &str) -> 
 }
 
 /// The defaults' provider with its Quality model; an explicit model only
-/// when the defaults are on the Quality tier.
-fn fact_check_model(d: &AiDefaults) -> String {
-    match (&d.model, d.tier) {
-        (Some(m), Tier::Quality) => m.clone(),
-        _ => recommended(d.provider, Tier::Quality).model.to_string(),
+/// when the defaults are on the Quality tier. A model with no known price
+/// falls back to the provider's recommended Quality model: a fact check only
+/// has a dollar limit, so it needs a price. `None` when the provider has no
+/// web search or nothing priced is available.
+fn fact_check_model(d: &AiDefaults, catalog: &Catalog, day: Date) -> Option<String> {
+    if !d.provider.supports_web_search() {
+        return None;
+    }
+    let recommended = recommended(d.provider, Tier::Quality).map(|r| r.model.to_string());
+    let chosen = match (&d.model, d.tier) {
+        (Some(m), Tier::Quality) => Some(m.clone()),
+        _ => recommended.clone().or_else(|| d.model.clone()),
+    };
+    let priced = |m: &String| catalog.price_for(d.provider, m, d.billing(), day).is_some();
+    chosen.filter(priced).or_else(|| recommended.filter(priced))
+}
+
+/// Why no fact check is possible with the defaults.
+fn unavailable(d: &AiDefaults, catalog: &Catalog, day: Date) -> String {
+    debug_assert!(fact_check_model(d, catalog, day).is_none());
+    if d.provider.supports_web_search() {
+        "Fact check needs a model with a known price. Pick one under AI setup.".into()
+    } else if d.provider == Provider::OpenaiCompatible {
+        "Fact check needs web search. Web search isn't available on a self-hosted server.".into()
+    } else {
+        format!("Fact check needs web search, which isn't available with {}.", d.provider)
+    }
+}
+
+/// Why the cost is only an estimate, for a provider with no published search price.
+fn search_price_note(p: Provider) -> Option<&'static str> {
+    match p {
+        Provider::Mistral => Some(
+            "Mistral doesn't publish a price for web search. Its search results are counted as input tokens \
+             (about 6,000 per search), so the cost is an estimate.",
+        ),
+        _ => None,
     }
 }
 
@@ -287,10 +320,13 @@ impl State {
             small(estimate_line(p.billing, &p.estimate)),
         ]
         .spacing(SPACE[1]);
+        if let Some(note) = search_price_note(p.provider) {
+            col = col.push(small(note.into()));
+        }
         if !p.web_search {
             col = col
                 .push(small("This model has no known web search price, so the check runs without web search.".into()));
-        } else if matches!(p.provider, Provider::Openai | Provider::Gemini) {
+        } else if matches!(p.provider, Provider::Openai | Provider::Gemini | Provider::Mistral) {
             col = col.push(small("Web searches can run slightly over the limit.".into()));
         }
         col = col.push(style::note(limit_line(p.billing, p.limit)));
@@ -318,18 +354,20 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// Google Fact Check key is stored; sends nothing.
 async fn plan(db: Db, catalog: Catalog, id: ArticleId) -> Result<Box<Plan>, String> {
     let d = ai_setup::defaults(&db).await?;
-    let (provider, billing, model) = (d.provider, d.billing(), fact_check_model(&d));
+    let today = jiff::ZonedDateTime::now().date();
+    let (provider, billing) = (d.provider, d.billing());
+    let model = fact_check_model(&d, &catalog, today).ok_or_else(|| unavailable(&d, &catalog, today))?;
     // The clickbait check plays no part in a fact check, so its key is not needed.
     let mut credentials = d;
     credentials.clickbait.enabled = false;
-    let ready = ai_setup::readiness(&credentials).await;
+    let ready = ai_setup::readiness(&db, &credentials).await;
     let has_google = blocking(|| matches!(secrets::google_factcheck_key(), Ok(Some(_)))).await?;
     let (article, text, limit) = db
         .call(move |s| -> juttusihti_core::Result<_> {
             Ok((s.article(id)?, s.article_text(id)?, s.fact_check_limit()?))
         })
         .await?;
-    let price = catalog.price_for(provider, &model, billing, jiff::ZonedDateTime::now().date());
+    let price = catalog.price_for(provider, &model, billing, today);
     let web_search = price.as_ref().is_none_or(|p| p.web_search_per_1k.is_some());
     // Without a search price the check runs without searches: estimate it so.
     let price = price.map(|p| Price { web_search_per_1k: p.web_search_per_1k.or(Some(0)), ..p });
@@ -372,8 +410,9 @@ async fn check(
     out: &mut iced::futures::channel::mpsc::Sender<Msg>,
 ) -> Result<FactCheck, Stopped> {
     use iced::futures::SinkExt;
-    let endpoint = research::endpoint(provider, billing).await?;
-    let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| Stopped::Failed(e.to_string()))?;
+    ai_run::model_to_send(&job.model).map_err(Stopped::Failed)?;
+    // A fact check never runs on a self-hosted server, so there is none to name.
+    let client = ai_run::client(provider, billing, None, &db).await.map_err(Stopped::Failed)?;
     let key = blocking(secrets::google_factcheck_key).await?.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not read the Google Fact Check key; checking without it");
         None
@@ -405,6 +444,7 @@ fn limit_line(billing: Billing, limit: Micros) -> String {
     match billing {
         Billing::ChatGptPlan => "Your ChatGPT plan's usage limits apply.".into(),
         Billing::ApiKey => format!("Limit {} per check", format_usd(limit)),
+        Billing::OwnServer => "No charge on your own server.".into(),
     }
 }
 
@@ -412,6 +452,7 @@ fn limit_line(billing: Billing, limit: Micros) -> String {
 fn estimate_line(billing: Billing, e: &FactCheckEstimate) -> String {
     match (billing, e.expected, e.conservative) {
         (Billing::ChatGptPlan, _, _) => "On your ChatGPT plan".into(),
+        (Billing::OwnServer, _, _) => "On your own server, no charge".into(),
         (_, Some(_), Some(_)) => format!(
             "About {}, at most about {}",
             cost_text(Some(billing), e.expected),
@@ -585,15 +626,79 @@ mod tests {
         assert!(!can_check(false, Some(""), &body), "empty feed content is no content");
     }
 
+    fn day() -> jiff::civil::Date {
+        "2026-12-19".parse().unwrap()
+    }
+
     #[test]
     fn fact_check_uses_quality_model() {
+        let c = Catalog::builtin();
         let p = Provider::Anthropic;
-        let fast = AiDefaults { provider: p, tier: Tier::Fast, model: Some("my-fast".into()), ..Default::default() };
-        assert_eq!(fact_check_model(&fast), recommended(p, Tier::Quality).model);
+        let q = recommended(p, Tier::Quality).unwrap().model;
+        let fast = AiDefaults { provider: p, tier: Tier::Fast, model: Some(q.into()), ..Default::default() };
+        assert_eq!(fact_check_model(&fast, &c, day()).unwrap(), q);
+        let other = recommended(p, Tier::Fast).unwrap().model;
+        let fast = AiDefaults { model: Some(other.into()), ..fast };
+        assert_eq!(fact_check_model(&fast, &c, day()).unwrap(), q);
         let quality = AiDefaults { tier: Tier::Quality, ..fast.clone() };
-        assert_eq!(fact_check_model(&quality), "my-fast");
+        assert_eq!(fact_check_model(&quality, &c, day()).unwrap(), other);
         let plain = AiDefaults { model: None, ..quality };
-        assert_eq!(fact_check_model(&plain), recommended(p, Tier::Quality).model);
+        assert_eq!(fact_check_model(&plain, &c, day()).unwrap(), q);
+    }
+
+    #[test]
+    fn fact_check_falls_back_to_priced_model() {
+        let c = Catalog::builtin();
+        let d = AiDefaults {
+            provider: Provider::Openai,
+            tier: Tier::Quality,
+            model: Some("gpt-unpriced".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            fact_check_model(&d, &c, day()).unwrap(),
+            recommended(Provider::Openai, Tier::Quality).unwrap().model
+        );
+    }
+
+    #[test]
+    fn mistral_checks_with_an_estimated_search_cost() {
+        let c = Catalog::builtin();
+        let d = AiDefaults { provider: Provider::Mistral, ..Default::default() };
+        assert_eq!(fact_check_model(&d, &c, day()).as_deref(), Some("mistral-small-2603"));
+        assert_eq!(
+            search_price_note(Provider::Mistral),
+            Some(
+                "Mistral doesn't publish a price for web search. Its search results are counted as input tokens \
+                 (about 6,000 per search), so the cost is an estimate."
+            )
+        );
+        for p in [Provider::Openai, Provider::Anthropic, Provider::Gemini] {
+            assert_eq!(search_price_note(p), None);
+        }
+    }
+
+    #[test]
+    fn fact_check_unavailable_on_servers() {
+        let c = Catalog::builtin();
+        let note = |provider| {
+            let d = AiDefaults { provider, model: Some("m".into()), ..Default::default() };
+            assert_eq!(fact_check_model(&d, &c, day()), None);
+            unavailable(&d, &c, day())
+        };
+        assert_eq!(
+            note(Provider::OpenaiCompatible),
+            "Fact check needs web search. Web search isn't available on a self-hosted server."
+        );
+        let none = AiDefaults { provider: Provider::Openai, model: None, tier: Tier::Quality, ..Default::default() };
+        assert!(fact_check_model(&none, &c, day()).is_some());
+        // A provider with no priced Quality model on offer.
+        let empty = Catalog::default();
+        assert_eq!(fact_check_model(&none, &empty, day()), None);
+        assert_eq!(
+            unavailable(&none, &empty, day()),
+            "Fact check needs a model with a known price. Pick one under AI setup."
+        );
     }
 
     fn plan(article: i64) -> Plan {
@@ -662,6 +767,12 @@ mod tests {
         assert_eq!(estimate_line(Billing::ApiKey, &estimate("x", None)), "Cost unknown");
         assert_eq!(limit_line(Billing::ApiKey, 1_000_000), "Limit $1.00 per check");
         assert_eq!(limit_line(Billing::ChatGptPlan, 1_000_000), "Your ChatGPT plan's usage limits apply.");
+    }
+
+    #[test]
+    fn own_server_lines_say_no_charge() {
+        assert_eq!(limit_line(Billing::OwnServer, 1_000_000), "No charge on your own server.");
+        assert_eq!(estimate_line(Billing::OwnServer, &estimate("x", None)), "On your own server, no charge");
     }
 
     fn result(verdicts: &[Verdict]) -> FactCheck {

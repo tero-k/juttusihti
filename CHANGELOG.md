@@ -9,6 +9,120 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+Ask your news a question and get an answer from the articles you choose. The relationship map now
+shows stories as rows, the timeline shows how much news each category got, and the map shows where
+the news happens. Mistral and your own servers join the AI providers.
+
+### Added
+
+- Mistral as an AI provider, with costs at list price and a clear message when a plan's API
+  allowance is used up.
+- Your own OpenAI-compatible servers (Ollama, llama.cpp, vLLM and others): any number, each with
+  an address and optional key, a Test connection button, and $0 cost for home addresses.
+- Model lists fetched from the providers (kept for a day, with a Refresh button), replacing the
+  fixed lists. Models with an unknown price can be used under a token limit and show their cost
+  as unknown.
+- The usage report has a server column.
+- Fact check on Mistral, with Mistral's web search. Mistral publishes no search price, so the
+  cost is an estimate and the panel says so.
+- Places on the map: places named by AI can be looked up on Wikidata, after an AI run and
+  with a Look up places button. Off until you turn it on (the Map says so, and nothing is
+  sent before). Only the place name, the search language and the IDs of the Wikidata items
+  found are sent. A built-in country list and places saved on this computer avoid requests;
+  saved places unused for 180 days are deleted. Results stay suggestions you can confirm,
+  place by hand or clear, and every place says where its coordinates came from. The map
+  credits Wikidata.
+- News by place: each place is one marker on the map with its number of stories, listed with
+  its country so places of the same name can be told apart. Click it to see
+  the stories beside the map and why each one is there, or open them in the reading list with
+  Show in reading list.
+- Ask your own question in AI analysis. AI answers it from the articles you choose and
+  nothing else: each point names its articles, and the answer says when they answer the question
+  only partly or not at all. It is on a new Answer tab in Check AI findings. Your question is sent
+  with each article's source and date.
+- Choose the language of written summaries and of answers to your own question: the same as the
+  articles, or always English. Set it under Result language on AI setup, which ✨ follows; changing it on
+  the AI analysis page does not change AI setup. A question can still ask for another language.
+  Runs saved before this go on as they were.
+- Help and the guide cover all of this, with new pictures made from demo news.
+
+### Changed
+
+- Custom analysis is now called AI analysis, and its page says who does the work: your AI
+  provider, not this computer.
+- AI analysis is now one short page with three questions: what you want to get, which
+  articles, and how. The number of articles and the cost update as you choose, and one button that
+  names the provider sends them; saving a session and approving it are gone. Earlier runs are listed
+  below with what they were for, and open in place.
+- The relationship map shows stories instead of a web of dots: a row per story, the oldest article
+  first, with how the articles are linked and how much later each one came. Long stories fold, the
+  same news from three or more sources shares a card, and nothing overlaps. Click a line to see why
+  AI linked two articles, and mark it correct or wrong there. People, organisations and places are
+  no longer drawn; the page's search finds them.
+- A story is made of duplicates, the same event and follow-ups. Looser links, such as "Related", no
+  longer join long stories together on the timeline.
+- The timeline shows your news by category: groups and their categories as rows, darker squares
+  for more news, and the headlines of a clicked square beside the grid. It stays readable with
+  many feeds and no longer stops at 2,000 articles. Its label and source lists hold only what has
+  news in the period, with counts.
+- Review is now called Check AI findings, says what it is for and what each choice changes, and
+  is optional. Names have one row each instead of one per article, clickbait and repeats come
+  first, and Undo takes back the latest choice.
+- The report on names that appear together also counts names nobody has checked, and shows how
+  many articles are confirmed.
+- AI setup is split into tabs: Default AI and limits, Sign-in and API keys, Your own servers,
+  and Fact check settings. On Sign-in and API keys each service folds to one line with its
+  status.
+- Refreshed the recommended models and prices; OpenAI's Quality model is now `gpt-6.2-sol`.
+- Fact check stays limited to models with a known price, and is not available on self-hosted
+  servers, which have no web search.
+- Building from source now needs Rust 1.89 (was 1.85).
+
+### Security
+
+- Plain `http` is accepted only for home addresses (your network, the computer itself,
+  Tailscale); the address is checked again before each run. Server keys are kept per server in
+  the system's secret store.
+
+### Fixed
+
+- Hiding a category no longer hides all uncategorized news from the article list as well.
+- Picking a label that only AI had suggested no longer empties the timeline.
+- AI findings marked wrong can be listed again and changed; they used to disappear for good.
+- Articles on a topic opens the articles that fit the topic, on a tab of their own in Check AI
+  findings that says how many there are. Before, they came last on the clickbait tab, which did
+  not count them.
+- Earlier runs lists a run with the number of articles its button said, not all it looked through.
+- Articles on a topic: a new topic is sent to the AI. Before, articles checked for one topic
+  counted as done for every other topic too.
+- Switching off Reuse earlier results really sends the articles again. Before, only the estimate
+  changed.
+- The estimate for linked stories no longer counts pairs that were already compared.
+- ✨ can write a summary or link stories when nothing else is ticked. Before, it said that every
+  article was already analyzed. Its button now gives the number of articles sent, also when some
+  already have results, and two quick presses start one run.
+- A run that stopped at its cost or token limit can go on: Earlier runs shows its limits in boxes
+  you can change, and Resume saves them with the run. Before, it stopped again at once. A run that
+  an earlier version stopped shows the boxes once it has been resumed and stops there again.
+- A model without a known price always needs a token limit, and AI analysis then names only that
+  limit. Before, it still showed the cost limit, which could not hold, and with the token limit
+  left empty nothing stopped the run.
+- A run cut off by closing the app can be resumed. Before, it showed as running for ever.
+- Resuming a run that stopped during a long written summary sends only the articles it had not
+  finished, and then puts the parts together. Before, the whole summary was made again.
+- A stored answer or summary that was damaged no longer stops every resume of its run. It is made
+  again from its saved parts.
+- A thin bright line no longer shows under the article picture at some window sizes.
+
+### Known issues
+
+- Answers to your own question and the Result language choice are new and have had little testing
+  with real providers. Check important points against the articles they name.
+- A feed date with a time-zone name outside RFC 822, such as `EET`, is read as UTC. Numeric
+  offsets like `+0200` are read correctly.
+
 ## [0.8.2] - 2026-12-19
 
 Juttusihti now shows its version and tells you, quietly, when a newer one is out. Search words
@@ -537,7 +651,8 @@ for Windows and Linux.
 - FTS5 has no Finnish stemmer: search inflected words with a prefix, such as
   `työttömyysturva*`.
 
-[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/tero-k/juttusihti/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/tero-k/juttusihti/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/tero-k/juttusihti/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/tero-k/juttusihti/compare/v0.7.9...v0.8.0

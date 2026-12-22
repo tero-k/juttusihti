@@ -4,6 +4,7 @@
 // window opens alongside the app; debug builds keep it for logs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_run;
 mod ai_setup;
 mod app;
 mod article_category;
@@ -16,11 +17,11 @@ mod fact_check;
 mod feeds_menu;
 mod format;
 mod full_article;
-mod graph_view;
 mod help;
 mod icons;
 mod labels;
 mod map_view;
+mod model_lists;
 mod organise;
 mod organise_compare;
 mod organise_simplify;
@@ -31,10 +32,16 @@ mod rail;
 mod reports;
 mod research;
 mod review;
+mod run_lock;
 mod secrets;
+mod servers_setup;
 mod settings;
 mod startup;
+mod story_row;
+mod story_view;
 mod style;
+mod timeline_grid;
+mod timeline_panel;
 mod timeline_view;
 mod update_check;
 
@@ -68,6 +75,14 @@ fn main() -> iced::Result {
         Err(e) => startup::fail(&startup::open_text(&db_path, &e)),
     };
     tracing::info!(path = %db_path.display(), "database opened");
+    // The database's own path, as runs use it for their locks; it can differ from `db_path` by a link.
+    if let Some(path) = store.conn().path() {
+        match run_lock::recover(&store, std::path::Path::new(path)) {
+            Ok(0) => {}
+            Ok(runs) => tracing::info!(runs, "runs cut off by closing the app can be resumed"),
+            Err(e) => tracing::warn!(error = %e, "could not look for runs cut off by closing the app"),
+        }
+    }
     // The renderer is chosen before the window exists. An explicit
     // ICED_BACKEND from the environment wins over the setting.
     if std::env::var_os("ICED_BACKEND").is_none() && settings::read(&store).is_ok_and(|v| v.cpu_renderer) {

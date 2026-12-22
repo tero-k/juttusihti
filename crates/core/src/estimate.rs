@@ -6,12 +6,13 @@
 //! counting can refine them later with the user's consent. Results are
 //! estimates with a range, never invoices.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{AnalysisConfig, Depth, Scope, Task};
+use crate::budget::{Limits, WorstCase};
 use crate::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 
 /// Local token approximation for one text. Calibrated loosely: ASCII text
@@ -38,6 +39,8 @@ const TOKENS_PER_LABEL: u64 = 5;
 const EXTRACT_BATCH: usize = 20;
 const PAIR_BATCH: usize = 10;
 const SUMMARY_CHUNK: usize = 40;
+/// A question's articles each carry their source and date.
+const ORIGIN_TOKENS: u64 = 17;
 
 /// Clickbait check: fixed criteria per request, and per headline its question.
 const CHECK_OVERHEAD: u64 = 400;
@@ -50,10 +53,16 @@ const OUT_HEADLINE: u64 = 30;
 const OUT_PAIR: u64 = 50;
 const OUT_CHUNK_SUMMARY: u64 = 500;
 const OUT_FINAL_SUMMARY: u64 = 2_000;
+/// The dates and the number of articles of a partial summary's group.
+const PART_DATES: u64 = 20;
+/// The number of articles of a partial answer's group.
+const PART_COUNT: u64 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
+    /// Answering the user's own question, its merge included.
+    Answer,
     /// Decisions API clickbait check before headline rewriting.
     ClickbaitCheck,
     Extraction,
@@ -65,6 +74,7 @@ pub enum Stage {
 impl Stage {
     pub fn label(self) -> &'static str {
         match self {
+            Stage::Answer => "Your question",
             Stage::ClickbaitCheck => "Clickbait check",
             Stage::Extraction => "Labels / entities / relevance",
             Stage::RelationshipValidation => "Related-story validation",
@@ -113,6 +123,10 @@ pub struct StageTotals {
 pub struct Estimate {
     pub stats: crate::analysis::ScopeStats,
     pub candidate_pairs: u64,
+    /// Distinct articles whose text would be sent. Estimates saved before it
+    /// was counted have 0.
+    #[serde(default)]
+    pub to_send: u64,
     pub stages: Vec<StageTotals>,
     pub requests: u64,
     pub scenarios: BTreeMap<Scenario, ScenarioTotals>,
@@ -122,6 +136,10 @@ pub struct Estimate {
     pub price_known: bool,
     pub price_source: Option<String>,
     pub warnings: Vec<String>,
+    /// Written by the run itself: the request that did not fit within its
+    /// limits, if that is what stopped it last.
+    #[serde(default)]
+    pub refused: Option<WorstCase>,
 }
 
 impl Estimate {
@@ -131,6 +149,29 @@ impl Estimate {
     pub fn conservative(&self) -> &ScenarioTotals {
         &self.scenarios[&Scenario::Conservative]
     }
+
+    /// Whether the run would reach its token limit, and before its cost limit.
+    /// Judged by the conservative scenario, as the warnings are.
+    pub fn reaches_token_limit_first(&self, limits: &Limits) -> bool {
+        let c = self.conservative();
+        let tokens = u128::from(c.usage.total());
+        let Some(max_tokens) = limits.max_tokens.map(u128::from).filter(|max| tokens > *max) else { return false };
+        match (limits.max_cost, c.cost) {
+            // The larger share of its limit runs out first.
+            (Some(max_cost), Some(cost)) => tokens * u128::from(max_cost) > u128::from(cost) * max_tokens,
+            _ => true,
+        }
+    }
+}
+
+/// Why a model without a known price may still run, or what is needed to run it.
+pub fn unknown_price_note(model: &str, max_tokens: Option<u64>) -> String {
+    match max_tokens {
+        Some(tokens) => format!(
+            "No price is known for {model}. This run is limited to {tokens} tokens, not by cost; its cost will show as unknown."
+        ),
+        None => format!("No price is known for {model}. Set a token limit under AI setup to run it."),
+    }
 }
 
 /// `max_tokens` for a request: room above the conservative scenario's
@@ -139,12 +180,54 @@ fn max_output(expected: u64) -> u64 {
     expected * 5 + 1_024
 }
 
+/// Tokens on top of the articles' text.
+#[derive(Clone, Copy, Default)]
+struct Extra {
+    per_request: u64,
+    per_article: u64,
+    /// For each group's result, in the merge.
+    per_part: u64,
+}
+
+/// Plans a read of every article: groups of them and then a merge of the
+/// groups' results, or one request when they fit in a single group. `sizes`
+/// are the articles' tokens. What `extra` adds goes out with the groups and
+/// again with the merge.
+fn plan_in_groups(out: &mut Vec<PlannedRequest>, sizes: &[u64], extra: Extra, group_stage: Stage, final_stage: Stage) {
+    let request = |stage, content_tokens, expected_output| PlannedRequest {
+        stage,
+        overhead_tokens: REQUEST_OVERHEAD,
+        content_tokens,
+        expected_output,
+        max_output: max_output(expected_output),
+    };
+    let with_extra = |tokens: u64, articles: usize| tokens + extra.per_request + extra.per_article * articles as u64;
+    let groups: Vec<u64> = sizes.chunks(SUMMARY_CHUNK).map(|c| with_extra(c.iter().sum::<u64>(), c.len())).collect();
+    match groups[..] {
+        [] => {}
+        [all] => out.push(request(final_stage, all, OUT_FINAL_SUMMARY)),
+        _ => {
+            out.extend(groups.iter().map(|&content| request(group_stage, content, OUT_CHUNK_SUMMARY)));
+            let parts = groups.len() as u64 * (OUT_CHUNK_SUMMARY + extra.per_part);
+            let merged = with_extra(parts, sizes.len());
+            out.push(request(final_stage, merged, OUT_FINAL_SUMMARY));
+        }
+    }
+}
+
 /// Builds the request plan for a scope.
 pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> Vec<PlannedRequest> {
     let mut out = Vec::new();
     let by_id: std::collections::HashMap<i64, &crate::analysis::ArticleRecord> =
         scope.records.iter().map(|r| (r.id, r)).collect();
     let record_tokens = |id: &i64| by_id.get(id).map_or(0, |r| approx_tokens(&r.prompt_text()) + RECORD_OVERHEAD);
+
+    // The question goes first, so a spending limit is least likely to cut it off.
+    if let Some(question) = config.question() {
+        let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id)).collect();
+        let extra = Extra { per_request: approx_tokens(question), per_article: ORIGIN_TOKENS, per_part: PART_COUNT };
+        plan_in_groups(&mut out, &sizes, extra, Stage::Answer, Stage::Answer);
+    }
 
     // Stage 0: the clickbait check classifies headlines that could be
     // rewritten. The Decisions API does not charge output tokens. The
@@ -217,35 +300,10 @@ pub fn plan(config: &AnalysisConfig, scope: &Scope, label_vocabulary: usize) -> 
     }
 
     // Stage 3: hierarchical summary over distinct articles.
-    if config.tasks.contains(&Task::Summary) && !scope.records.is_empty() {
-        let ids: Vec<i64> = scope.records.iter().map(|r| r.id).collect();
-        let chunks: Vec<&[i64]> = ids.chunks(SUMMARY_CHUNK).collect();
-        if chunks.len() == 1 {
-            out.push(PlannedRequest {
-                stage: Stage::FinalSummary,
-                overhead_tokens: REQUEST_OVERHEAD,
-                content_tokens: chunks[0].iter().map(record_tokens).sum(),
-                expected_output: OUT_FINAL_SUMMARY,
-                max_output: max_output(OUT_FINAL_SUMMARY),
-            });
-        } else {
-            for chunk in &chunks {
-                out.push(PlannedRequest {
-                    stage: Stage::ChunkSummaries,
-                    overhead_tokens: REQUEST_OVERHEAD,
-                    content_tokens: chunk.iter().map(record_tokens).sum(),
-                    expected_output: OUT_CHUNK_SUMMARY,
-                    max_output: max_output(OUT_CHUNK_SUMMARY),
-                });
-            }
-            out.push(PlannedRequest {
-                stage: Stage::FinalSummary,
-                overhead_tokens: REQUEST_OVERHEAD,
-                content_tokens: chunks.len() as u64 * OUT_CHUNK_SUMMARY,
-                expected_output: OUT_FINAL_SUMMARY,
-                max_output: max_output(OUT_FINAL_SUMMARY),
-            });
-        }
+    if config.tasks.contains(&Task::Summary) {
+        let sizes: Vec<u64> = scope.records.iter().map(|r| record_tokens(&r.id)).collect();
+        let extra = Extra { per_part: PART_DATES, ..Default::default() };
+        plan_in_groups(&mut out, &sizes, extra, Stage::ChunkSummaries, Stage::FinalSummary);
     }
     out
 }
@@ -308,6 +366,17 @@ fn scenario_totals(
     }
 }
 
+/// How many distinct articles have their text sent in a run over `scope`.
+fn articles_to_send(config: &AnalysisConfig, scope: &Scope) -> u64 {
+    // A summary and a question read every article, whatever is stored about it.
+    if config.tasks.contains(&Task::Summary) || config.question().is_some() {
+        return scope.records.len() as u64;
+    }
+    let mut ids: BTreeSet<i64> = scope.needs_processing.iter().copied().collect();
+    ids.extend(scope.candidates.iter().flat_map(|c| [c.a, c.b]));
+    ids.len() as u64
+}
+
 /// Estimates a run. `today` selects dated prices.
 pub fn estimate(
     config: &AnalysisConfig,
@@ -325,6 +394,7 @@ pub fn estimate(
         requests.iter().partition(|r| r.stage == Stage::ClickbaitCheck);
     let check_price =
         config.clickbait_check().and_then(|c| catalog.price_for(Provider::Openai, &c.model, Billing::ApiKey, today));
+    let main_cost_known = scenario_totals(&main, Scenario::Expected, price, false, caching_supported).cost.is_some();
     let scenarios: BTreeMap<Scenario, ScenarioTotals> =
         [Scenario::Optimistic, Scenario::Expected, Scenario::Conservative]
             .into_iter()
@@ -371,7 +441,7 @@ pub fn estimate(
             s.matched, config.max_articles, s.selected
         ));
     }
-    if config.tasks.is_empty() {
+    if config.tasks.is_empty() && config.question().is_none() {
         warnings.push("No analysis tasks are selected.".into());
     }
     match config.depth {
@@ -379,6 +449,9 @@ pub fn estimate(
             if config.tasks.contains(&Task::Summary) || config.tasks.contains(&Task::Entities) {
                 warnings
                     .push("Headlines alone give little factual context for summaries and entity extraction.".into());
+            }
+            if config.question().is_some() {
+                warnings.push("Headlines alone give little to answer a question from; answers will be thin.".into());
             }
         }
         Depth::HeadlinesAndDescriptions if s.selected > 0 && s.with_description * 2 < s.selected => {
@@ -436,8 +509,16 @@ pub fn estimate(
     match price {
         None => warnings.push(format!(
             "No price is known for {} on {}. Cost is unknown; you must accept that before a paid run.",
-            config.model, config.provider
+            config.model,
+            config.sent_to()
         )),
+        Some(_) if main_cost_known && expected_cost.is_none() => {
+            let check = config.clickbait_check().map_or("", |c| &c.model);
+            warnings.push(format!(
+                "No price is known for {check}, which does the clickbait check. The cost shown is unknown, and a cost \
+                 limit cannot stop the check."
+            ));
+        }
         Some(p) if expected_cost.is_none() => {
             warnings.push(format!("Pricing for {} is incomplete; cost is unknown.", p.model))
         }
@@ -470,6 +551,7 @@ pub fn estimate(
     Estimate {
         stats: scope.stats.clone(),
         candidate_pairs: scope.candidates.len() as u64,
+        to_send: articles_to_send(config, scope),
         stages,
         requests: requests.len() as u64,
         scenarios,
@@ -480,12 +562,25 @@ pub fn estimate(
             if p.manual { format!("manual price{verified}") } else { format!("{}{verified}", p.source) }
         }),
         warnings,
+        refused: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_price_note_names_token_limit() {
+        assert_eq!(
+            unknown_price_note("m1", Some(500_000)),
+            "No price is known for m1. This run is limited to 500000 tokens, not by cost; its cost will show as unknown."
+        );
+        assert_eq!(
+            unknown_price_note("m1", None),
+            "No price is known for m1. Set a token limit under AI setup to run it."
+        );
+    }
 
     #[test]
     fn token_approximation_counts_non_ascii_heavier() {

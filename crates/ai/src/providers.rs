@@ -13,14 +13,20 @@
 use juttusihti_core::pricing::{Provider, Usage};
 use serde_json::{Value, json};
 
+use crate::{chat_completions, conversations};
+
 use crate::{AiError, Auth, Endpoint, Outcome, Reply, Request, WebEvidence, WebSearch, WebSource};
 
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 
-pub fn auth_headers(provider: Provider, token: &str) -> Vec<(&'static str, String)> {
+/// Request headers for a credential. A server without a key gets none.
+pub fn auth_headers(provider: Provider, token: Option<&str>) -> Vec<(&'static str, String)> {
+    let Some(token) = token else { return Vec::new() };
     match provider {
         Provider::Anthropic => vec![("x-api-key", token.into()), ("anthropic-version", ANTHROPIC_VERSION.into())],
-        Provider::Openai => vec![("authorization", format!("Bearer {token}"))],
+        Provider::Openai | Provider::Mistral | Provider::OpenaiCompatible => {
+            vec![("authorization", format!("Bearer {token}"))]
+        }
         Provider::Gemini => vec![("x-goog-api-key", token.into())],
     }
 }
@@ -80,7 +86,7 @@ pub fn completion(e: &Endpoint, req: &Request) -> (String, Value) {
             // Claude thinks by default and the thinking counts toward
             // max_tokens, so without this small caps truncate the answer.
             Provider::Anthropic => body["output_config"]["effort"] = json!(effort),
-            Provider::Gemini => {}
+            Provider::Gemini | Provider::Mistral | Provider::OpenaiCompatible => {}
         }
     }
     (url, body)
@@ -116,6 +122,8 @@ pub fn has_effort(body: &Value) -> bool {
 fn add_search(e: &Endpoint, body: &mut Value, search: WebSearch) {
     let max_uses = search.max_uses;
     match e.provider {
+        // Mistral's search tool is part of the Conversations body; servers have none.
+        Provider::Mistral | Provider::OpenaiCompatible => {}
         Provider::Anthropic => {
             body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search", "max_uses": max_uses}]);
             // Search citations cannot be combined with structured outputs.
@@ -174,6 +182,13 @@ fn completion_body(e: &Endpoint, req: &Request) -> (String, Value) {
             }),
         ),
         Provider::Gemini => (format!("{}/v1beta/models/{}:generateContent", base(e), req.model), gemini_request(req)),
+        // Mistral's web search is only on the Conversations API.
+        Provider::Mistral if req.web_search.is_some() => {
+            (format!("{}/v1/conversations", base(e)), conversations::body(req))
+        }
+        Provider::Mistral | Provider::OpenaiCompatible => {
+            (format!("{}/v1/chat/completions", base(e)), chat_completions::body(req, true))
+        }
     }
 }
 
@@ -189,6 +204,8 @@ pub fn count_tokens(e: &Endpoint, req: &Request) -> (String, Value) {
             inner["model"] = json!(format!("models/{}", req.model));
             (format!("{}/v1beta/models/{}:countTokens", base(e), req.model), json!({"generateContentRequest": inner}))
         }
+        // No token counting endpoint on these.
+        Provider::Mistral | Provider::OpenaiCompatible => (String::new(), Value::Null),
     }
 }
 
@@ -196,6 +213,9 @@ pub fn parse_count(provider: Provider, v: &Value) -> Result<u64, AiError> {
     let field = match provider {
         Provider::Anthropic | Provider::Openai => &v["input_tokens"],
         Provider::Gemini => &v["totalTokens"],
+        Provider::Mistral | Provider::OpenaiCompatible => {
+            return Err(AiError::Unsupported("token counting is not available for this provider"));
+        }
     };
     field.as_u64().ok_or_else(|| AiError::Malformed("token count missing".into()))
 }
@@ -227,6 +247,30 @@ pub fn is_no_credit(body: &[u8]) -> bool {
     e["code"] == "insufficient_quota"
         || e["type"] == "insufficient_quota"
         || e["message"].as_str().is_some_and(|m| m.contains("no credits remaining"))
+}
+
+/// Whether a Gemini 429 body says the key's quota is used up (a daily or billing limit) rather
+/// than a per-minute limit. Google words both "exceeded your current quota". A daily quota is named
+/// as one (`...PerDay...`); otherwise a reply that says when to retry (`RetryInfo`) or names a
+/// per-minute quota is a short limit.
+pub fn is_gemini_quota_used_up(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else { return false };
+    let e = &v["error"];
+    let exhausted = e["status"] == "RESOURCE_EXHAUSTED"
+        || e["message"].as_str().is_some_and(|m| m.contains("exceeded your current quota"));
+    let details = e["details"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let quota_ids = || {
+        details
+            .iter()
+            .flat_map(|d| d["violations"].as_array().map(Vec::as_slice).unwrap_or_default())
+            .filter_map(|q| q["quotaId"].as_str())
+    };
+    // A daily quota is gone for the day, even though Google also says when to retry.
+    let per_day =
+        quota_ids().any(|id| id.contains("PerDay")) || e["message"].as_str().is_some_and(|m| m.contains("per day"));
+    let per_minute = quota_ids().any(|id| id.contains("PerMinute"))
+        || details.iter().any(|d| d["@type"].as_str().is_some_and(|t| t.ends_with("RetryInfo")));
+    exhausted && (per_day || !per_minute)
 }
 
 /// Reads a Responses API event stream (server-sent events) and returns the
@@ -301,13 +345,13 @@ pub fn final_response_from_stream(bytes: &[u8]) -> Result<Value, AiError> {
     Err(AiError::Unknown("the response stream ended before the answer was complete".into()))
 }
 
-fn u(v: &Value) -> u64 {
+pub(crate) fn u(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
 
 /// Parses model text as JSON. Tolerates a Markdown code fence or prose
 /// around one JSON object; the result is still validated by the caller.
-fn json_or_text(text: String) -> Outcome {
+pub(crate) fn json_or_text(text: String) -> Outcome {
     let t = text.trim();
     let unfenced = t
         .strip_prefix("```json")
@@ -415,6 +459,8 @@ fn gemini_web(cand: &Value) -> WebEvidence {
 
 pub fn parse_completion(provider: Provider, v: &Value) -> Result<Reply, AiError> {
     match provider {
+        Provider::Mistral if v["object"] == "conversation.response" => conversations::parse(v),
+        Provider::Mistral | Provider::OpenaiCompatible => chat_completions::parse(v),
         Provider::Anthropic => {
             let usage = &v["usage"];
             let usage = Usage {
@@ -588,6 +634,28 @@ mod tests {
         assert_eq!(b["generationConfig"]["responseJsonSchema"], r.schema);
     }
 
+    #[test]
+    fn server_url_has_single_v1() {
+        let e = Endpoint::server("http://h:1".into(), None, true);
+        assert_eq!(completion(&e, &req()).0, "http://h:1/v1/chat/completions");
+        let (url, _) = completion(&Endpoint::official(Provider::Mistral, "k".into()), &req());
+        assert_eq!(url, "https://api.mistral.ai/v1/chat/completions");
+    }
+
+    #[test]
+    fn server_without_key_sends_no_auth_header() {
+        assert!(auth_headers(Provider::OpenaiCompatible, None).is_empty());
+        let h = auth_headers(Provider::OpenaiCompatible, Some("abc"));
+        assert_eq!(h, vec![("authorization", "Bearer abc".to_string())]);
+    }
+
+    #[test]
+    fn count_tokens_unsupported_for_chat_providers() {
+        for p in [Provider::Mistral, Provider::OpenaiCompatible] {
+            assert!(matches!(parse_count(p, &json!({})), Err(AiError::Unsupported(_))));
+        }
+    }
+
     fn ep(p: Provider) -> Endpoint {
         Endpoint { provider: p, base_url: "http://x/".into(), auth: Auth::ApiKey("k".into()) }
     }
@@ -645,6 +713,16 @@ mod tests {
             br#"{"error":{"message":"You have no credits remaining. Add credits to continue using the API."}}"#
         ));
         assert!(!is_no_credit(br#"{"error":{"code":"rate_limit_exceeded","type":"requests","message":"slow down"}}"#));
+        assert!(is_gemini_quota_used_up(
+            br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"m","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}"#
+        ));
+        assert!(!is_gemini_quota_used_up(
+            br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"m","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel"}]}]}}"#
+        ));
+        // The free tier's daily limit also says when to retry; the day's quota is still gone.
+        assert!(is_gemini_quota_used_up(
+            br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details.\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.8-flash","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_content_free_tier_requests","quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"35s"}]}}"#
+        ));
     }
 
     #[test]

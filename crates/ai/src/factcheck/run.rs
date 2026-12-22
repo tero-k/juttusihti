@@ -34,7 +34,7 @@ const CLAIMS_IN_FLIGHT: usize = 3;
 fn claims_in_flight(billing: Billing) -> usize {
     match billing {
         Billing::ChatGptPlan => MAX_CLAIMS,
-        Billing::ApiKey => CLAIMS_IN_FLIGHT,
+        Billing::ApiKey | Billing::OwnServer => CLAIMS_IN_FLIGHT,
     }
 }
 /// Published fact checks passed to the model per claim.
@@ -286,7 +286,7 @@ impl Run<'_> {
             *total = total.zip(cost).map(|(a, b)| a + b);
         }
         let (provider, model) = (self.client.provider(), &self.job.model);
-        if let Err(e) = lock(self.db).record_usage(None, provider, model, operation, usage, reasoning, cost) {
+        if let Err(e) = lock(self.db).record_usage(None, provider, model, operation, usage, reasoning, cost, None) {
             tracing::error!(error = %e, "could not write usage ledger");
         }
     }
@@ -601,7 +601,7 @@ fn is_wikipedia_host(host: &str) -> bool {
 /// A provider failure in words the user can act on.
 fn provider_message(e: &AiError, billing: Billing) -> String {
     match e {
-        AiError::NoCredit(_) => format!("{}, then check again.", crate::NO_CREDIT),
+        AiError::NoCredit(m) => crate::then(m, "then check again"),
         AiError::PlanLimit(m) => format!("ChatGPT plan usage limit reached ({m})."),
         AiError::Status { status: 401 | 403, .. } if billing == Billing::ChatGptPlan => {
             "OpenAI rejected the ChatGPT sign-in; sign in again under AI setup.".into()

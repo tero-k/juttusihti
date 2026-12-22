@@ -7,22 +7,22 @@ use std::collections::{BTreeSet, HashMap};
 use iced::widget::{Space, button, checkbox, column, container, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill};
 use juttusihti_ai::simplify;
-use juttusihti_ai::{Client, RetryPolicy};
 use juttusihti_core::ai_defaults::AiDefaults;
 use juttusihti_core::budget::Limits;
 use juttusihti_core::categories::{CategoryId, GroupId};
 use juttusihti_core::category_compare::COMPARE_KIND;
 use juttusihti_core::category_simplify::{DraftTarget, GroupPreview, SimplifyDraft, SimplifyInput};
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage};
+use juttusihti_core::servers::ServerId;
 use juttusihti_core::store::Store;
 
+use crate::ai_run::{cost_text, thousands};
 use crate::db::Db;
 use crate::icons::{Icon, icon};
 use crate::organise::Msg;
-use crate::organise_compare::{limit_line, over_limit, run_limits};
-use crate::research::{cost_text, thousands};
+use crate::organise_compare::{limit_line, over_limit, run_limits, unknown_note};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
-use crate::{ai_setup, research};
+use crate::{ai_run, ai_setup};
 
 /// Why Simplify cannot start while a comparison is pending or running.
 pub const FINISH_COMPARE: &str = "Finish or cancel the comparison first.";
@@ -37,6 +37,8 @@ pub const NOTHING_TO_MERGE: &str = "The AI found nothing to merge. Nothing was s
 #[derive(Debug, Clone)]
 pub struct SimplifyPlan {
     pub provider: Provider,
+    /// The self-hosted server, when the provider is one.
+    pub server: Option<ServerId>,
     pub billing: Billing,
     pub model: String,
     /// Exactly what is sent.
@@ -56,8 +58,9 @@ impl SimplifyPlan {
         let cost = price.as_ref().and_then(|p| p.cost(&worst, false));
         Self {
             provider: d.provider,
+            server: d.server,
             billing: d.billing(),
-            model: d.model(),
+            model: d.model().unwrap_or_default(),
             input,
             tokens: worst.total(),
             cost,
@@ -104,7 +107,7 @@ impl SimplifyPlan {
     }
 
     pub fn limit_line(&self) -> String {
-        limit_line(self.billing, &self.limits)
+        limit_line(self.billing, self.cost, &self.limits)
     }
 }
 
@@ -123,9 +126,10 @@ pub async fn plan(db: Db, catalog: Catalog, groups: Vec<Option<GroupId>>) -> Res
     let mut d = ai_setup::defaults(&db).await?;
     // The clickbait check plays no part here, so its key is not needed.
     d.clickbait.enabled = false;
-    let ready = ai_setup::readiness(&d).await;
+    let ready = ai_setup::readiness(&db, &d).await;
     let input = db.call(move |s| s.simplify_input(&groups)).await?;
-    let price = catalog.price_for(d.provider, &d.model(), d.billing(), jiff::ZonedDateTime::now().date());
+    let price =
+        catalog.price_for(d.provider, &d.model().unwrap_or_default(), d.billing(), jiff::ZonedDateTime::now().date());
     Ok(Box::new(SimplifyPlan::build(&d, input, price, ready)))
 }
 
@@ -144,11 +148,11 @@ pub(crate) fn keep(s: &Store, draft: &SimplifyDraft, provider: Provider, model: 
 
 /// Sends the consented request and saves the validated answer as the pending draft.
 pub async fn run(db: Db, plan: SimplifyPlan) -> Result<(i64, SimplifyDraft), String> {
-    let endpoint = research::endpoint(plan.provider, plan.billing).await?;
-    let client = Client::new(endpoint, RetryPolicy::default()).map_err(|e| e.to_string())?;
-    let draft = simplify::propose(&client, &plan.model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
+    let model = ai_run::model_to_send(&plan.model)?;
+    let client = ai_run::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
+    let draft = simplify::propose(&client, &model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| client.describe_error(&model, &e))?;
     let (saved, provider, model) = (draft.clone(), plan.provider, plan.model.clone());
     let id = db.call(move |s| keep(s, &saved, provider, &model)).await?;
     Ok((id, draft))
@@ -175,6 +179,9 @@ pub fn view_panel(panel: &SimplifyPanel) -> Element<'_, Msg> {
                 style::note(p.limit_line()),
             ]
             .spacing(SPACE[1]);
+            if let Some(note) = unknown_note(p.billing, p.cost, &p.model, &p.limits) {
+                col = col.push(small(note));
+            }
             let blocker = p.blocker();
             if let Some(why) = &blocker {
                 col = col.push(text(why.clone()).size(SIZE_SMALL).style(style::danger));
@@ -546,7 +553,7 @@ mod tests {
 
     fn plan(input: SimplifyInput) -> SimplifyPlan {
         let d = AiDefaults { billing: Billing::ChatGptPlan, ..Default::default() };
-        let price = Some(Price::chatgpt_plan(&d.model()));
+        let price = Some(Price::chatgpt_plan(&d.model().unwrap_or_default()));
         SimplifyPlan::build(&d, input, price, Ok(()))
     }
 
