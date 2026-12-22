@@ -792,6 +792,29 @@ fn limits_are_saved_only_for_the_run_that_was_shown() {
 }
 
 #[test]
+fn a_run_without_a_known_price_is_never_saved_without_a_token_limit() {
+    let mut s = seeded();
+    let limits =
+        Limits { max_tokens: Some(10_000), max_cost: Some(250_000), max_calls: None, allow_unknown_cost: true };
+    let cfg = AnalysisConfig { limits, ..config(&[Task::Labels]) };
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let e = estimate(&cfg, &scope, 0, &Catalog::builtin(), today());
+    let id = s.save_estimated_session(&cfg, &scope.selected_ids, &e).unwrap();
+    let saved = |s: &Store| serde_json::from_value::<AnalysisConfig>(s.session(id).unwrap().config).unwrap().limits;
+    let without = Limits { max_tokens: None, ..limits };
+    s.set_refused_request(id, Some(WorstCase { tokens: 5_000, cost: None })).unwrap();
+    let why = s.approve_limits(id, &limits, &without).unwrap_err().to_string();
+    assert!(why.contains("token limit"), "{why}");
+    assert_eq!(saved(&s), limits);
+    let more = Limits { max_tokens: Some(20_000), ..limits };
+    assert!(s.approve_limits(id, &limits, &more).unwrap());
+    // With a known price the cost limit holds.
+    s.set_refused_request(id, Some(WorstCase { tokens: 5_000, cost: Some(1) })).unwrap();
+    assert!(s.approve_limits(id, &more, &without).unwrap());
+    assert_eq!(saved(&s), without);
+}
+
+#[test]
 fn a_refused_request_is_kept_with_the_estimate() {
     let mut s = seeded();
     let cfg = config(&[Task::Labels]);

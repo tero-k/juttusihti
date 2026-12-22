@@ -510,7 +510,8 @@ what they cost.
 What a run has already used still counts towards its own limits. A run that stopped at its token or
 cost limit shows both there, in boxes you can change, and says how much it needs at least.
 **Resume with &lt;provider&gt;** works once the limits leave room, and saves them with the run. The app
-never raises a limit by itself.
+never raises a limit by itself. If the model's price is not known, a cost limit could not stop the
+run, so there is only the token box and it cannot be left empty.
 
 ## Check AI findings
 

@@ -27,6 +27,14 @@ impl Limits {
     }
 }
 
+impl WorstCase {
+    /// Whether some limit in `limits` can stop a run of requests like this one. Without a known
+    /// price only a token limit can: the guard lets an accepted unknown cost pass a cost limit.
+    pub fn can_be_limited_by(&self, limits: &Limits) -> bool {
+        self.cost.is_some() || limits.max_tokens.is_some()
+    }
+}
+
 /// The most a request can use: its prompt and the longest reply it allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorstCase {

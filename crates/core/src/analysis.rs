@@ -838,8 +838,10 @@ impl Store {
     /// Saves the limits approved with the press that starts or resumes a run.
     /// `shown` are the limits the user saw. False, and nothing is changed, if
     /// the run has others by now or cannot start: another window has run it.
+    /// An error if a run without a known price would lose its token limit.
     pub fn approve_limits(&self, session: i64, shown: &budget::Limits, new: &budget::Limits) -> Result<bool> {
-        let status = self.session(session)?.status;
+        let rec = self.session(session)?;
+        let status = rec.status;
         let stored: String =
             self.conn()
                 .query_row("SELECT config_json FROM analysis_sessions WHERE id = ?1", [session], |r| r.get(0))?;
@@ -849,6 +851,10 @@ impl Store {
         }
         if new == shown {
             return Ok(true);
+        }
+        let estimate = rec.estimate.map(serde_json::from_value::<crate::estimate::Estimate>).transpose()?;
+        if estimate.and_then(|e| e.refused).is_some_and(|next| !next.can_be_limited_by(new)) {
+            return Err(crate::Error::Invalid("a model without a known price needs a token limit".into()));
         }
         // Only the limits: what this version does not know in the rest stays.
         let mut changed: serde_json::Value = serde_json::from_str(&stored)?;

@@ -1,16 +1,20 @@
 //! A run that stopped at its own limits: new limits for it, which are saved by the press that
 //! resumes it and by nothing else.
 
-use iced::Element;
 use iced::widget::{column, row, text, text_input};
+use iced::{Center, Element};
 use juttusihti_core::budget::{Limits, Totals, WorstCase};
 use juttusihti_core::pricing::Micros;
 
-use super::form::{Problem, limit_usd, parse_cost_limit, parse_token_limit};
+use super::form::{Field, Problem, limit_usd, parse_cost_limit, parse_token_limit};
 use super::runs::SessionDetail;
 use super::{Msg, State};
 use crate::ai_run::thousands;
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
+
+/// Beside the token box of a run whose model has no known price. It has no cost box, as a cost
+/// limit there would stop nothing.
+const UNPRICED: &str = "The price of this model is not known, so only the token limit can stop the run.";
 
 /// What was typed into a run's limits; none for a box that still shows the saved one.
 #[derive(Debug, Clone, Default)]
@@ -20,9 +24,13 @@ pub struct Typed {
 }
 
 impl Typed {
-    /// `saved` with what was typed instead, checked as in step 3.
-    fn limits(&self, saved: Limits) -> Result<Limits, Problem> {
+    /// `saved` with what was typed instead, checked as in step 3. A run without a known price
+    /// also keeps a token limit; `next` is the request it could not send.
+    fn limits(&self, saved: Limits, next: WorstCase) -> Result<Limits, Problem> {
         let max_tokens = self.tokens.as_deref().map_or(Ok(saved.max_tokens), parse_token_limit)?;
+        if !next.can_be_limited_by(&Limits { max_tokens, ..saved }) {
+            return Err(Problem { field: Field::Tokens, text: "Enter a token limit.".into() });
+        }
         let max_cost = self.cost.as_deref().map_or(Ok(saved.max_cost), parse_cost_limit)?;
         Ok(Limits { max_tokens, max_cost, ..saved })
     }
@@ -72,7 +80,7 @@ impl State {
     pub(super) fn limits_to_start(&self, d: &SessionDetail) -> Option<Limits> {
         let saved = d.config.limits;
         let Some(next) = d.stopped_at_limit() else { return Some(saved) };
-        let new = self.typed_limits.get(&d.id).cloned().unwrap_or_default().limits(saved).ok()?;
+        let new = self.typed_limits.get(&d.id).cloned().unwrap_or_default().limits(saved, next).ok()?;
         new.leave_room(&d.spent, next).then_some(new)
     }
 
@@ -81,7 +89,7 @@ impl State {
         let button = d.view_start(!self.busy() && self.limits_to_start(d).is_some());
         let Some(next) = d.stopped_at_limit() else { return button };
         let typed = self.typed_limits.get(&d.id).cloned().unwrap_or_default();
-        let new = typed.limits(d.config.limits);
+        let new = typed.limits(d.config.limits, next);
         let (tokens, cost) = typed.shown(&d.config.limits);
         let field = |label: String, value: &str, on: fn(i64, String) -> Msg| {
             let id = d.id;
@@ -93,11 +101,12 @@ impl State {
                 .width(130);
             column![style::note(label), input].spacing(SPACE[0])
         };
-        let fields = row![
-            field(format!("Maximum tokens ({} used)", thousands(d.spent.tokens)), &tokens, Msg::RunTokens),
-            field(format!("Maximum cost, USD ({})", used_cost(&d.spent)), &cost, Msg::RunCost),
-        ]
-        .spacing(SPACE[3]);
+        let tokens = field(format!("Maximum tokens ({} used)", thousands(d.spent.tokens)), &tokens, Msg::RunTokens);
+        let cost = match next.cost {
+            Some(_) => field(format!("Maximum cost, USD ({})", used_cost(&d.spent)), &cost, Msg::RunCost).into(),
+            None => Element::from(style::note(UNPRICED)),
+        };
+        let fields = row![tokens, cost].spacing(SPACE[3]).align_y(Center);
         let least = |limits: &Limits| {
             let least = at_least(limits, &d.spent, next);
             format!(
@@ -207,6 +216,24 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_a_known_price_keeps_a_token_limit() {
+        // As ✨ sends it: unknown pricing goes ahead only because there is a token limit.
+        let saved_limits = Limits { allow_unknown_cost: true, ..limits(10_000, 250_000) };
+        let (mut st, id) = stopped(saved_limits, Some(WorstCase { tokens: 5_000, cost: None }));
+        let can = |st: &State| st.limits_to_start(st.detail(id).unwrap());
+        for typed in ["", "  "] {
+            let _ = st.update(Msg::RunTokens(id, typed.into()));
+            assert_eq!(can(&st), None, "nothing would stop the run");
+            assert_eq!(st.update(Msg::Start(id)).units(), 0);
+            assert!(st.run.is_none());
+            let _ = st.view();
+        }
+        let _ = st.update(Msg::RunTokens(id, "13000".into()));
+        assert_eq!(can(&st), Some(Limits { max_tokens: Some(13_000), ..saved_limits }));
+        assert!(st.update(Msg::Start(id)).units() > 0);
+    }
+
+    #[test]
     fn other_paused_runs_resume_as_they_are() {
         // Paused by the user; and stopped at a request that fits, now that the others are done.
         for (max, refused) in [(10_000, None), (13_000, Some(NEXT))] {
@@ -261,7 +288,7 @@ mod tests {
     fn a_box_shows_the_saved_limit_until_it_is_typed_in() {
         let l = limits(10_000, 1_234_567);
         assert_eq!(Typed::default().shown(&l), ("10000".into(), "1.23".into()));
-        assert_eq!(Typed::default().limits(l).unwrap(), l, "exactly the saved one, not as it is shown");
+        assert_eq!(Typed::default().limits(l, NEXT).unwrap(), l, "exactly the saved one, not as it is shown");
         assert_eq!(Typed::default().shown(&Limits::default()), (String::new(), String::new()));
     }
 }
