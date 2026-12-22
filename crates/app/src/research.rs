@@ -17,6 +17,7 @@ use juttusihti_core::servers::{Server, ServerId};
 use juttusihti_core::store::Store;
 use juttusihti_core::{ArticleId, Feed, Folder, Label};
 
+mod figures;
 mod form;
 mod page;
 mod runs;

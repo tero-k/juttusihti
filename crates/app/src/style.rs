@@ -701,6 +701,7 @@ mod tests {
             ("app.rs", include_str!("app.rs")),
             ("reports.rs", include_str!("reports.rs")),
             ("research.rs", include_str!("research.rs")),
+            ("research/figures.rs", include_str!("research/figures.rs")),
             ("research/page.rs", include_str!("research/page.rs")),
             ("research/runs.rs", include_str!("research/runs.rs")),
             ("review.rs", include_str!("review.rs")),

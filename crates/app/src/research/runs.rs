@@ -9,8 +9,8 @@ use juttusihti_core::estimate::Estimate;
 use juttusihti_core::review::ReviewCounts;
 use juttusihti_core::store::Store;
 
+use super::figures::view_progress;
 use super::form::{first_line, sends_text};
-use super::page::view_progress;
 use super::{Msg, State, plural};
 use crate::ai_run::{cost_text, paid_with, place_lookups_on, places_note, thousands};
 use crate::app::Screen;
