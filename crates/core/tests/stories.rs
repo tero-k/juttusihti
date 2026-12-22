@@ -218,6 +218,21 @@ fn hidden_categories_hold_the_story_together() {
     assert!(t.all().is_empty(), "one article is no story");
 }
 
+/// The strong link leads to a hidden article, so the loose one is what is left to show.
+#[test]
+fn a_loose_link_shows_when_the_strong_one_is_hidden() {
+    let mut t = Test::new();
+    let secret = t.s.create_category("Secret").unwrap();
+    let (a, b) = (t.add("a", NOW), t.add_in(0, "b", NOW + 1, &["Secret"]));
+    let c = t.add("c", NOW + 2);
+    t.same(a, b);
+    let loose = t.link(a, c, RelationshipKind::Related, 0.9);
+    t.s.set_category_hidden(secret, true).unwrap();
+    let stories = t.all();
+    assert_eq!(stories.iter().map(ids).collect::<Vec<_>>(), [[a, c]]);
+    assert_eq!(stories[0].links.iter().map(|l| l.id).collect::<Vec<_>>(), [loose]);
+}
+
 #[test]
 fn three_sources_become_one_card() {
     let cards = |at: [i64; 3], feeds: [usize; 3], kind: RelationshipKind| {

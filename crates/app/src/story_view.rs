@@ -1,6 +1,8 @@
 //! Relationship map: which articles belong together, a story per row, the oldest on the left.
 
 use std::collections::HashSet;
+use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use iced::widget::{Space, column, container, operation, pick_list, row, rule, scrollable, sensor, text, text_input};
 use iced::{Center, Element, Fill, Size, Task as Cmd};
@@ -16,7 +18,9 @@ use crate::style::{self, SIZE_SMALL, SPACE};
 use crate::timeline_view::Choice;
 
 const LIST_ID: &str = "stories";
-const NOT_LINKED: &str = "This article is not linked to any other.";
+const NOT_LINKED: &str = "This article has no links to show.";
+/// After a decision, another link may have moved under the pointer.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// A folded row shows this many related stories.
 const RELATED_SHOWN: usize = 3;
 
@@ -171,10 +175,13 @@ pub struct State {
     why: Option<Why>,
     /// What the last decision did, and how to take it back.
     done: Option<(String, ReviewUndo)>,
+    decided: Option<Instant>,
     size: Option<Size>,
     /// Where the page is scrolled to, to return there after reading an article.
     at: f32,
     run: u64,
+    /// The newest load has not answered yet, so the rows are old.
+    waiting: bool,
     error: Option<String>,
 }
 
@@ -194,6 +201,11 @@ fn load_rows(s: &Store, q: &Query) -> juttusihti_core::Result<Loaded> {
         nodes.filter(|n| !n.hidden).map(|n| (n.category.id, n.category.name.clone())).collect();
     categories.sort_by_cached_key(|c| c.1.to_lowercase());
     Ok(Loaded { rows: map.stories.into_iter().map(Row::new).collect(), any_links: map.any_links, categories })
+}
+
+/// How far down a list can be scrolled.
+fn last_scroll(heights: &[f32], view: f32) -> f32 {
+    (heights.iter().sum::<f32>() - view).max(0.0)
 }
 
 fn scroll_to(y: f32) -> Cmd<Msg> {
@@ -219,9 +231,11 @@ impl State {
             notice: None,
             why: None,
             done: None,
+            decided: None,
             size: None,
             at: 0.0,
             run: 0,
+            waiting: false,
             error: None,
         }
     }
@@ -233,6 +247,7 @@ impl State {
 
     fn reload(&mut self) -> Cmd<Msg> {
         self.run += 1;
+        self.waiting = true;
         let (db, run, q) = (self.db.clone(), self.run, self.query());
         Cmd::perform(async move { db.call(move |s| load_rows(s, &q).map(Box::new)).await }, move |r| {
             Msg::Loaded(run, r)
@@ -295,7 +310,7 @@ impl State {
 
     /// Scrolls to the article asked for, once its row and the page's size are known.
     fn go(&mut self) -> Cmd<Msg> {
-        let (Some(id), Some(_)) = (self.going_to, self.size) else { return Cmd::none() };
+        let (Some(id), Some(size), false) = (self.going_to, self.size, self.waiting) else { return Cmd::none() };
         self.going_to = None;
         let Some(i) = self.row_of(id) else {
             self.notice = Some(NOT_LINKED.into());
@@ -311,8 +326,16 @@ impl State {
         if !seen {
             self.open.insert(r.key());
         }
-        self.at = self.heights()[..i].iter().sum();
+        let heights = self.heights();
+        self.at = heights[..i].iter().sum::<f32>().min(last_scroll(&heights, size.height));
         scroll_to(self.at)
+    }
+
+    /// The rows to build. A list that fits, or got shorter, does not say that it moved, so the
+    /// remembered place may lie past its end.
+    fn in_sight(&self, heights: &[f32]) -> Range<usize> {
+        let view = self.size.map_or(0.0, |s| s.height);
+        visible(heights, self.at.min(last_scroll(heights, view)), view)
     }
 
     /// The links of a row whose reasons are open.
@@ -344,9 +367,14 @@ impl State {
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
             Msg::Loaded(run, _) if run != self.run => {}
-            Msg::Loaded(_, Err(e)) => self.error = Some(e),
+            Msg::Loaded(_, Err(e)) => {
+                self.waiting = false;
+                self.going_to = None;
+                self.error = Some(e);
+            }
             Msg::Loaded(_, Ok(found)) => {
                 let Loaded { rows, any_links, categories } = *found;
+                self.waiting = false;
                 self.error = None;
                 self.loaded = true;
                 self.categories = categories;
@@ -383,9 +411,7 @@ impl State {
             }
             Msg::Sized(size) => {
                 self.size = Some(size);
-                if self.loaded {
-                    return self.go();
-                }
+                return self.go();
             }
             Msg::Scrolled(y) => self.at = y,
             Msg::Toggle(key) => {
@@ -400,6 +426,7 @@ impl State {
             }
             Msg::GoTo(id) => return self.focus_article(id),
             Msg::Why(why) => self.why = (self.why.as_ref() != Some(&why)).then_some(why),
+            Msg::Decide(..) if self.decided.is_some_and(|at| at.elapsed() < DOUBLE_CLICK) => {}
             Msg::Decide(id, status) => {
                 let db = self.db.clone();
                 return Cmd::perform(
@@ -409,6 +436,7 @@ impl State {
             }
             Msg::Decided(_, Err(e)) | Msg::Undone(Err(e)) => self.error = Some(e),
             Msg::Decided(status, Ok(undo)) => {
+                self.decided = Some(Instant::now());
                 // A second click on the same button changes nothing; the first one can still be undone.
                 if !undo.is_empty() {
                     let word = if status == Status::Rejected { "wrong" } else { "correct" };
@@ -503,7 +531,7 @@ impl State {
 
     fn view_rows(&self) -> Element<'_, Msg> {
         let heights = self.heights();
-        let seen = visible(&heights, self.at, self.size.map_or(0.0, |s| s.height));
+        let seen = self.in_sight(&heights);
         let above: f32 = heights[..seen.start].iter().sum();
         let below: f32 = heights[seen.end..].iter().sum();
         let mut col = column![Space::new().height(above)].width(Fill);
@@ -555,14 +583,14 @@ mod tests {
         feed: i64,
     }
 
-    /// An empty page 700 pixels wide, where two cards fit.
+    /// An empty page 700 pixels wide, where two cards fit, and lower than one row.
     fn test() -> Test {
         let s = Store::open_in_memory().unwrap();
         let feed = s
             .add_feed(&NewFeed { url: "https://f.example/rss".into(), title: "Yle".into(), ..Default::default() })
             .unwrap();
         let mut st = State::new(Db::new(s));
-        let _ = st.update(Msg::Sized(Size::new(700.0 + 2.0 * SPACE[3], 500.0)));
+        let _ = st.update(Msg::Sized(Size::new(700.0 + 2.0 * SPACE[3], 100.0)));
         Test { st, feed }
     }
 
@@ -713,11 +741,52 @@ mod tests {
         t.st.size = None;
         t.focus(old[0]);
         assert_eq!(t.st.at, 0.0);
-        let _ = t.st.update(Msg::Sized(Size::new(1000.0, 500.0)));
+        let _ = t.st.update(Msg::Sized(Size::new(1000.0, 100.0)));
         assert_eq!(t.st.at, t.st.heights()[0]);
         let _ = t.st.update(Msg::Scrolled(0.0));
-        let _ = t.st.update(Msg::Sized(Size::new(1100.0, 500.0)));
+        let _ = t.st.update(Msg::Sized(Size::new(1100.0, 100.0)));
         assert_eq!(t.st.at, 0.0, "only once");
+    }
+
+    /// The page reports its size each time it is shown, often before the rows asked for are there.
+    #[test]
+    fn focus_waits_for_its_own_rows() {
+        let mut t = test();
+        t.story("new", 2, 1);
+        let old = t.story("old", 2, 60);
+        t.load();
+        let _ = t.st.focus_article(old[0]);
+        let _ = t.st.update(Msg::Sized(Size::new(1000.0, 100.0)));
+        assert_eq!(t.st.notice, None);
+        t.settle();
+        assert_eq!((t.st.at, &t.st.notice), (t.st.heights()[0], &None));
+        // A load that fails must not make a later one jump.
+        let _ = t.st.focus_article(old[0]);
+        let _ = t.st.update(Msg::Loaded(t.st.run, Err("no disk".into())));
+        t.load();
+        assert_eq!(t.st.at, 0.0);
+    }
+
+    /// A list that fits never says that it was scrolled, so an old position must not hide rows.
+    #[test]
+    fn a_list_that_fits_shows_all_its_rows() {
+        let mut t = test();
+        t.story("a", 2, 1);
+        let b = t.story("b", 2, 2);
+        t.load();
+        assert_eq!(t.st.in_sight(&t.st.heights()), 0..2);
+        t.st.at = 5_000.0;
+        assert_eq!(t.st.in_sight(&t.st.heights()), 0..2, "past the end");
+        let _ = t.st.update(Msg::Sized(Size::new(1000.0, 900.0)));
+        t.focus(b[0]);
+        assert_eq!((t.st.at, t.st.in_sight(&t.st.heights())), (0.0, 0..2));
+        for i in 0..8 {
+            t.story(&format!("c{i}"), 2, 3 + i);
+        }
+        t.load();
+        t.st.at = 5_000.0;
+        let seen = t.st.in_sight(&t.st.heights());
+        assert!(seen.start < 5 && seen.end == 10, "a full page of them: {seen:?}");
     }
 
     #[test]
@@ -882,6 +951,19 @@ mod tests {
         t.decide(id, Status::Confirmed);
         t.undo();
         assert_eq!(t.st.rows[0].story.links[0].status, Status::Suggested);
+    }
+
+    /// The reload moves the next link under the pointer.
+    #[test]
+    fn a_double_click_does_not_decide_on_the_next_link() {
+        let mut t = test();
+        let (a, b) = (t.add("a", 2, &[]), t.add("b", 1, &[]));
+        let (first, next) = (t.link(a, b, RelationshipKind::SameEvent), t.link(a, b, RelationshipKind::Related));
+        t.load();
+        t.decide(first, Status::Rejected);
+        assert_eq!(t.st.update(Msg::Decide(next, Status::Rejected)).units(), 0);
+        t.st.decided = None; // Some time later.
+        assert_eq!(t.st.update(Msg::Decide(next, Status::Rejected)).units(), 1);
     }
 
     #[test]

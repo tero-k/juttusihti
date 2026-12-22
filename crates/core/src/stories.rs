@@ -191,6 +191,12 @@ impl Store {
         let mut groups = group(&links);
         groups.iter_mut().for_each(|g| g.retain(|id| articles.contains_key(id)));
         groups.retain(|g| g.len() > 1);
+        // An article whose story is hidden may still have a loose link to show.
+        let shown: HashSet<ArticleId> = groups.iter().flatten().copied().collect();
+        let free = |id: &ArticleId| articles.contains_key(id) && !shown.contains(id);
+        let loose: Vec<StoryLink> =
+            links.iter().filter(|l| !is_strong(l.kind) && free(&l.a) && free(&l.b)).cloned().collect();
+        groups.extend(group(&loose));
 
         let mut story_of: HashMap<ArticleId, usize> = HashMap::new();
         let mut stories: Vec<Story> = Vec::with_capacity(groups.len());

@@ -58,6 +58,11 @@ pub fn fold(cards: usize, fit: usize) -> Vec<Slot> {
     slots
 }
 
+/// How many characters of a title fit when `other` pixels are kept for what follows it.
+fn room(width: f32, other: f32, per_character: f32) -> usize {
+    (((width - other) / per_character).max(0.0) as usize).clamp(10, LINE_TITLE)
+}
+
 /// What a row shows, as far as its height goes.
 #[derive(Debug, Clone, Copy)]
 pub struct RowShape {
@@ -263,7 +268,7 @@ pub fn view_row<'a>(
     let toggle = r.can_open(fit).then(|| {
         style::quiet_button(None, if open { "Show less" } else { "Show all" }, style::quiet, Some(Msg::Toggle(r.key())))
     });
-    let heading = row![style::heading(shorten(&plain(&story.name), LINE_TITLE)), style::note(about)]
+    let heading = row![style::heading(shorten(&plain(&story.name), room(width, 240.0, 7.5))), style::note(about)]
         .push(toggle)
         .spacing(SPACE[2])
         .align_y(Center);
@@ -300,16 +305,17 @@ pub fn view_row<'a>(
 
     let mut col = column![container(heading).height(HEADING), lines];
     let (shown, more) = r.related_shown(open);
+    let title_room = room(width, 380.0, 6.6);
     for line in &story.related[..shown] {
         let kind = kind_label(line.links[0].kind);
         let (label, msg) = match &line.story {
             Some((name, n)) => {
-                let name = shorten(&plain(name), LINE_TITLE);
+                let name = shorten(&plain(name), title_room);
                 (format!("{kind}: {name} · {} ›", article_count(*n as u64)), Msg::GoTo(line.other.id))
             }
             None => {
-                let title = shorten(&plain(&line.other.title), LINE_TITLE);
-                (format!("{kind}: {title} · {}", line.other.feed_title), Msg::OpenArticle(line.other.id))
+                let title = shorten(&plain(&line.other.title), title_room);
+                (format!("{kind}: {title} · {}", shorten(&line.other.feed_title, 30)), Msg::OpenArticle(line.other.id))
             }
         };
         let links: Vec<&StoryLink> = line.links.iter().collect();
@@ -367,6 +373,13 @@ mod tests {
         assert_eq!(height(&RowShape { text_lines: 2, ..shape }, 1000.0) - folded, 2.0 * TEXT_LINE);
         assert_eq!(height(&RowShape { reason: true, ..shape }, 1000.0) - folded, REASON);
         assert_eq!(height(&shape, 100.0) - folded, CARD.height + CARD_GAP, "too narrow for two: they wrap");
+    }
+
+    #[test]
+    fn titles_leave_room_for_what_follows() {
+        assert_eq!(room(2_000.0, 240.0, 7.5), LINE_TITLE);
+        assert_eq!(room(816.0, 240.0, 7.5), 76);
+        assert_eq!(room(100.0, 240.0, 7.5), 10);
     }
 
     #[test]
