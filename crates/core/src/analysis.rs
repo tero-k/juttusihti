@@ -380,8 +380,17 @@ pub fn cache_key(
 /// Cache key for one compared pair of articles. As in [`cache_key`], each
 /// self-hosted server's results are kept apart.
 pub fn pair_key(a: &ArticleRecord, b: &ArticleRecord, config: &AnalysisConfig) -> String {
-    let provider = match &config.server {
-        Some(s) => format!("{:?}:{}", config.provider, s.id),
+    pair_key_on(a, b, config, config.server.as_ref().map(|s| s.id))
+}
+
+fn pair_key_on(
+    a: &ArticleRecord,
+    b: &ArticleRecord,
+    config: &AnalysisConfig,
+    server: Option<crate::servers::ServerId>,
+) -> String {
+    let provider = match server {
+        Some(id) => format!("{:?}:{id}", config.provider),
         None => format!("{:?}", config.provider),
     };
     sha256_hex(&format!(
@@ -634,7 +643,7 @@ impl Store {
         if config.tasks.contains(&Task::Related) {
             let by_id: HashMap<ArticleId, &ArticleRecord> = records.iter().map(|r| (r.id, r)).collect();
             for c in candidate_pairs(&records, 7 * 86_400, 5, 5_000) {
-                if self.is_reusable(&pair_key(by_id[&c.a], by_id[&c.b], config), reuse)? {
+                if self.pair_compared(config, by_id[&c.a], by_id[&c.b], reuse)? {
                     stats.pairs_reused += 1;
                 } else {
                     candidates.push(c);
@@ -696,6 +705,32 @@ impl Store {
             }
         }
         Ok(open)
+    }
+
+    /// Whether a pair of articles needs no comparison: it has a reusable
+    /// result, or `reuse`'s session compared it on its own server before pair
+    /// keys named the server.
+    pub fn pair_compared(
+        &self,
+        config: &AnalysisConfig,
+        a: &ArticleRecord,
+        b: &ArticleRecord,
+        reuse: Reuse,
+    ) -> Result<bool> {
+        if self.is_reusable(&pair_key(a, b, config), reuse)? {
+            return Ok(true);
+        }
+        let (Some(_), Some(session)) = (&config.server, reuse.session) else { return Ok(false) };
+        // The old key may hold another server's result. The suggestion stored
+        // with it says which run made it, and a run has only one server.
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT 1 FROM ai_result_cache c
+                 JOIN ai_suggestions s ON s.id = json_extract(c.result_json, '$.suggestion')
+                 WHERE c.cache_key = ?1 AND s.session_id = ?2",
+            )?
+            .exists(rusqlite::params![pair_key_on(a, b, config, None), session])?)
     }
 
     /// Whether the session has judged the article's relevance.

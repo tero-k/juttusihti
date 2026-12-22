@@ -562,6 +562,42 @@ fn compared_pairs_are_kept_apart_per_server() {
 }
 
 #[test]
+fn pairs_compared_before_keys_named_the_server_count_only_for_their_run() {
+    let mut s = seeded();
+    let mut cfg = config(&[Task::Related]);
+    cfg.provider = Provider::OpenaiCompatible;
+    let cloud_like = cfg.clone();
+    cfg.server = Some(juttusihti_core::servers::ServerRef { id: 1, name: "Home".into() });
+    let scope = s.analysis_scope(&cfg).unwrap();
+    let n = scope.candidates.len();
+    let run = s.create_session(&serde_json::to_value(&cfg).unwrap(), &scope.selected_ids).unwrap();
+    let other = s.create_session(&serde_json::to_value(&cfg).unwrap(), &scope.selected_ids).unwrap();
+
+    // As the released version stored a comparison: no server in the key, and the
+    // suggestion says which run made it.
+    let c = scope.candidates[0];
+    let find = |id| scope.records.iter().find(|r| r.id == id).unwrap();
+    let made = juttusihti_core::research::NewSuggestion {
+        session_id: Some(run),
+        kind: "relationship".into(),
+        payload: serde_json::json!({}),
+        provider: "openai_compatible".into(),
+        model: cfg.model.clone(),
+        prompt_version: juttusihti_core::analysis::PROMPT_VERSION.into(),
+        confidence: None,
+        evidence: None,
+    };
+    let sid = s.record_suggestion(&made).unwrap();
+    let old = pair_key(find(c.a), find(c.b), &cloud_like);
+    s.cache_result(&old, c.a, Task::Related, &serde_json::json!({"suggestion": sid})).unwrap();
+
+    let left = |scope: Scope| (scope.candidates.len(), scope.stats.pairs_reused);
+    assert_eq!(left(s.session_scope(run, &cfg).unwrap()), (n - 1, 1), "the run that made it");
+    assert_eq!(left(s.session_scope(other, &cfg).unwrap()), (n, 0), "another run may be on another server");
+    assert_eq!(left(s.analysis_scope(&cfg).unwrap()), (n, 0), "a new run");
+}
+
+#[test]
 fn to_send_counts_articles_for_every_kind_of_task() {
     let s = seeded();
     let to_send = |tasks: &[Task]| {

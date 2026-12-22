@@ -719,6 +719,87 @@ async fn reuse_off_sends_again_and_resume_does_not_repeat() {
     assert_eq!(articles_in(&user_text(Provider::Anthropic, &m.requests()[0].body)).len(), 12);
 }
 
+/// Makes every stored result older than any run saved from now on.
+fn age_results(db: &Arc<Mutex<Store>>) {
+    db.lock().unwrap().conn().execute("UPDATE ai_result_cache SET created_at = created_at - 100", []).unwrap();
+}
+
+/// The pairs of articles in the requests, in order.
+fn pairs_sent(requests: &[Recorded]) -> Vec<(i64, i64)> {
+    let id = |v: &Value| v["id"].as_i64().unwrap();
+    let mut pairs: Vec<(i64, i64)> = requests
+        .iter()
+        .flat_map(|r| articles_in(&user_text(Provider::Anthropic, &r.body)))
+        .map(|p| (id(&p["a"]), id(&p["b"])))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+#[tokio::test]
+async fn reuse_off_compares_pairs_again_and_resume_does_not_repeat() {
+    const P: Provider = Provider::Anthropic;
+    let db = seed(30);
+    let mut cfg = config(P, &[Task::Related]);
+    let m = mock(Arc::new(good_model(P))).await;
+    runner(&db, P, &m.base, Control::default()).run(session(&db, &cfg), YES).await.unwrap();
+    let all = pairs_sent(&m.requests());
+    assert!(all.len() > 10, "more than one request");
+    age_results(&db);
+
+    cfg.reuse_cached = false;
+    let sid = session(&db, &cfg);
+    let good = good_model(P);
+    let failing = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if n == 0 {
+            good(r, n)
+        } else {
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        }
+    }))
+    .await;
+    let first = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(first.final_status, Some(SessionStatus::Failed));
+    let done = pairs_sent(&failing.requests()[..1]);
+    assert_eq!(done.len(), 10, "the earlier comparisons are not reused");
+
+    let m = mock(Arc::new(good_model(P))).await;
+    let second = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(second.final_status, Some(SessionStatus::Completed));
+    let rest: Vec<(i64, i64)> = all.into_iter().filter(|p| !done.contains(p)).collect();
+    assert_eq!(pairs_sent(&m.requests()), rest, "every pair but those this run compared");
+}
+
+#[tokio::test]
+async fn an_unreadable_cache_stops_linked_stories_before_sending() {
+    const P: Provider = Provider::Anthropic;
+    let unreadable = "ALTER TABLE ai_result_cache RENAME TO unreadable";
+    // It breaks while the labels are on their way, after the articles were read.
+    let db = seed(3);
+    let sid = session(&db, &config(P, &[Task::Labels, Task::Related]));
+    let (good, breaking) = (good_model(P), db.clone());
+    let m = mock(Arc::new(move |r: &Recorded, n: usize| {
+        if n == 0 {
+            breaking.lock().unwrap().conn().execute_batch(unreadable).unwrap();
+        }
+        good(r, n)
+    }))
+    .await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!((run.final_status, m.count()), (Some(SessionStatus::Failed), 1));
+    assert!(run.stop_reason.unwrap().starts_with("could not check which stories were compared"));
+
+    // Broken from the start: the run does not begin, and can be started later.
+    let db = seed(3);
+    let sid = session(&db, &config(P, &[Task::Related]));
+    db.lock().unwrap().conn().execute_batch(unreadable).unwrap();
+    let m = mock(Arc::new(good_model(P))).await;
+    let run = runner(&db, P, &m.base, Control::default()).run(sid, YES).await;
+    assert!(matches!(run, Err(RunError::Store(_))));
+    assert_eq!(m.count(), 0);
+    assert_eq!(db.lock().unwrap().session(sid).unwrap().status, SessionStatus::AwaitingApproval);
+}
+
 #[tokio::test]
 async fn a_relevance_run_paused_before_the_update_resumes_for_free() {
     let db = seed(3);
@@ -1510,6 +1591,38 @@ async fn clickbait_results_are_cached_and_a_new_threshold_reuses_them() {
         ["Maanjäristys tuhosi kaupungin keskustan", "Pääministeri: \"Emme nosta veroja\""]
     );
     assert_eq!((r.headlines.cached, r.headlines.classified), (2, 0));
+}
+
+#[tokio::test]
+async fn reuse_off_rates_headlines_again_and_resume_does_not_repeat() {
+    const P: Provider = Provider::Openai;
+    let db = seed_headlines();
+    let mut cfg = check_config(&[Task::Headlines]);
+    let m = mock(Arc::new(classifier_and_rewriter)).await;
+    let first = runner(&db, P, &m.base, Control::default()).run(session(&db, &cfg), YES).await.unwrap();
+    age_results(&db);
+
+    cfg.reuse_cached = false;
+    let sid = session(&db, &cfg);
+    let failing = mock(Arc::new(|r: &Recorded, n: usize| {
+        if is_decision(r) {
+            classifier_and_rewriter(r, n)
+        } else {
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        }
+    }))
+    .await;
+    let stopped = runner(&db, P, &failing.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(stopped.final_status, Some(SessionStatus::Failed));
+    assert_eq!((stopped.headlines.cached, stopped.headlines.classified), (0, first.headlines.classified));
+
+    let m = mock(Arc::new(classifier_and_rewriter)).await;
+    let resumed = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
+    assert_eq!(resumed.final_status, Some(SessionStatus::Completed));
+    let requests = m.requests();
+    assert!(!requests.iter().any(is_decision), "what this run rated is not rated again");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(titles_sent(&requests[0]).len(), 3, "the same three headlines are rewritten again");
 }
 
 #[tokio::test]

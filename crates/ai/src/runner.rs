@@ -261,6 +261,8 @@ impl Runner {
             .and_then(|c| self.catalog.price_for(config.provider, &c.model, Billing::ApiKey, today));
         let spent = self.db(|s| s.session_usage(session))?;
         let reuse = self.db(|s| s.reuse(&config, Some(session)))?;
+        // Read before the run is marked as running: if it cannot be read, nothing has begun.
+        let scope = self.db(|s| s.session_scope(session, &config))?;
         let guard = Guard::new(config.limits, spent);
         self.control.reset();
         self.db(|s| s.set_session_status(session, SessionStatus::Running, None))?;
@@ -276,7 +278,6 @@ impl Runner {
             // An unpriced model's cost is unknown from the start, never $0.
             summary: RunSummary { cost: known_cost, ..Default::default() },
         };
-        let scope = self.db(|s| s.session_scope(session, &ctx.config))?;
         // A self-hosted server may have to load the model before its first reply.
         if ctx.config.provider == juttusihti_core::pricing::Provider::OpenaiCompatible {
             self.emit(Progress::Note("Waiting for the model to load…".into()));
@@ -1084,12 +1085,15 @@ impl Runner {
 
     async fn related(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
         let find = |id: i64| scope.records.iter().find(|r| r.id == id);
-        let pairs: Vec<(&ArticleRecord, &ArticleRecord)> = scope
-            .candidates
-            .iter()
-            .filter_map(|c| Some((find(c.a)?, find(c.b)?)))
-            .filter(|(a, b)| !self.db(|s| s.is_reusable(&pair_key(a, b, &ctx.config), ctx.reuse)).unwrap_or(false))
-            .collect();
+        let mut pairs: Vec<(&ArticleRecord, &ArticleRecord)> = Vec::new();
+        for (a, b) in scope.candidates.iter().filter_map(|c| Some((find(c.a)?, find(c.b)?))) {
+            let compared = self
+                .db(|s| s.pair_compared(&ctx.config, a, b, ctx.reuse))
+                .map_err(|e| Stop::Failed(format!("could not check which stories were compared: {e}")))?;
+            if !compared {
+                pairs.push((a, b));
+            }
+        }
         let batches: Vec<&[(&ArticleRecord, &ArticleRecord)]> = pairs.chunks(PAIR_BATCH).collect();
         self.emit(Progress::Stage { name: "Related-story validation", requests: batches.len() });
         let reqs: Vec<Request> = batches
