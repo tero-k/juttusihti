@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - The constraints of `2026-12-22-custom-analysis.md` hold: a press is the consent, every request is under the budget guard, no schema change, Windows and Linux.
-- Labels verbatim: `Write in`, `Same as the articles`, `English`.
+- Labels verbatim: `Result language`, `Same as the articles`, `English`.
 - A config without the field sends byte-identical prompts to today's.
 - `PROMPT_VERSION` and all cache keys stay unchanged.
 

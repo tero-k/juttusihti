@@ -103,7 +103,7 @@ fn asked_for(s: &SessionSummary) -> String {
 /// before there was a choice.
 fn language_text(config: &AnalysisConfig) -> Option<String> {
     let writes = config.tasks.contains(&Task::Summary) || config.question().is_some();
-    config.write_in.filter(|_| writes).map(|w| format!("Write in: {}", w.label()))
+    config.write_in.filter(|_| writes).map(|w| format!("Result language: {}", w.label()))
 }
 
 /// Where a run's results are, for each thing it was asked for and has.
@@ -343,8 +343,11 @@ mod tests {
         let line =
             |tasks: &[Task], question, write_in| language_text(&AnalysisConfig { write_in, ..config(tasks, question) });
         let english = Some(WriteIn::English);
-        assert_eq!(line(&[Task::Summary], None, english).as_deref(), Some("Write in: English"));
-        assert_eq!(line(&[], Some("Why?"), Some(WriteIn::Articles)).as_deref(), Some("Write in: Same as the articles"));
+        assert_eq!(line(&[Task::Summary], None, english).as_deref(), Some("Result language: English"));
+        assert_eq!(
+            line(&[], Some("Why?"), Some(WriteIn::Articles)).as_deref(),
+            Some("Result language: Same as the articles")
+        );
         assert_eq!(line(&[Task::Labels], None, english), None, "nothing is written");
         assert_eq!(line(&[Task::Summary], Some("Why?"), None), None, "a run from before the choice");
     }

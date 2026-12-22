@@ -353,7 +353,7 @@ Nothing is sent to an AI provider until you ask.
    &lt;provider&gt;**. That button is your consent for that run.
 
 A summary is written in the language most of the articles are in, or always in English: choose
-under **Write in** on **AI setup → Default AI and limits**.
+under **Result language** on **AI setup → Default AI and limits**.
 
 ![The AI panel](screenshots/ai-panel.png)
 
@@ -457,7 +457,7 @@ that costs. This is worked out on your computer, again after every change.
 | **Label suggestions** | Suggests labels, which you can accept on **Labels** or on the article |
 | **Clearer headlines** | Rewrites clickbait headlines; the original stays visible |
 
-With a written summary or a question, **Write in** sets the language of the whole summary and
+With a written summary or a question, **Result language** sets the language of the whole summary and
 answer: **Same as the articles**, which is the language most of the articles are in, or
 **English**. It starts from your choice on **AI setup → Default AI and limits**, and changing it here
 does not change AI setup. Clearer headlines stay in each article's own language.
@@ -491,7 +491,7 @@ that can answer it: to compare two papers, include both in step 2. For detailed 
 
 The AI answers only from the articles you chose, not from the web. Each point names its articles, so
 you can open them and check. If the articles answer the question only partly, or not at all, the
-answer says so. The answer is in the language chosen under **Write in**, whatever language you ask
+answer says so. The answer is in the language chosen under **Result language**, whatever language you ask
 in; if the question itself asks for a language ("answer in Swedish"), you get that one. You find the
 answer in [Check AI findings](#check-ai-findings), on the **Answer** tab;
 **Read the answer** takes you there when the run is done.

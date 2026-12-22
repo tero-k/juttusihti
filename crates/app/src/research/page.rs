@@ -104,7 +104,7 @@ impl State {
             let languages = WriteIn::ALL.map(|w| (w, w.label()));
             col = col.push(
                 row![
-                    text("Write in").size(SIZE_BODY),
+                    text("Result language").size(SIZE_BODY),
                     style::segmented(languages, self.form.write_in, |w| edit(Edit::WriteIn(w))),
                 ]
                 .spacing(SPACE[1])

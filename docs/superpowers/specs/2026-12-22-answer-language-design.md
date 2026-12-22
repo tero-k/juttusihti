@@ -16,7 +16,7 @@ comes in the language of the question.
   or points. Clearer headlines stay in each article's language. Names, labels, linked stories and
   article titles do not change.
 - A question that itself asks for a language ("answer in Swedish") gets that language.
-- **AI analysis**, step 1: `Write in ( Same as the articles | English )`, below the question, shown
+- **AI analysis**, step 1: `Result language ( Same as the articles | English )`, below the question, shown
   only when a summary is ticked or a question is typed. It starts from AI setup and holds for this run.
 - **AI setup**: the usual choice. ✨ summaries follow it.
 - Earlier runs show the choice of a run with a summary or a question.

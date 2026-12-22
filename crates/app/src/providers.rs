@@ -712,17 +712,14 @@ impl State {
         }
         col = col.push(
             row![
-                row![
-                    text("Write in").size(SIZE_BODY),
-                    style::help(
-                        "The language of written summaries, and of answers to your own questions in AI analysis, \
-                         where you can choose another without changing this. \"Same as the articles\" is the language most of the \
-                         articles are in. A question that asks for an answer in a certain language gets that one."
-                    ),
-                ]
-                .spacing(SPACE[0])
-                .width(120),
-                languages
+                text("Result language").size(SIZE_BODY).width(120),
+                languages,
+                style::help(
+                    "The language of written summaries, and of answers to your own questions in AI analysis, \
+                     where you can choose another without changing this. \"Same as the articles\" is the language \
+                     most of the articles are in. A question that asks for an answer in a certain language gets \
+                     that one."
+                ),
             ]
             .spacing(SPACE[1]),
         );
