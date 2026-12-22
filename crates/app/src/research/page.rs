@@ -38,7 +38,9 @@ fn task_about(t: Task) -> &'static str {
     match t {
         Task::Summary => "An overview of the main events, with the articles behind each point",
         Task::Related => "Joins articles about the same event, on the Timeline and Relationship map",
-        Task::Entities => "Finds who and what is mentioned, for the Map and Relationship map",
+        Task::Entities => {
+            "Finds who and what is mentioned, for the Map, the reports and searching the Relationship map"
+        }
         Task::Relevance => "You name a topic; AI marks which articles fit it",
         Task::Labels => "Suggests labels, which you can accept on Labels or on the article",
         Task::Headlines => "Rewrites clickbait headlines; the original stays visible",

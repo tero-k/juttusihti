@@ -452,7 +452,7 @@ that costs. This is worked out on your computer, again after every change.
 | --- | --- |
 | **A written summary** | An overview of the main events, with the articles behind each point |
 | **Linked stories** | Joins articles about the same event, on the Timeline and Relationship map |
-| **People and places** | Finds who and what is mentioned, for the Map and Relationship map |
+| **People and places** | Finds who and what is mentioned, for the Map, the reports and searching the Relationship map |
 | **Articles on a topic** | You name a topic; AI marks which articles fit it |
 | **Label suggestions** | Suggests labels, which you can accept on **Labels** or on the article |
 | **Clearer headlines** | Rewrites clickbait headlines; the original stays visible |
@@ -541,7 +541,7 @@ these notes either way. Look here when something seems wrong.
 | --- | --- | --- | --- |
 | **Clickbait & repeats** | Articles that look like clickbait, repeats, off topic or thin | The reading list can leave the article out with **Hide dismissed** | Takes the judgement out of the reports |
 | **On topic** | The articles that fit the topic you named, relevant ones first, then possibly relevant; only for runs that looked for **Articles on a topic** | Hides nothing from the reading list | Takes the judgement out of the reports |
-| **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles on the relationship map and in the reports, but not a pin on the Map |
+| **Names** | People, organisations, places and topics, one row per name | Counted as confirmed in the reports | Removes the name from those articles in the reports and in the relationship map's search, but not a pin on the Map |
 | **Linked stories** | Articles that belong together; you can change the type of a link | The dashed line on the relationship map turns solid | Takes them out of the story on the timeline and separates them on the relationship map |
 | **Answer** | The AI's answer to your own question, with the articles behind each point; only for runs that have one | Nothing to decide | |
 | **Summary** | The AI's overview of the run | Nothing to decide | |
@@ -595,8 +595,25 @@ week or month buckets, and export any report as CSV.
   **Show in reading list** opens the stories in the reading list with a "Place: Oulu ✕" chip.
   Only stories the AI has analysed for people and places are listed. Esc, **‹ All places** or a
   click on empty map goes back to all places.
-- **Relationship map** draws people, organisations and places and how they connect: solid
-  lines are confirmed, dashed lines are AI suggestions.
+- **Relationship map** shows which articles belong together. Each story is a row, the oldest
+  article first, and the last updated story is on top.
+  - The line between two cards says how they are linked and how much later the next one came. Solid
+    lines are confirmed, dashed lines are AI suggestions. A thin line only shows the time: those two
+    are not linked directly.
+  - Click a line, or **Why?**, to see the AI's reason and mark the link **Correct** or **Wrong**.
+    **Undo** takes it back.
+  - Duplicates, the same event and follow-ups build a story. The Timeline follows the same rule.
+    Looser links (related, citation, conflicting claim) join two articles that have no other story;
+    the rest are lines under the story, such as "Related: War in Ukraine · 9 articles". Click one to
+    go there.
+  - A long story folds its middle. **+ N more** or **Show all** opens it.
+  - When at least three sources tell the same news within a day, they share one card, such as
+    "5 sources". Click it to see them all.
+  - Choose the period, category or type of link, or search for a headline, a source or a name. A
+    story that matches is always shown whole.
+  - **Connections** on an article opens the page at its story.
+  - Only articles that AI analysis has linked are here, with **Linked stories** on. Articles in a
+    hidden category are left out.
 
 ### Where map data comes from
 

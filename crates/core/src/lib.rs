@@ -18,7 +18,6 @@ pub mod estimate;
 pub mod factcheck;
 pub mod feed;
 pub mod fulltext;
-pub mod graph;
 pub mod headlines;
 pub mod map_places;
 pub mod model;

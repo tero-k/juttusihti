@@ -34,10 +34,11 @@ const ABOUT_CLICKBAIT: &str = "Mark clickbait, a repeat, or an off-topic or thin
     never deleted.";
 const ABOUT_TOPIC: &str = "The articles that fit the topic you named: first the relevant ones, then the possibly \
     relevant. Correct here hides nothing from the reading list. Wrong takes the judgement out of the reports.";
-const ABOUT_NAMES: &str = "People, organisations, places and topics the AI found. They are on the relationship map \
-    already. Wrong removes the name from those articles, there and in the reports. Pins on the Map are not affected.";
-const ABOUT_LINKS: &str = "Articles the AI thinks belong together. The timeline already shows them as one story, and \
-    the relationship map joins them. Wrong separates them; Correct turns the dashed line solid.";
+const ABOUT_NAMES: &str = "People, organisations, places and topics the AI found. Reports count them, and the \
+    relationship map's search finds them. Wrong removes the name from those articles, there and in the reports. Pins \
+    on the Map are not affected.";
+const ABOUT_LINKS: &str = "Articles the AI thinks belong together. The timeline and the relationship map show them \
+    as stories. Wrong separates them; Correct turns the dashed line solid.";
 const ABOUT_SUMMARY: &str = "Written by the AI from the articles in this run. Nothing to decide; check the cited \
     articles before relying on a point.";
 const ABOUT_ANSWER: &str = "Written by the AI from the articles in this run. Check the cited articles before \

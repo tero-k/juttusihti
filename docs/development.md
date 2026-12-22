@@ -245,8 +245,11 @@ tokenizer, or AI-assisted query expansion.
   - CSV export with formula-injection guarding.
   - Not done: benchmarks at 10k/100k/1M articles.
 - **M7 Visual research**: done (relationship map, timeline, geographic map).
-  - Relationship map: Canvas graph capped at 150 nodes, with a hop limit, filters,
-    zoom/pan, selection and links drawn solid when confirmed and dashed for AI suggestions.
+  - Relationship map: a row per story, no limit on stories. `stories.rs` groups links into stories,
+    for this page and the timeline: duplicate, same event and follow-up links join any number of
+    articles, and other links only pair two articles that have no story. Every part of a row has a
+    fixed height (`story_row.rs`), so only rows in sight are built and an article's row can be
+    scrolled to. `height` and `view_row` must stay in step.
   - Timeline: news per category and day, week or month, with no article limit; a square's
     headlines, whole stories, events with known dates, and label and source filters with counts.
     The counts apply the category rule in Rust (`timeline.rs`) and the lists in SQL

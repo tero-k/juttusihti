@@ -49,6 +49,13 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   articles, and how. The number of articles and the cost update as you choose, and one button that
   names the provider sends them; saving a session and approving it are gone. Earlier runs are listed
   below with what they were for, and open in place.
+- The relationship map shows stories instead of a web of dots: a row per story, the oldest article
+  first, with how the articles are linked and how much later each one came. Long stories fold, the
+  same news from three or more sources shares a card, and nothing overlaps. Click a line to see why
+  AI linked two articles, and mark it correct or wrong there. People, organisations and places are
+  no longer drawn; the page's search finds them.
+- A story is made of duplicates, the same event and follow-ups. Looser links, such as "Related", no
+  longer join long stories together on the timeline.
 - The timeline shows your news by category: groups and their categories as rows, darker squares
   for more news, and the headlines of a clicked square beside the grid. It stays readable with
   many feeds and no longer stops at 2,000 articles. Its label and source lists hold only what has
