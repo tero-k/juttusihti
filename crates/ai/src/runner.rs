@@ -299,13 +299,29 @@ impl Runner {
     }
 
     async fn execute(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
-        let tasks = ctx.config.tasks.clone();
         // The question goes first, so a spending limit is least likely to cut it
         // off. Without a usable answer the other tasks still run.
         let unanswered = match ctx.config.question().map(str::to_string) {
             Some(question) => self.answer(ctx, scope, &question).await?,
             None => None,
         };
+        let Some(why) = unanswered else { return self.run_tasks(ctx, scope).await };
+        // Said when it happens; with nothing else to do, the failure itself says it at once.
+        if !ctx.config.tasks.is_empty() {
+            self.emit(Progress::Note(why.clone()));
+        }
+        // A later stop does not hide why there is no answer.
+        Err(match self.run_tasks(ctx, scope).await {
+            Ok(()) => Stop::Failed(why),
+            Err(Stop::Paused(later)) => Stop::Paused(format!("{why} After that: {later}")),
+            Err(Stop::Failed(later)) => Stop::Failed(format!("{why} After that: {later}")),
+            Err(Stop::Cancelled) => Stop::Cancelled,
+        })
+    }
+
+    /// Every result but the answer to the question.
+    async fn run_tasks(&self, ctx: &mut Ctx, scope: &Scope) -> Result<(), Stop> {
+        let tasks = ctx.config.tasks.clone();
         let per_article: BTreeSet<Task> = tasks.iter().copied().filter(|t| t.per_article()).collect();
         if !per_article.is_empty() {
             self.extraction(ctx, scope, &per_article).await?;
@@ -316,10 +332,7 @@ impl Runner {
         if tasks.contains(&Task::Summary) {
             self.summarize(ctx, scope).await?;
         }
-        match unanswered {
-            Some(reason) => Err(Stop::Failed(reason)),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     fn check_control(&self) -> Result<(), Stop> {
@@ -506,6 +519,7 @@ impl Runner {
             return Ok(None);
         }
         let origins = self.origins(&scope.records)?;
+        let today = jiff::ZonedDateTime::now().date();
         let model = ctx.config.model.clone();
         // By id, not by date: an article updated between a stop and the resume
         // gets a new date, which would shift every group and miss the saved
@@ -518,7 +532,7 @@ impl Runner {
         let stage = |requests| self.emit(Progress::Stage { name: "Your question", requests });
         let (answer, articles_used) = if groups.len() == 1 {
             stage(1);
-            let req = prompts::answer_request(&model, question, groups[0], &origins, WHOLE_OUTPUT);
+            let req = prompts::answer_request(&model, question, today, groups[0], &origins, WHOLE_OUTPUT);
             let allowed = ids[0].iter().copied().collect();
             let answer = self.call_validated(ctx, "answer", &req, |v| prompts::validate_answer(v, &allowed)).await?;
             (answer, records.len())
@@ -533,7 +547,7 @@ impl Runner {
             stage(missing.len() + 1);
             let reqs: Vec<Request> = missing
                 .iter()
-                .map(|&g| prompts::answer_request(&model, question, groups[g], &origins, GROUP_OUTPUT))
+                .map(|&g| prompts::answer_request(&model, question, today, groups[g], &origins, GROUP_OUTPUT))
                 .collect();
             let allowed: Vec<HashSet<i64>> = missing.iter().map(|&g| ids[g].iter().copied().collect()).collect();
             self.run_parallel(
@@ -556,7 +570,7 @@ impl Runner {
             let answer = if partials.is_empty() {
                 None
             } else {
-                let req = prompts::final_answer_request(&model, question, &partials, &origins, WHOLE_OUTPUT);
+                let req = prompts::final_answer_request(&model, question, today, &partials, &origins, WHOLE_OUTPUT);
                 // The merge sees only the cited articles, so it can cite no other.
                 let cited = prompts::cited_articles(&partials);
                 self.call_validated(ctx, "answer", &req, |v| prompts::validate_answer(v, &cited)).await?

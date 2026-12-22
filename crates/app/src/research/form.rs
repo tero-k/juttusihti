@@ -383,15 +383,33 @@ pub fn sends_text(config: &AnalysisConfig) -> String {
         Depth::FullText => "the headline and archived text",
     };
     let mut text = format!("Sends {content} of each article to {}.", config.sent_to());
-    if config.question().is_some() {
-        text.push_str(" Your question goes too, with each article's source and date.");
-    }
+    text.push_str(&own_words_text(config));
     if config.check_on_api_credit() {
         text.push_str(" Uses your ChatGPT plan, and API credit for the clickbait check.");
     } else if config.billing == Billing::ChatGptPlan {
         text.push_str(" Uses your ChatGPT plan.");
     }
     text
+}
+
+/// The part of [`sends_text`] about what the user wrote: the question, the topic and the labels.
+fn own_words_text(config: &AnalysisConfig) -> String {
+    let asks = config.question().is_some();
+    let topic = config.tasks.contains(&Task::Relevance) && config.relevance_criteria.is_some();
+    let labels = config.tasks.contains(&Task::Labels);
+    let parts: Vec<&str> = [(asks, "your question"), (topic, "your topic"), (labels, "the names of your labels")]
+        .into_iter()
+        .filter_map(|(sent, what)| sent.then_some(what))
+        .collect();
+    let (list, verb) = match parts[..] {
+        [] => return String::new(),
+        [one] => (one.to_string(), if labels { "go" } else { "goes" }),
+        [ref first @ .., last] => (format!("{} and {last}", first.join(", ")), "go"),
+    };
+    // Every part starts with a plain "y" or "t".
+    let list = format!("{}{}", list[..1].to_uppercase(), &list[1..]);
+    let origins = if asks { ", with each article's source and date" } else { "" };
+    format!(" {list} {verb} too{origins}.")
 }
 
 /// The first line of a question, for showing it in one row.
@@ -660,9 +678,18 @@ mod tests {
         assert_eq!(own.how_text(Some("Spark")), "Spark · qwen3:14b · headlines and archived text · at most $2.50");
 
         let sends = |f: &Form| sends_text(&config(f).unwrap());
-        assert_eq!(sends(&openai()), "Sends the headline and description of each article to OpenAI.");
-        assert_eq!(sends(&own), "Sends the headline and archived text of each article to Spark.");
-        assert_eq!(sends(&plan), "Sends the headline of each article to OpenAI. Uses your ChatGPT plan.");
+        assert_eq!(
+            sends(&openai()),
+            "Sends the headline and description of each article to OpenAI. The names of your labels go too."
+        );
+        assert_eq!(
+            sends(&own),
+            "Sends the headline and archived text of each article to Spark. The names of your labels go too."
+        );
+        assert_eq!(
+            sends(&plan),
+            "Sends the headline of each article to OpenAI. The names of your labels go too. Uses your ChatGPT plan."
+        );
         let split = Form {
             pay_with: PayWith::Split,
             tasks: [Task::Headlines].into_iter().collect(),
@@ -674,6 +701,38 @@ mod tests {
             "Sends the headline and description of each article to OpenAI. Your question goes too, with each \
              article's source and date. Uses your ChatGPT plan, and API credit for the clickbait check."
         );
+    }
+
+    #[test]
+    fn everything_of_yours_that_is_sent_is_named() {
+        let sends = |tasks: &[Task], question: &str| {
+            let f = Form {
+                provider: Provider::Openai,
+                tasks: tasks.iter().copied().collect(),
+                criteria: "energy".into(),
+                ..asking(question)
+            };
+            let text = sends_text(&config(&f).unwrap());
+            text.strip_prefix("Sends the headline and description of each article to OpenAI.").unwrap().to_string()
+        };
+        let (labels, topic) = (Task::Labels, Task::Relevance);
+        assert_eq!(sends(&[Task::Summary, Task::Related, Task::Entities, Task::Headlines], ""), "");
+        assert_eq!(sends(&[labels], ""), " The names of your labels go too.");
+        assert_eq!(sends(&[topic], ""), " Your topic goes too.");
+        assert_eq!(sends(&[labels, topic], ""), " Your topic and the names of your labels go too.");
+        assert_eq!(sends(&[], "Why?"), " Your question goes too, with each article's source and date.");
+        assert_eq!(
+            sends(&[topic], "Why?"),
+            " Your question and your topic go too, with each article's source and date."
+        );
+        assert_eq!(
+            sends(&[labels, topic], "Why?"),
+            " Your question, your topic and the names of your labels go too, with each article's source and date."
+        );
+        // A run saved without a topic has none to send.
+        let mut saved = config(&Form { criteria: "energy".into(), tasks: [topic].into(), ..form() }).unwrap();
+        saved.relevance_criteria = None;
+        assert!(!sends_text(&saved).contains("topic"));
     }
 
     #[test]

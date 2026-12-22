@@ -44,7 +44,7 @@ pub struct Lists {
     folders: Vec<Folder>,
     labels: Vec<Label>,
     sessions: Vec<SessionSummary>,
-    defaults: Option<AiDefaults>,
+    defaults: AiDefaults,
     servers: Vec<Server>,
     /// Whether looking up places on Wikidata is switched on.
     place_lookups: bool,
@@ -210,7 +210,7 @@ pub struct State {
 }
 
 /// Reads what the page needs.
-fn read_lists(s: &Store, defaults: Option<AiDefaults>) -> juttusihti_core::Result<Lists> {
+fn read_lists(s: &Store, defaults: AiDefaults) -> juttusihti_core::Result<Lists> {
     Ok(Lists {
         feeds: s.feeds()?,
         folders: s.folders()?,
@@ -245,25 +245,46 @@ fn send_label(config: &AnalysisConfig, count: u64) -> String {
     format!("Send {} to {}", plural(count, "article"), config.sent_to())
 }
 
+/// Whether an article may count as done without having results: under the clickbait check, one
+/// without text gets no new headline.
+fn some_lack_text(config: &AnalysisConfig, e: &Estimate) -> bool {
+    config.clickbait_check().is_some() && e.stats.with_description < e.stats.selected
+}
+
 /// Why a run over what was counted would send nothing, if so.
-fn nothing_to_send(e: &Estimate) -> Option<String> {
+fn nothing_to_send(config: &AnalysisConfig, e: &Estimate) -> Option<String> {
     let s = &e.stats;
     if e.to_send > 0 {
         return None;
     }
+    let lack_text = some_lack_text(config, e);
     Some(match s.selected {
         0 => "No articles match. Try other dates or sources.".into(),
         _ if s.cached == 0 && s.pairs_reused == 0 => "No articles look related enough to compare.".into(),
+        1 if lack_text => "The 1 article already has these results, or has no text to make a headline from.".into(),
+        n if lack_text => {
+            format!("All {} already have these results, or have no text to make a headline from.", plural(n, "article"))
+        }
         1 => "The 1 article already has these results.".into(),
         n => format!("All {} already have these results.", plural(n, "article")),
     })
 }
 
 /// What a run takes from earlier ones.
-fn reused_notes(e: &Estimate) -> Vec<String> {
+fn reused_notes(config: &AnalysisConfig, e: &Estimate) -> Vec<String> {
     let mut notes = Vec::new();
     match e.stats.cached {
         0 => {}
+        1 if some_lack_text(config, e) => notes.push(
+            "1 article is left out: it already has results, which stay under the earlier run, or has no text to \
+             make a headline from."
+                .into(),
+        ),
+        n if some_lack_text(config, e) => notes.push(format!(
+            "{} are left out: they already have results, which stay under the earlier run, or have no text to make \
+             a headline from.",
+            plural(n, "article")
+        )),
         1 => notes.push("1 article already has results; those are reused and stay under the earlier run.".into()),
         n => notes.push(format!(
             "{} already have results; those are reused and stay under the earlier run.",
@@ -349,7 +370,7 @@ impl State {
         let (db, loads) = (self.db.clone(), self.loads);
         let lists = perform(
             async move {
-                let defaults = ai_setup::defaults(&db).await.ok();
+                let defaults = ai_setup::defaults(&db).await?;
                 db.call(move |s| read_lists(s, defaults)).await
             },
             move |r| Msg::Loaded(loads, r),
@@ -361,9 +382,7 @@ impl State {
     }
 
     fn loaded(&mut self, lists: Lists) -> Cmd<Msg> {
-        if let Some(d) = &lists.defaults {
-            self.form.apply_defaults(d);
-        }
+        self.form.apply_defaults(&lists.defaults);
         self.form.keep_existing(&lists.feeds, &lists.folders, &lists.labels);
         self.form.refresh_range(local_today());
         self.lists = Some(lists);
@@ -440,7 +459,7 @@ impl State {
     }
 
     fn defaults(&self) -> AiDefaults {
-        self.lists.as_ref().and_then(|l| l.defaults.clone()).unwrap_or_default()
+        self.lists.as_ref().map(|l| l.defaults.clone()).unwrap_or_default()
     }
 
     /// Validates the form into a configuration.
@@ -566,7 +585,7 @@ impl State {
         let (Some((config, e, _)), Some(Ok(()))) = (&self.ready, &self.credentials) else {
             return SendArea::Estimating;
         };
-        if let Some(why) = nothing_to_send(e) {
+        if let Some(why) = nothing_to_send(config, e) {
             return SendArea::Nothing(why);
         }
         let count = e.to_send;
@@ -574,6 +593,16 @@ impl State {
             return SendArea::AcceptPrice { count };
         }
         SendArea::Ready { count }
+    }
+
+    /// What the page waits for before the button works, while [`SendArea::Estimating`].
+    fn waiting_for(&self) -> String {
+        match &self.ready {
+            _ if self.read.is_none() => "Reading your sources and AI setup…".into(),
+            None => "Counting the articles on this computer.".into(),
+            // The system's secret store may be asking the user to unlock it.
+            Some((config, ..)) => format!("Checking your sign-in for {}…", config.sent_to()),
+        }
     }
 
     /// The problem that keeps the form from running, when its field is out of sight.
@@ -895,7 +924,7 @@ mod tests {
     }
 
     fn lists(db: &Db) -> Lists {
-        read_lists(&db.shared().lock().unwrap(), Some(AiDefaults::default())).unwrap()
+        read_lists(&db.shared().lock().unwrap(), AiDefaults::default()).unwrap()
     }
 
     /// The page as shown, with its credentials in place and nothing counted yet.
@@ -1133,6 +1162,91 @@ mod tests {
         assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
     }
 
+    #[tokio::test]
+    async fn unreadable_ai_defaults_are_not_replaced_by_the_built_in_ones() {
+        let db = db_with_server(&["One"]);
+        let set = |value: &str| {
+            let sql = format!("UPDATE settings SET value = {value} WHERE key = 'ai_defaults'");
+            db.shared().lock().unwrap().conn().execute(&sql, []).unwrap();
+        };
+        let saved = serde_json::to_string(&db.shared().lock().unwrap().ai_defaults().unwrap()).unwrap();
+        // Not text, so reading it fails; everything else can still be read.
+        set("x'00'");
+        let mut st = State::new(db.clone());
+        run_tasks(&mut st, State::load).await;
+        let area = st.send_area();
+        assert!(
+            matches!(&area, SendArea::Failed(e) if e.starts_with("Your sources and AI setup could not be read: ")),
+            "{area:?}"
+        );
+        set(&format!("'{saved}'"));
+        run_tasks(&mut st, |st| st.update(Msg::TryAgain)).await;
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+        assert_eq!(st.form.model, "qwen3:14b");
+    }
+
+    /// A page that asks only for clearer headlines, with the clickbait check on.
+    fn headlines_page(db: &Db) -> State {
+        let mut st = page(db);
+        for t in Task::ALL {
+            let _ = st.update(Msg::Edit(Edit::Task(t, t == Task::Headlines)));
+        }
+        deliver(&mut st);
+        assert!(st.ready.as_ref().unwrap().0.clickbait_check().is_some());
+        st
+    }
+
+    /// Takes the description from the article with this title.
+    fn without_description(db: &Db, title: &str) {
+        let sql = "UPDATE articles SET summary = NULL, summary_text = NULL WHERE title = ?1";
+        assert_eq!(db.shared().lock().unwrap().conn().execute(sql, [title]).unwrap(), 1);
+    }
+
+    #[test]
+    fn articles_without_text_are_not_said_to_have_results() {
+        let db = db_with(&["One", "Two"]);
+        without_description(&db, "One");
+        without_description(&db, "Two");
+        let why = "All 2 articles already have these results, or have no text to make a headline from.";
+        assert_eq!(headlines_page(&db).send_area(), SendArea::Nothing(why.into()));
+        let db = db_with(&["One"]);
+        without_description(&db, "One");
+        let why = "The 1 article already has these results, or has no text to make a headline from.";
+        assert_eq!(headlines_page(&db).send_area(), SendArea::Nothing(why.into()));
+
+        // The same when the others are sent.
+        let db = db_with(&["One", "Two"]);
+        without_description(&db, "One");
+        let st = headlines_page(&db);
+        assert_eq!(st.send_area(), SendArea::Ready { count: 1 });
+        let (config, e, _) = st.ready.as_ref().unwrap();
+        let note = "1 article is left out: it already has results, which stay under the earlier run, or has no text \
+                    to make a headline from.";
+        assert_eq!(reused_notes(config, e), [note]);
+    }
+
+    #[test]
+    fn the_page_says_what_it_waits_for() {
+        let db = db_with(&["One"]);
+        let rented = Server { id: 0, name: "Rented".into(), base_url: "https://gpu.example".into(), home: false };
+        db.shared().lock().unwrap().save_server(rented).unwrap();
+        let mut st = State::new(db.clone());
+        let _ = st.load();
+        assert_eq!(st.waiting_for(), "Reading your sources and AI setup…");
+        let _ = st.update(Msg::Loaded(st.loads, Ok(lists(&db))));
+        assert_eq!(st.waiting_for(), "Counting the articles on this computer.");
+        let c = counted(&st);
+        let _ = st.update(Msg::Estimated(st.generation, Ok(c)));
+        assert_eq!(st.send_area(), SendArea::Estimating);
+        assert_eq!(st.waiting_for(), "Checking your sign-in for OpenAI…");
+        let _ = st.view();
+        let _ = st.update(Msg::Edit(Edit::Provider(Provider::OpenaiCompatible)));
+        let _ = st.update(Msg::Edit(Edit::Model("m".into())));
+        let c = counted(&st);
+        let _ = st.update(Msg::Estimated(st.generation, Ok(c)));
+        assert_eq!(st.waiting_for(), "Checking your sign-in for Rented…");
+    }
+
     #[test]
     fn a_search_that_cannot_be_read_is_a_problem_at_its_field() {
         let mut st = ready_page(&db_with(&["One"]));
@@ -1236,7 +1350,7 @@ mod tests {
         let _ = st.update(Msg::Edit(Edit::Model("m".into())));
         let (config, e, _) = *counted(&st);
         assert_eq!(send_label(&config, e.to_send), "Send 1 article to Rented");
-        assert!(form::sends_text(&config).ends_with(" of each article to Rented."));
+        assert!(form::sends_text(&config).contains(" of each article to Rented."));
         assert!(e.warnings.iter().any(|w| w.starts_with("No price is known for m on Rented.")), "{:?}", e.warnings);
         assert!(st.form.how_text(st.chosen_server().map(|s| s.name.as_str())).starts_with("Rented · m · "));
     }
@@ -1284,17 +1398,18 @@ mod tests {
 
         let mut st = ready_page(&db);
         let (_, e, _) = st.ready.as_mut().unwrap();
-        (e.to_send, e.stats.selected, e.stats.cached) = (0, 212, 212);
+        (e.to_send, e.stats.selected, e.stats.cached, e.stats.with_description) = (0, 212, 212, 212);
         assert_eq!(st.send_area(), nothing("All 212 articles already have these results."));
-        assert_eq!(reused_notes(&e_with(&st, 40, 12)).len(), 2);
+        let config = st.config().unwrap();
+        assert_eq!(reused_notes(&config, &e_with(&st, 40, 12)).len(), 2);
         assert_eq!(
-            reused_notes(&e_with(&st, 40, 1)),
+            reused_notes(&config, &e_with(&st, 40, 1)),
             [
                 "40 articles already have results; those are reused and stay under the earlier run.",
                 "1 pair was already compared."
             ]
         );
-        assert!(reused_notes(&e_with(&st, 0, 0)).is_empty());
+        assert!(reused_notes(&config, &e_with(&st, 0, 0)).is_empty());
     }
 
     fn e_with(st: &State, cached: u64, pairs_reused: u64) -> Estimate {
@@ -1321,13 +1436,13 @@ mod tests {
         let db = db_with(&["One"]);
         let mut st = ready_page(&db);
         let mut changed = lists(&db);
-        changed.defaults = Some(AiDefaults { provider: Provider::Mistral, ..Default::default() });
+        changed.defaults = AiDefaults { provider: Provider::Mistral, ..Default::default() };
         let _ = st.update(Msg::Loaded(st.loads, Ok(changed)));
         assert!(st.ready.is_none() && st.credentials.is_none());
         assert_eq!(st.form.provider, Provider::Mistral);
 
         let server = |id| Server { id, name: "S".into(), base_url: "http://192.168.1.50:11434".into(), home: false };
-        let with = |servers| Lists { defaults: None, servers, ..lists(&db) };
+        let with = |servers| Lists { servers, ..lists(&db) };
         let mut st = page(&db);
         let _ = st.update(Msg::Loaded(st.loads, Ok(with(vec![server(1), server(2)]))));
         let _ = st.update(Msg::Edit(Edit::Provider(Provider::OpenaiCompatible)));

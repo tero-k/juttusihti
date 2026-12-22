@@ -366,12 +366,21 @@ async fn a_long_question_run_merges_and_resumes_by_group() {
     assert_eq!(first.final_status, Some(SessionStatus::Failed));
     assert!(!first.stop_reason.unwrap().starts_with("Your question"), "a provider error keeps its own reason");
     assert_eq!((failing.count(), answer_parts(&db)), (3, 2));
+    // Resumed three days later: finished parts do not depend on the day.
+    let days_ago = "UPDATE analysis_sessions SET created_at = created_at - 259200;
+                    UPDATE ai_result_cache SET created_at = created_at - 259200;";
+    db.lock().unwrap().conn().execute_batch(days_ago).unwrap();
 
     let m = mock(Arc::new(good_model(P))).await;
     let second = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
     assert_eq!(second.final_status, Some(SessionStatus::Completed));
     let sent: Vec<usize> = m.requests().iter().map(|r| articles_in(&user_text(P, &r.body)).len()).collect();
     assert_eq!(sent, [10, 3], "the missing group, then the merge with the three cited articles");
+    for r in failing.requests().iter().chain(&m.requests()) {
+        let user = user_text(P, &r.body);
+        let (_, rest) = user.split_once("\nToday's date is ").expect("the group and merge requests give the date");
+        assert!(rest[..10].parse::<jiff::civil::Date>().is_ok(), "{rest}");
+    }
     let answer = db.lock().unwrap().session_answer(sid).unwrap().unwrap();
     assert_eq!((&answer["articles_used"], &answer["articles_total"]), (&json!(90), &json!(90)));
     let operations: Vec<String> = ledger_rows(&db).into_iter().map(|(op, _)| op).collect();
@@ -491,6 +500,57 @@ async fn an_uncited_answer_fails_the_run_but_keeps_the_rest() {
     let second = runner(&db, P, &m.base, Control::default()).run(sid, YES).await.unwrap();
     assert_eq!(second.final_status, Some(SessionStatus::Completed));
     assert_eq!(m.count(), 1, "only the question is asked again");
+}
+
+#[tokio::test]
+async fn a_later_stop_keeps_why_the_question_has_no_answer() {
+    const P: Provider = Provider::Anthropic;
+    const UNANSWERED: &str = "Your question could not be answered: the AI gave no usable answer.";
+    for end in [SessionStatus::Paused, SessionStatus::Failed, SessionStatus::Cancelled] {
+        let db = seed(3);
+        let mut cfg = asking(P, &[Task::Labels]);
+        if end == SessionStatus::Paused {
+            cfg.limits.max_calls = Some(2); // both tries of the question
+        }
+        let sid = session(&db, &cfg);
+        let control = Control::default();
+        let cancel = control.clone();
+        let m = mock(Arc::new(move |r: &Recorded, _: usize| {
+            if is_answer_request(P, r) {
+                return ok(envelope(P, &json!({}), 1_000, 200));
+            }
+            if end == SessionStatus::Cancelled {
+                cancel.cancel();
+            }
+            MockReply { status: 400, body: json!({"error": {"message": "bad request"}}), delay: Duration::ZERO }
+        }))
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let run = runner(&db, P, &m.base, control).with_progress(tx).run(sid, YES).await.unwrap();
+        assert_eq!(run.final_status, Some(end));
+
+        let mut events = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            events.push(p);
+        }
+        let told = events.iter().position(|p| *p == Progress::Note(UNANSWERED.into()));
+        let labels = events
+            .iter()
+            .position(|p| matches!(p, Progress::Stage { name, .. } if name.starts_with("Labels")))
+            .unwrap();
+        assert!(told.is_some_and(|told| told < labels), "{end:?}: said when it happens, {events:?}");
+
+        let stored = db.lock().unwrap().session(sid).unwrap().error;
+        assert_eq!(run.stop_reason, stored);
+        if end == SessionStatus::Cancelled {
+            assert_eq!(stored, None);
+            continue;
+        }
+        let reason = stored.unwrap();
+        let later = reason.strip_prefix(&format!("{UNANSWERED} After that: ")).expect(&reason);
+        let expected = if end == SessionStatus::Paused { "stopped before the next request" } else { "bad request" };
+        assert!(later.contains(expected), "{end:?}: {later}");
+    }
 }
 
 #[tokio::test]

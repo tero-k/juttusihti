@@ -410,7 +410,7 @@ impl State {
                 col.push(style::main_button("Send", None))
             }
             SendArea::Estimating => {
-                col = col.push(style::note("Counting the articles on this computer. Nothing is sent yet."));
+                col = col.push(style::note(format!("{} Nothing is sent yet.", self.waiting_for())));
                 self.view_button(col, "Estimating…".into(), None)
             }
             SendArea::AcceptPrice { count } => self.view_counted(col, count, false),
@@ -440,7 +440,7 @@ impl State {
         if open {
             col = col.push(view_details(config, e));
         }
-        for note in reused_notes(e) {
+        for note in reused_notes(config, e) {
             col = col.push(style::note(note));
         }
         let (note, warnings) = estimate_notes(config, e);

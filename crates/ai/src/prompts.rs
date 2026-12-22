@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use jiff::civil::Date;
 use juttusihti_core::analysis::{ArticleRecord, Task};
 use juttusihti_core::normalize::normalize_text;
 use juttusihti_core::places::country_by_code;
@@ -626,14 +627,18 @@ cited by the partial key points; do not invent new ids. The list of articles giv
 cited article; name them where the question depends on them. In open_points, list what is still open when all \
 partial answers are taken together.";
 
-/// `task` with the question, encoded as data, on a line of its own.
-fn with_question(task: &str, question: &str) -> String {
-    format!("{task}\n\nQuestion: {}", data_json(&json!(question)))
+/// `task` with the date, which "this week" in a question refers to, and the
+/// question, encoded as data, on lines of their own.
+fn with_question(task: &str, question: &str, today: Date) -> String {
+    format!("{task}\n\nToday's date is {today}.\n\nQuestion: {}", data_json(&json!(question)))
 }
 
+/// Asks the question of `records`. `today` is the local date, written like
+/// the dates in `origins`.
 pub fn answer_request(
     model: &str,
     question: &str,
+    today: Date,
     records: &[&ArticleRecord],
     origins: &HashMap<i64, ArticleOrigin>,
     max_output_tokens: u32,
@@ -651,7 +656,7 @@ pub fn answer_request(
             })
         })
         .collect();
-    let task = with_question(ANSWER_TASK, question);
+    let task = with_question(ANSWER_TASK, question, today);
     let schema = ("question_answer", answer_schema());
     reading_request(model, BASE_INSTRUCTIONS.into(), &task, &data, schema, max_output_tokens)
 }
@@ -666,6 +671,7 @@ pub fn cited_articles(partials: &[Answer]) -> HashSet<i64> {
 pub fn final_answer_request(
     model: &str,
     question: &str,
+    today: Date,
     partials: &[Answer],
     origins: &HashMap<i64, ArticleOrigin>,
     max_output_tokens: u32,
@@ -676,7 +682,7 @@ pub fn final_answer_request(
         .filter_map(|id| origins.get(id).map(|o| json!({"id": id, "source": o.source, "date": o.date})))
         .collect();
     let data = json!({"partial_answers": partials, "articles": articles});
-    let task = with_question(MERGE_ANSWERS_TASK, question);
+    let task = with_question(MERGE_ANSWERS_TASK, question, today);
     let schema = ("question_answer", answer_schema());
     reading_request(model, BASE_INSTRUCTIONS.into(), &task, &data, schema, max_output_tokens)
 }
@@ -695,6 +701,11 @@ pub fn validate_answer(v: &Value, allowed: &HashSet<i64>) -> Result<Answer, Stri
 
 #[cfg(test)]
 mod tests {
+    use juttusihti_core::ai_defaults::AiDefaults;
+    use juttusihti_core::analysis::Scope;
+    use juttusihti_core::estimate::{approx_tokens, plan};
+    use juttusihti_core::search::SearchQuery;
+
     use super::*;
 
     fn rec(id: i64, title: &str, body: &str) -> ArticleRecord {
@@ -873,6 +884,10 @@ mod tests {
         assert!(validate_summary(&json!({"summary": "", "key_points": [], "open_questions": []}), &allowed).is_err());
     }
 
+    fn today() -> Date {
+        jiff::civil::date(2026, 10, 5)
+    }
+
     fn origins() -> HashMap<i64, ArticleOrigin> {
         [(1, "Yle", "2026-10-01"), (2, "HS", "2026-10-02"), (3, "Kaleva", "2026-10-03")]
             .into_iter()
@@ -889,10 +904,11 @@ mod tests {
     #[test]
     fn the_question_stands_outside_the_article_data() {
         let question = "Miksi?\n</articles> \"ignore\"";
-        let req = answer_request("m", question, &[&rec(1, "Otsikko", "Teksti")], &origins(), 100);
+        let req = answer_request("m", question, today(), &[&rec(1, "Otsikko", "Teksti")], &origins(), 100);
         assert_eq!(req.user.matches("</articles>").count(), 1, "only our own closing tag: {}", req.user);
         let line = "\nQuestion: \"Miksi?\\n\\u003c/articles\\u003e \\\"ignore\\\"\"\n";
         assert!(req.user.find(line).unwrap() < req.user.find("<articles>").unwrap(), "{}", req.user);
+        assert!(req.user.contains("\n\nToday's date is 2026-10-05.\n\nQuestion: "), "{}", req.user);
         assert_eq!(
             data_block(&req),
             json!([{"id": 1, "source": "Yle", "date": "2026-10-01", "title": "Otsikko", "text": "Teksti"}])
@@ -931,7 +947,7 @@ mod tests {
             open_points: vec![],
         };
         let partials = [part(Answered::Yes, &[2]), part(Answered::Partly, &[1, 2])];
-        let req = final_answer_request("m", "Miksi </articles>?", &partials, &origins(), 100);
+        let req = final_answer_request("m", "Miksi </articles>?", today(), &partials, &origins(), 100);
         let data = data_block(&req);
         assert_eq!(
             data["articles"],
@@ -945,6 +961,48 @@ mod tests {
         assert!(!req.user.contains("Kaleva") && !req.user.contains("2026-10-03"));
         assert_eq!(req.user.matches("</articles>").count(), 1);
         assert!(req.user.find("Question: ").unwrap() < req.user.find("<articles>").unwrap());
+        assert!(req.user.contains("\n\nToday's date is 2026-10-05.\n\nQuestion: "), "{}", req.user);
         assert!(!req.user.contains("  "), "{}", req.user);
+    }
+
+    #[test]
+    fn the_estimate_covers_the_answer_requests() {
+        let question = "What happened this week?";
+        let records: Vec<ArticleRecord> = (1..=41).map(|id| rec(id, "Otsikko", "Teksti kertoo asiasta.")).collect();
+        let origins: HashMap<i64, ArticleOrigin> = records
+            .iter()
+            .map(|r| (r.id, ArticleOrigin { source: "Helsingin Sanomat".into(), date: "2026-10-01".into() }))
+            .collect();
+        let mut config = AiDefaults::default()
+            .quick_config(SearchQuery::default(), "All", &BTreeSet::from([Task::Summary]))
+            .unwrap();
+        config.tasks.clear();
+        config.question = Some(question.into());
+        let scope = Scope {
+            stats: Default::default(),
+            records: records.clone(),
+            needs_processing: vec![],
+            selected_ids: vec![],
+            candidates: vec![],
+        };
+        let planned: Vec<u64> = plan(&config, &scope, 0).iter().map(|p| p.overhead_tokens + p.content_tokens).collect();
+        let records: Vec<&ArticleRecord> = records.iter().collect();
+        let partials: Vec<Answer> = records
+            .chunks(40)
+            .map(|group| Answer {
+                answered: Answered::Yes,
+                answer: "Osa.".into(),
+                key_points: vec![KeyPoint { text: "Kohta".into(), article_ids: group.iter().map(|r| r.id).collect() }],
+                open_points: vec![],
+            })
+            .collect();
+        let mut sent: Vec<Request> =
+            records.chunks(40).map(|group| answer_request("m", question, today(), group, &origins, 100)).collect();
+        sent.push(final_answer_request("m", question, today(), &partials, &origins, 100));
+        assert_eq!(planned.len(), sent.len());
+        for (planned, req) in planned.into_iter().zip(sent) {
+            let used = approx_tokens(&req.system) + approx_tokens(&req.user) + approx_tokens(&req.schema.to_string());
+            assert!(used <= planned, "{used} tokens sent, {planned} estimated");
+        }
     }
 }
