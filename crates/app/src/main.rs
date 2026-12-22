@@ -38,6 +38,8 @@ mod secrets;
 mod servers_setup;
 mod settings;
 mod startup;
+#[allow(dead_code)] // Until the page uses it, in the next commit.
+mod story_row;
 mod style;
 mod timeline_grid;
 mod timeline_panel;

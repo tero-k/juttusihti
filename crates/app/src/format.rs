@@ -51,6 +51,18 @@ pub fn period_dates(p: &Period) -> String {
     format!("{} – {}", day(p.days[0]), day(end.yesterday().unwrap_or(end)))
 }
 
+/// How long after an article the next one came: "19 h later".
+#[allow(dead_code)] // Until the page uses it, in the next commit.
+pub fn later(secs: i64) -> String {
+    const HOUR: i64 = 3_600;
+    match secs {
+        ..60 => "same time".into(),
+        60..HOUR => format!("{} min later", secs / 60),
+        _ if secs < 48 * HOUR => format!("{} h later", secs / HOUR),
+        _ => format!("{} days later", (secs + 12 * HOUR) / (24 * HOUR)),
+    }
+}
+
 /// Splits a search snippet into (text, highlighted) segments.
 pub fn snippet_segments(snippet: &str) -> Vec<(String, bool)> {
     use juttusihti_core::search::{HIGHLIGHT_END, HIGHLIGHT_START};
@@ -78,6 +90,24 @@ pub fn snippet_segments(snippet: &str) -> Vec<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_much_later() {
+        const H: i64 = 3_600;
+        let cases = [
+            (0, "same time"),
+            (59, "same time"),
+            (60, "1 min later"),
+            (H - 1, "59 min later"),
+            (2 * H, "2 h later"),
+            (47 * H, "47 h later"),
+            (48 * H, "2 days later"),
+            (87 * H, "4 days later"),
+        ];
+        for (secs, want) in cases {
+            assert_eq!(later(secs), want);
+        }
+    }
 
     #[test]
     fn date_formats_drop_leading_zeros() {
