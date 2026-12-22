@@ -9,7 +9,9 @@ use juttusihti_core::analysis::SessionSummary;
 use juttusihti_core::review::{
     MentionRow, NameRow, RelationshipRow, RelevanceRow, ReviewCounts, ReviewKind, ReviewTarget, ReviewUndo,
 };
+use juttusihti_core::store::Store;
 use juttusihti_core::{ArticleId, EntityKind, RelationshipKind, Status};
+use serde_json::Value;
 
 use crate::app::Screen;
 use crate::db::Db;
@@ -34,12 +36,16 @@ const ABOUT_LINKS: &str = "Articles the AI thinks belong together. The timeline 
     the relationship map joins them. Wrong separates them; Correct turns the dashed line solid.";
 const ABOUT_SUMMARY: &str = "Written by the AI from the articles in this run. Nothing to decide; check the cited \
     articles before relying on a point.";
+const ABOUT_ANSWER: &str = "Written by the AI from the articles in this run. Check the cited articles before \
+    relying on a point.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Clickbait,
     Names,
     Links,
+    /// Only for a run that asked a question.
+    Answer,
     Summary,
 }
 
@@ -90,14 +96,32 @@ pub struct Data {
     relationships: Vec<RelationshipRow>,
     relevance: Vec<RelevanceRow>,
     summary: Option<SummaryView>,
+    answer: Option<AnswerView>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SummaryView {
     text: String,
-    points: Vec<(String, Vec<(ArticleId, String)>)>,
+    points: Vec<Point>,
     open_questions: Vec<String>,
 }
+
+/// The answer to the run's question.
+#[derive(Debug, Clone)]
+pub struct AnswerView {
+    question: String,
+    /// "yes", "partly" or "no".
+    answered: String,
+    text: String,
+    points: Vec<Point>,
+    open_points: Vec<String>,
+    /// Articles the answer could be written from, of those asked about.
+    used: u64,
+    total: u64,
+}
+
+/// A key point and the articles it cites, with their titles.
+type Point = (String, Vec<(ArticleId, String)>);
 
 /// What a load was for: the run, and whether checked items were asked for too.
 type LoadKey = (i64, bool);
@@ -131,6 +155,8 @@ pub struct State {
     tab: Tab,
     /// The next load picks the tab: a run was just opened or chosen.
     pick_tab: bool,
+    /// The tab to pick then, when the run was opened for one.
+    asked_tab: Option<Tab>,
     show_all: bool,
     data: Data,
     /// `data` belongs to the chosen run; false until its first load arrives.
@@ -149,6 +175,7 @@ impl State {
             session: None,
             tab: Tab::Clickbait,
             pick_tab: true,
+            asked_tab: None,
             show_all: false,
             data: Data::default(),
             loaded: false,
@@ -164,15 +191,18 @@ impl State {
         Cmd::batch([list, self.reload()])
     }
 
-    /// Opens a session's review directly (e.g. after a run finishes).
-    pub fn open(&mut self, session: i64) -> Cmd<Msg> {
+    /// Opens a session's review directly (e.g. after a run finishes), on `tab`
+    /// when one is asked for and the run has it.
+    pub fn open(&mut self, session: i64, tab: Option<Tab>) -> Cmd<Msg> {
         self.show_run(session);
+        self.asked_tab = tab;
         self.load()
     }
 
     fn show_run(&mut self, session: i64) {
         self.session = Some(session);
         self.pick_tab = true;
+        self.asked_tab = None;
         // The old run's rows must not be clickable under the new one.
         self.data = Data::default();
         self.loaded = false;
@@ -187,51 +217,15 @@ impl State {
         Cmd::perform(
             async move {
                 db.call(move |s| -> juttusihti_core::Result<Box<Data>> {
-                    let summary = s.session_summary(id)?.map(|v| {
-                        let points = v["key_points"]
-                            .as_array()
-                            .map(Vec::as_slice)
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|p| {
-                                let ids: Vec<i64> = p["article_ids"]
-                                    .as_array()
-                                    .map(Vec::as_slice)
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .filter_map(serde_json::Value::as_i64)
-                                    .collect();
-                                (p["text"].as_str().unwrap_or_default().to_string(), ids)
-                            })
-                            .collect::<Vec<_>>();
-                        (v, points)
-                    });
-                    let summary = match summary {
-                        Some((v, points)) => {
-                            let mut resolved = Vec::new();
-                            for (t, ids) in points {
-                                resolved.push((t, s.article_titles(&ids)?));
-                            }
-                            Some(SummaryView {
-                                text: v["summary"].as_str().unwrap_or_default().to_string(),
-                                points: resolved,
-                                open_questions: v["open_questions"]
-                                    .as_array()
-                                    .map(Vec::as_slice)
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .filter_map(|q| q.as_str().map(str::to_string))
-                                    .collect(),
-                            })
-                        }
-                        None => None,
-                    };
+                    let summary = s.session_summary(id)?.map(|v| summary_view(s, &v)).transpose()?;
+                    let answer = s.session_answer(id)?.map(|v| answer_view(s, &v)).transpose()?;
                     Ok(Box::new(Data {
                         counts: s.review_counts(id)?,
                         names: s.session_names(id, pending, LIMIT)?,
                         relationships: s.session_relationships(id, pending, LIMIT)?,
                         relevance: s.session_relevance(id, pending, LIMIT)?,
                         summary,
+                        answer,
                     }))
                 })
                 .await
@@ -244,7 +238,7 @@ impl State {
     fn act(
         &self,
         text: String,
-        f: impl FnOnce(&mut juttusihti_core::store::Store) -> juttusihti_core::Result<ReviewUndo> + Send + 'static,
+        f: impl FnOnce(&mut Store) -> juttusihti_core::Result<ReviewUndo> + Send + 'static,
     ) -> Cmd<Msg> {
         let (db, session) = (self.db.clone(), self.session.unwrap_or_default());
         Cmd::perform(async move { db.call(f).await.map(|undo| (text, undo)) }, move |r| Msg::Decided(session, r))
@@ -313,6 +307,9 @@ impl State {
                 self.data = *d;
                 self.loaded = true;
                 if std::mem::take(&mut self.pick_tab) {
+                    self.tab = self.asked_tab.take().unwrap_or_else(|| first_tab(self.data.counts));
+                }
+                if self.tab == Tab::Answer && !self.data.counts.has_answer {
                     self.tab = first_tab(self.data.counts);
                 }
                 self.error = None;
@@ -359,13 +356,6 @@ impl State {
             })
             .collect();
         let selected = choices.iter().find(|c| Some(c.0) == self.session).cloned();
-        let c = self.data.counts;
-        let tabs = [
-            (Tab::Clickbait, format!("Clickbait & repeats ({})", c.flagged)),
-            (Tab::Names, format!("Names ({})", c.entities)),
-            (Tab::Links, format!("Linked stories ({})", c.relationships)),
-            (Tab::Summary, "Summary".into()),
-        ];
         let elsewhere =
             |label: &'static str, screen| style::quiet_button(None, label, style::quiet, Some(Msg::OpenScreen(screen)));
         let header = column![
@@ -394,7 +384,7 @@ impl State {
             ]
             .spacing(SPACE[2])
             .align_y(Center),
-            style::segmented(tabs, self.tab, Msg::Tab),
+            style::segmented(self.tabs(), self.tab, Msg::Tab),
         ]
         .spacing(SPACE[3]);
 
@@ -407,6 +397,7 @@ impl State {
                 Tab::Clickbait => self.view_clickbait(),
                 Tab::Names => self.view_names(),
                 Tab::Links => self.view_links(),
+                Tab::Answer => self.view_answer(),
                 Tab::Summary => self.view_summary(),
             }
         };
@@ -428,6 +419,21 @@ impl State {
             layout = layout.push(container(bar.spacing(SPACE[1])).padding([SPACE[1], SPACE[4]]));
         }
         layout.into()
+    }
+
+    /// The tabs of the chosen run with their labels.
+    fn tabs(&self) -> Vec<(Tab, String)> {
+        let c = self.data.counts;
+        let mut tabs = vec![
+            (Tab::Clickbait, format!("Clickbait & repeats ({})", c.flagged)),
+            (Tab::Names, format!("Names ({})", c.entities)),
+            (Tab::Links, format!("Linked stories ({})", c.relationships)),
+        ];
+        if c.has_answer {
+            tabs.push((Tab::Answer, "Answer".into()));
+        }
+        tabs.push((Tab::Summary, "Summary".into()));
+        tabs
     }
 
     /// A tab's explanation, its bulk buttons and a note when the list is cut short.
@@ -566,25 +572,113 @@ impl State {
             style::heading("Key points"),
         ]
         .spacing(SPACE[1])
-        .max_width(820);
-        for (point, sources) in &s.points {
-            let mut p = column![text(format!("• {point}")).size(SIZE_BODY).style(style::body)].spacing(2);
-            for (id, title) in sources {
-                p = p.push(row![Space::new().width(SPACE[3]), article_link(*id, title)]);
-            }
-            col = col.push(p);
-        }
+        .max_width(TEXT_WIDTH);
+        col = key_points(col, &s.points);
         if !s.open_questions.is_empty() {
             col = col.push(style::heading("Open questions"));
             for q in &s.open_questions {
-                col = col.push(text(format!("• {q}")).size(SIZE_BODY).style(style::body));
+                col = col.push(bullet(q));
+            }
+        }
+        col.into()
+    }
+
+    fn view_answer(&self) -> Element<'_, Msg> {
+        // The tab is only there when the run has an answer.
+        let Some(a) = &self.data.answer else {
+            return style::note("This run has no answer.").into();
+        };
+        let mut col =
+            column![style::note(ABOUT_ANSWER), style::heading(&a.question)].spacing(SPACE[1]).max_width(TEXT_WIDTH);
+        match a.answered.as_str() {
+            "partly" => col = col.push(style::note("Partly answered by these articles")),
+            "no" => col = col.push(style::note("These articles do not answer this")),
+            _ => {}
+        }
+        if let Some(line) = coverage(a.used, a.total) {
+            col = col.push(style::note(line));
+        }
+        col = col.push(text(&a.text).size(SIZE_BODY).line_height(1.6).style(style::body));
+        // An answer of "no" may cite nothing and leave nothing open.
+        if !a.points.is_empty() {
+            col = key_points(col.push(style::heading("Key points")), &a.points);
+        }
+        if !a.open_points.is_empty() {
+            col = col.push(style::heading("What the articles leave open"));
+            for p in &a.open_points {
+                col = col.push(bullet(p));
             }
         }
         col.into()
     }
 }
 
-/// The tab a run opens on: the first with something unchecked.
+fn summary_view(s: &Store, v: &Value) -> juttusihti_core::Result<SummaryView> {
+    Ok(SummaryView {
+        text: string(&v["summary"]),
+        points: resolve_points(s, &v["key_points"])?,
+        open_questions: strings(&v["open_questions"]),
+    })
+}
+
+fn answer_view(s: &Store, v: &Value) -> juttusihti_core::Result<AnswerView> {
+    Ok(AnswerView {
+        question: string(&v["question"]),
+        answered: string(&v["answered"]),
+        text: string(&v["answer"]),
+        points: resolve_points(s, &v["key_points"])?,
+        open_points: strings(&v["open_points"]),
+        used: v["articles_used"].as_u64().unwrap_or_default(),
+        total: v["articles_total"].as_u64().unwrap_or_default(),
+    })
+}
+
+/// The stored key points, with the titles of the articles they cite.
+fn resolve_points(s: &Store, points: &Value) -> juttusihti_core::Result<Vec<Point>> {
+    array(points)
+        .iter()
+        .map(|p| {
+            let ids: Vec<ArticleId> = array(&p["article_ids"]).iter().filter_map(Value::as_i64).collect();
+            Ok((string(&p["text"]), s.article_titles(&ids)?))
+        })
+        .collect()
+}
+
+fn array(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn string(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    array(v).iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+}
+
+/// Each point with links to its articles under it.
+fn key_points<'a>(mut col: Column<'a, Msg>, points: &'a [Point]) -> Column<'a, Msg> {
+    for (point, sources) in points {
+        let mut p = column![bullet(point)].spacing(2);
+        for (id, title) in sources {
+            p = p.push(row![Space::new().width(SPACE[3]), article_link(*id, title)]);
+        }
+        col = col.push(p);
+    }
+    col
+}
+
+fn bullet<'a>(line: &str) -> Element<'a, Msg> {
+    text(format!("• {line}")).size(SIZE_BODY).style(style::body).into()
+}
+
+/// What to say when some articles could not be read.
+fn coverage(used: u64, total: u64) -> Option<String> {
+    (used < total).then(|| format!("Based on {used} of {total} articles; the rest could not be read."))
+}
+
+/// The tab a run opens on: the first with something unchecked, else what was
+/// written for the reader, the answer first.
 fn first_tab(c: ReviewCounts) -> Tab {
     if c.flagged > 0 {
         Tab::Clickbait
@@ -592,6 +686,8 @@ fn first_tab(c: ReviewCounts) -> Tab {
         Tab::Names
     } else if c.relationships > 0 {
         Tab::Links
+    } else if c.has_answer {
+        Tab::Answer
     } else if c.has_summary {
         Tab::Summary
     } else {
@@ -690,7 +786,6 @@ fn evidence<'a>(e: Option<&str>) -> Element<'a, Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use juttusihti_core::store::Store;
 
     fn state() -> State {
         State::new(Db::new(Store::open_in_memory().unwrap()))
@@ -747,19 +842,18 @@ mod tests {
                 status: Status::Confirmed,
             }],
             summary: Some(SummaryView { text: "S".into(), points: vec![], open_questions: vec![] }),
+            answer: None,
         }
     }
 
     fn loaded() -> State {
         let mut s = state();
-        let _ = s.open(1);
+        let _ = s.open(1, None);
         let _ = s.update(Msg::Loaded((1, false), Ok(Box::new(data()))));
         s
     }
 
-    /// A real, non-empty undo.
-    fn undo() -> ReviewUndo {
-        let mut s = Store::open_in_memory().unwrap();
+    fn add_article(s: &mut Store) -> ArticleId {
         let f = s
             .add_feed(&juttusihti_core::NewFeed {
                 url: "https://f.example/".into(),
@@ -778,7 +872,13 @@ mod tests {
             terms: vec![],
         };
         s.ingest(f, &[a]).unwrap();
-        let article = s.conn().query_row("SELECT id FROM articles", [], |r| r.get(0)).unwrap();
+        s.conn().query_row("SELECT id FROM articles", [], |r| r.get(0)).unwrap()
+    }
+
+    /// A real, non-empty undo.
+    fn undo() -> ReviewUndo {
+        let mut s = Store::open_in_memory().unwrap();
+        let article = add_article(&mut s);
         s.record_relevance(article, None, "clickbait", None, juttusihti_core::Origin::Ai, None).unwrap();
         let id = s.conn().query_row("SELECT id FROM article_relevance", [], |r| r.get(0)).unwrap();
         s.decide_review(ReviewTarget::Relevance(id), Status::Confirmed).unwrap()
@@ -891,6 +991,106 @@ mod tests {
         assert!(!s.expanded.contains(&1));
     }
 
+    /// `data()` for a run that also asked a question.
+    fn with_answer() -> Data {
+        let d = data();
+        Data {
+            counts: ReviewCounts { has_answer: true, ..d.counts },
+            answer: Some(AnswerView {
+                question: "Miksi?".into(),
+                answered: "partly".into(),
+                text: "Koska.".into(),
+                points: vec![("P".into(), vec![(1, "Juttu 1".into())])],
+                open_points: vec!["Milloin?".into()],
+                used: 160,
+                total: 200,
+            }),
+            ..d
+        }
+    }
+
+    fn answered() -> State {
+        let mut s = state();
+        let _ = s.open(1, None);
+        let _ = s.update(Msg::Loaded((1, false), Ok(Box::new(with_answer()))));
+        s
+    }
+
+    fn tabs(s: &State) -> Vec<Tab> {
+        s.tabs().into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn answer_comes_after_unchecked_findings_and_before_summary() {
+        let c = |flagged, entities, relationships, has_answer, has_summary| ReviewCounts {
+            flagged,
+            entities,
+            relationships,
+            has_answer,
+            has_summary,
+            ..Default::default()
+        };
+        assert_eq!(first_tab(c(1, 1, 1, true, true)), Tab::Clickbait);
+        assert_eq!(first_tab(c(0, 1, 1, true, true)), Tab::Names);
+        assert_eq!(first_tab(c(0, 0, 1, true, true)), Tab::Links);
+        assert_eq!(first_tab(c(0, 0, 0, true, true)), Tab::Answer);
+        assert_eq!(first_tab(c(0, 0, 0, true, false)), Tab::Answer);
+        assert_eq!(first_tab(c(0, 0, 0, false, true)), Tab::Summary);
+        assert_eq!(first_tab(c(0, 0, 0, false, false)), Tab::Clickbait);
+    }
+
+    #[test]
+    fn a_run_opens_on_the_tab_asked_for() {
+        let mut s = state();
+        let _ = s.open(1, Some(Tab::Answer));
+        let _ = s.update(Msg::Loaded((1, false), Ok(Box::new(with_answer()))));
+        assert_eq!(s.tab, Tab::Answer, "although names are unchecked");
+        // A tab chosen by hand stays when the same run is loaded again.
+        let _ = s.update(Msg::Tab(Tab::Links));
+        let _ = s.update(Msg::Loaded((1, false), Ok(Box::new(with_answer()))));
+        assert_eq!(s.tab, Tab::Links);
+        // The request was for that opening only.
+        let _ = s.update(Msg::Select(SessionChoice(2, "#2".into())));
+        let _ = s.update(Msg::Loaded((2, false), Ok(Box::new(with_answer()))));
+        assert_eq!(s.tab, Tab::Names);
+        // Asking for the answer of a run that has none shows what it would open on.
+        let _ = s.open(3, Some(Tab::Answer));
+        let _ = s.update(Msg::Loaded((3, false), Ok(Box::new(data()))));
+        assert_eq!(s.tab, Tab::Names);
+    }
+
+    #[test]
+    fn the_answer_tab_is_only_there_with_an_answer() {
+        assert_eq!(tabs(&loaded()), [Tab::Clickbait, Tab::Names, Tab::Links, Tab::Summary]);
+        let mut s = answered();
+        assert_eq!(tabs(&s), [Tab::Clickbait, Tab::Names, Tab::Links, Tab::Answer, Tab::Summary]);
+        let _ = s.update(Msg::Tab(Tab::Answer));
+        let _ = s.update(Msg::Select(SessionChoice(2, "#2".into())));
+        let _ = s.update(Msg::Loaded((2, false), Ok(Box::new(data()))));
+        assert!(s.tab != Tab::Answer && !tabs(&s).contains(&Tab::Answer));
+    }
+
+    #[test]
+    fn coverage_is_told_only_when_articles_are_missing() {
+        assert_eq!(coverage(160, 200).as_deref(), Some("Based on 160 of 200 articles; the rest could not be read."));
+        assert_eq!(coverage(5, 5), None);
+    }
+
+    #[test]
+    fn a_stored_answer_is_read_with_its_article_titles() {
+        let mut store = Store::open_in_memory().unwrap();
+        let article = add_article(&mut store);
+        let v = serde_json::json!({
+            "question": "Miksi?", "answered": "no", "answer": "Ei kerrota.",
+            "key_points": [{"text": "P", "article_ids": [article, 999]}],
+            "open_points": ["Milloin?"], "articles_used": 1, "articles_total": 2,
+        });
+        let a = answer_view(&store, &v).unwrap();
+        assert_eq!((a.question.as_str(), a.answered.as_str(), a.text.as_str()), ("Miksi?", "no", "Ei kerrota."));
+        assert_eq!(a.points, [("P".to_string(), vec![(article, "T".to_string())])]);
+        assert_eq!((a.open_points, a.used, a.total), (vec!["Milloin?".to_string()], 1, 2));
+    }
+
     #[test]
     fn a_fully_checked_name_says_how() {
         let mut n = data().names.remove(0);
@@ -906,8 +1106,8 @@ mod tests {
 
     #[test]
     fn every_tab_draws_with_and_without_a_run() {
-        for mut s in [state(), loaded()] {
-            for tab in [Tab::Clickbait, Tab::Names, Tab::Links, Tab::Summary] {
+        for mut s in [state(), loaded(), answered()] {
+            for tab in [Tab::Clickbait, Tab::Names, Tab::Links, Tab::Answer, Tab::Summary] {
                 let _ = s.update(Msg::Tab(tab));
                 let _ = s.view();
             }

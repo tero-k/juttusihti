@@ -1515,7 +1515,7 @@ impl App {
             Message::Reports(msg) => self.reports.update(msg).map(Message::Reports),
             Message::Research(crate::research::Msg::ReviewSession(id)) => {
                 self.screen = Screen::Review;
-                self.review.open(id).map(Message::Review)
+                self.review.open(id, None).map(Message::Review)
             }
             Message::Research(msg) => self.research.update(msg).map(Message::Research),
             Message::Labels(msg) => {
@@ -1611,7 +1611,7 @@ impl App {
             Message::Quick(crate::quick::Msg::Review(id)) => {
                 self.close_overlays();
                 self.screen = Screen::Review;
-                self.review.open(id).map(Message::Review)
+                self.review.open(id, None).map(Message::Review)
             }
             Message::Quick(msg) => {
                 // Show results as they arrive: rewritten headlines and labels.
