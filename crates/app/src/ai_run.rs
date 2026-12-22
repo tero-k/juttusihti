@@ -2,7 +2,7 @@
 //! after it. AI analysis and the ✨ panel both run through here.
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use juttusihti_ai::{Approval, Control, Progress, RunSummary};
@@ -28,8 +28,12 @@ const RUNS_ELSEWHERE: &str = "This run is already going in another window.";
 
 /// Takes the lock that shows the run is going. A lock that cannot be made does not stop the run.
 fn lock_run(shared: &Mutex<Store>, session: i64) -> Result<Option<RunLock>, String> {
-    let store = shared.lock().map_err(|_| "database lock poisoned".to_string())?;
-    match run_lock::hold(store.conn().path().map(Path::new), session) {
+    // Taking the lock can wait a moment, so the database is let go first.
+    let path = {
+        let store = shared.lock().map_err(|_| "database lock poisoned".to_string())?;
+        store.conn().path().map(PathBuf::from)
+    };
+    match run_lock::hold(path.as_deref(), session) {
         Ok(lock) => Ok(lock),
         Err(e) if e.kind() == ErrorKind::WouldBlock => Err(RUNS_ELSEWHERE.into()),
         Err(e) => {

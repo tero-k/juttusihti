@@ -14,7 +14,7 @@ use juttusihti_core::store::Store;
 const APP_CLOSED: &str = "The app was closed during this run.";
 
 /// How often to try again when a lock file is just being removed.
-const TRIES: u32 = 100;
+const TRIES: u32 = 20;
 
 /// Held for as long as a run goes on. The system releases it if the app dies.
 ///
@@ -34,11 +34,7 @@ impl Drop for RunLock {
         if cfg!(windows) {
             self.file = None;
         }
-        // If another has opened it, it is theirs to remove. A file left behind does no harm.
-        if let Err(e) = std::fs::remove_file(&self.path)
-            && e.kind() != ErrorKind::NotFound
-            && !in_use(&e)
-        {
+        if let Err(e) = remove(&self.path) {
             tracing::warn!(error = %e, path = %self.path.display(), "could not remove the lock file of a run");
         }
     }
@@ -47,6 +43,28 @@ impl Drop for RunLock {
 /// Whether Windows refused because another has the file open (ERROR_SHARING_VIOLATION).
 fn in_use(e: &std::io::Error) -> bool {
     cfg!(windows) && e.raw_os_error() == Some(32)
+}
+
+/// Whether Windows may have refused because another is just removing the file. A lack of
+/// permission looks the same, but does not pass.
+fn being_removed(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.kind() == ErrorKind::PermissionDenied
+}
+
+/// Removes a lock file, unless it is gone or another has opened it: then it is theirs to
+/// remove. A file left behind does no harm.
+fn remove(path: &Path) -> std::io::Result<()> {
+    let mut tries = 1;
+    loop {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound || in_use(&e) => return Ok(()),
+            Err(e) if being_removed(&e) && tries < TRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Opens a lock file, making it if needed. On Windows it cannot be removed while open.
@@ -101,8 +119,7 @@ pub fn hold(db_path: Option<&Path>, session: i64) -> std::io::Result<Option<RunL
                     return Ok(Some(RunLock { file: Some(file), path }));
                 }
             }
-            // On Windows, also what opening a file gives while it is being removed.
-            Err(e) if in_use(&e) || (cfg!(windows) && e.kind() == ErrorKind::PermissionDenied) => {
+            Err(e) if in_use(&e) || being_removed(&e) => {
                 why = e;
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -246,6 +263,23 @@ mod tests {
         });
         drop(hold(Some(&path), 1).unwrap());
         assert!(!lock_path(&path, 1).exists());
+    }
+
+    #[test]
+    fn removing_a_file_that_others_remove_too_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..500 {
+                        // It cannot always be opened while another removes it.
+                        drop(open(&path));
+                        remove(&path).unwrap();
+                    }
+                });
+            }
+        });
     }
 
     #[test]
