@@ -1,0 +1,407 @@
+//! Runs an approved AI analysis session: its credentials, its progress and the place lookup
+//! after it. Custom analysis and the ✨ panel both run through here.
+
+use std::sync::{Arc, Mutex};
+
+use juttusihti_ai::{Approval, Control, Progress, RunSummary};
+use juttusihti_core::SessionStatus;
+use juttusihti_core::analysis::{AnalysisConfig, Task};
+use juttusihti_core::estimate::Estimate;
+use juttusihti_core::places::KEY_PLACE_LOOKUPS;
+use juttusihti_core::pricing::{Billing, Catalog, Micros, Provider, format_usd};
+use juttusihti_core::servers::{Server, ServerId};
+use juttusihti_core::store::Store;
+
+#[derive(Debug, Clone)]
+pub enum RunEvent {
+    Progress(Progress),
+    Finished(Result<RunSummary, String>),
+}
+
+/// Runs an approved session with the stored credentials for its billing
+/// (and the OpenAI API key for a clickbait check paid with API credit),
+/// streaming progress. The caller has already obtained the user's consent.
+pub fn run_session(
+    shared: std::sync::Arc<std::sync::Mutex<juttusihti_core::store::Store>>,
+    catalog: Catalog,
+    id: i64,
+    config: &AnalysisConfig,
+    control: Control,
+) -> impl iced::futures::Stream<Item = RunEvent> + use<> {
+    let (provider, billing, server) = (config.provider, config.billing, config.server.as_ref().map(|s| s.id));
+    let check_on_api_credit = config.check_on_api_credit();
+    let model = model_to_send(&config.model);
+    let entities = config.tasks.contains(&Task::Entities);
+    iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<RunEvent>| {
+        use iced::futures::SinkExt;
+        if let Err(e) = model {
+            let _ = out.send(RunEvent::Finished(Err(e))).await;
+            return;
+        }
+        let client = client(provider, billing, server, &shared).await;
+        let check_client = match check_on_api_credit {
+            true => api_key_endpoint(Provider::Openai)
+                .await
+                .and_then(|e| {
+                    let policy = juttusihti_ai::RetryPolicy::for_provider(e.provider);
+                    juttusihti_ai::Client::new(e, policy).map_err(|e| e.to_string())
+                })
+                .map(Some),
+            false => Ok(None),
+        };
+        let (client, check_client) = match client.and_then(|c| check_client.map(|k| (c, k))) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = out.send(RunEvent::Finished(Err(e))).await;
+                return;
+            }
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut runner = juttusihti_ai::Runner::new(shared.clone(), client, catalog, control.clone()).with_progress(tx);
+        if let Some(c) = check_client {
+            runner = runner.with_check_client(c);
+        }
+        let handle = tokio::spawn(async move { runner.run(id, Approval { consent_to_send: true }).await });
+        let mut spent = (0, None);
+        while let Some(p) = rx.recv().await {
+            if let Progress::Call { tokens, cost, .. } = &p {
+                spent = (*tokens, *cost);
+            }
+            let _ = out.send(RunEvent::Progress(p)).await;
+        }
+        let result = match handle.await {
+            Ok(Ok(summary)) => Ok(summary),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("analysis task failed: {e}")),
+        };
+        let completed = matches!(&result, Ok(r) if r.final_status == Some(SessionStatus::Completed));
+        if completed && entities {
+            lookup_places_after_run(&shared, &control, spent, &mut out).await;
+        }
+        let _ = out.send(RunEvent::Finished(result)).await;
+    })
+}
+
+/// Whether the user has switched place lookups on.
+pub(crate) fn place_lookups_on(store: &Store) -> bool {
+    store.setting(KEY_PLACE_LOOKUPS).ok().flatten().as_deref() == Some("1")
+}
+
+/// What to tell the user before a run about places going to Wikidata; nothing when lookups are off.
+pub(crate) fn places_note(lookups_on: bool) -> Option<&'static str> {
+    lookups_on.then_some(
+        "Place names found are then looked up on Wikidata to put them on the map; only the names, a language code and the IDs of the items found are sent.",
+    )
+}
+
+/// Stage name of the place lookup after a run; its "requests" count is places.
+pub(crate) const PLACES_STAGE: &str = "Looking up places on Wikidata";
+
+/// Looks up the places the run found, reporting progress. Does nothing when lookups are off or
+/// nothing is waiting, so no stage shows then.
+async fn lookup_places_after_run(
+    shared: &Arc<Mutex<Store>>,
+    control: &Control,
+    spent: (u64, Option<Micros>),
+    out: &mut iced::futures::channel::mpsc::Sender<RunEvent>,
+) {
+    use iced::futures::SinkExt;
+    const LIMIT: u32 = 200;
+    let total = match shared.lock() {
+        Ok(s) if place_lookups_on(&s) => s.pending_places(LIMIT).map(|p| p.len()).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not list places waiting for lookup");
+            0
+        }),
+        _ => 0,
+    };
+    if total == 0 {
+        return;
+    }
+    let Ok(wd) = juttusihti_ai::places::Wikidata::new() else { return };
+    let _ = out.send(RunEvent::Progress(Progress::Stage { name: PLACES_STAGE, requests: total })).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let lookup = juttusihti_ai::places::lookup_places(shared, &wd, LIMIT, move |done, total| {
+        let _ = tx.send((done, total));
+    });
+    tokio::pin!(lookup);
+    let note = |done: usize, total: usize| {
+        RunEvent::Progress(Progress::Note(format!("{PLACES_STAGE} \u{b7} {done} of {total}")))
+    };
+    let mut last: Option<(usize, usize)> = None;
+    let mut reported = None;
+    let mut watch = tokio::time::interval(std::time::Duration::from_millis(250));
+    // Pause or cancel drops the lookup; that is safe because each place is saved as it is done.
+    let summary = loop {
+        tokio::select! {
+            summary = &mut lookup => break Some(summary),
+            _ = watch.tick() => {
+                if control.is_stopping() {
+                    break None;
+                }
+            }
+            Some((done, total)) = rx.recv() => {
+                last = Some((done, total));
+                let call = Progress::Call { stage: PLACES_STAGE, done, total, tokens: spent.0, cost: spent.1 };
+                let _ = out.send(RunEvent::Progress(call)).await;
+                if done % 10 == 0 {
+                    reported = last;
+                    let _ = out.send(note(done, total)).await;
+                }
+            }
+        }
+    };
+    while let Ok(l) = rx.try_recv() {
+        last = Some(l);
+    }
+    if let Some((done, total)) = last.filter(|l| Some(*l) != reported) {
+        let _ = out.send(note(done, total)).await;
+    }
+    let Some(summary) = summary else {
+        let line = "Place lookup stopped. The rest stay unplaced and are tried next time.".to_string();
+        let _ = out.send(RunEvent::Progress(Progress::Note(line))).await;
+        return;
+    };
+    let line = format!(
+        "Places: {} put on the map, {} not found on Wikidata, {} from saved places.",
+        summary.placed, summary.not_found, summary.from_saved
+    );
+    let _ = out.send(RunEvent::Progress(Progress::Note(line))).await;
+    if let Some(reason) = summary.stopped {
+        let line = format!("Place lookup stopped: {reason}. The rest stay unplaced and are tried next time.");
+        let _ = out.send(RunEvent::Progress(Progress::Note(line))).await;
+    }
+}
+
+/// A client for a run billed with `billing`: the shared ChatGPT plan session, the provider's
+/// stored API key, or the chosen self-hosted server. It has the retry policy of its provider and, for a self-hosted
+/// server, the server's name for the usage ledger.
+pub(crate) async fn client(
+    provider: Provider,
+    billing: Billing,
+    server: Option<ServerId>,
+    db: &Arc<Mutex<Store>>,
+) -> Result<juttusihti_ai::Client, String> {
+    let (endpoint, name) = resolve(provider, billing, server, db).await?;
+    let policy = juttusihti_ai::RetryPolicy::for_provider(endpoint.provider);
+    juttusihti_ai::Client::new(endpoint, policy).map(|c| c.with_server_name(name)).map_err(|e| e.to_string())
+}
+
+/// The running cost shown when a run starts: unknown for an unpriced model (so it never shows
+/// $0.00 while a server loads the model), else zero.
+pub(crate) fn starting_cost(estimate: Option<&Estimate>) -> Option<Micros> {
+    match estimate {
+        Some(e) if e.expected().cost.is_none() => None,
+        _ => Some(0),
+    }
+}
+
+/// The model of a run, which is never empty.
+pub(crate) fn model_to_send(model: &str) -> Result<String, String> {
+    match model.trim() {
+        "" => Err(juttusihti_core::ai_defaults::NO_MODEL.into()),
+        m => Ok(m.to_string()),
+    }
+}
+
+async fn resolve(
+    provider: Provider,
+    billing: Billing,
+    server: Option<ServerId>,
+    db: &Arc<Mutex<Store>>,
+) -> Result<(juttusihti_ai::Endpoint, Option<String>), String> {
+    if provider == Provider::OpenaiCompatible {
+        let db = db.clone();
+        let found = tokio::task::spawn_blocking(move || -> Result<Option<Server>, String> {
+            let store = db.lock().map_err(|_| "database lock poisoned".to_string())?;
+            Ok(store.servers().map_err(|e| e.to_string())?.into_iter().find(|s| Some(s.id) == server))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let key = match found.as_ref() {
+            Some(s) => {
+                let id = s.id;
+                tokio::task::spawn_blocking(move || crate::secrets::get_server_key(id))
+                    .await
+                    .map_err(|e| e.to_string())??
+            }
+            None => None,
+        };
+        let name = found.as_ref().map(|s| s.name.clone());
+        return server_endpoint(found, billing, key).await.map(|e| (e, name));
+    }
+    match billing {
+        Billing::ChatGptPlan => crate::plan::session().await.map(juttusihti_ai::Endpoint::chatgpt),
+        Billing::ApiKey => api_key_endpoint(provider).await,
+        Billing::OwnServer => Err("Only a self-hosted server can run as your own server.".into()),
+    }
+    .map(|e| (e, None))
+}
+
+/// The endpoint of a self-hosted server. Its address is checked again here, as it may
+/// have been saved on another network or resolve somewhere else now.
+async fn server_endpoint(
+    server: Option<Server>,
+    billing: Billing,
+    key: Option<String>,
+) -> Result<juttusihti_ai::Endpoint, String> {
+    let Some(server) = server else {
+        return Err("The server chosen in AI setup no longer exists. Pick one under AI setup.".into());
+    };
+    let reach = juttusihti_ai::server_address::check(&server.base_url).await.map_err(|e| e.to_string())?;
+    if billing == Billing::OwnServer && !reach.home {
+        return Err(format!(
+            "{} is no longer on your home network, so it can't run as a free server. Check its address under AI setup.",
+            server.name
+        ));
+    }
+    // Bill as the session was approved: a server saved as paid stays paid even if its address
+    // now checks as home (the runner refuses a mismatch).
+    Ok(juttusihti_ai::Endpoint::server(server.base_url, key, billing == Billing::OwnServer))
+}
+
+/// The endpoint for a provider's stored API key.
+async fn api_key_endpoint(provider: Provider) -> Result<juttusihti_ai::Endpoint, String> {
+    match tokio::task::spawn_blocking(move || crate::secrets::get(provider)).await {
+        Ok(Ok(Some(k))) => Ok(juttusihti_ai::Endpoint::official(provider, k)),
+        Ok(Ok(None)) => Err(format!("No API key for {provider}. Add one under AI setup.")),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// How a session pays, for the estimate and session headers.
+pub(crate) fn paid_with(c: &AnalysisConfig) -> String {
+    if c.check_on_api_credit() {
+        format!("{} + API credit for the clickbait check", c.billing)
+    } else {
+        c.billing.to_string()
+    }
+}
+
+/// Dollar cost, "$0 (your server)" on a home server, or the plan for runs charged to a
+/// ChatGPT plan. A plan's own cost is a known zero, so any other cost is a clickbait check on
+/// API credit.
+pub fn cost_text(billing: Option<Billing>, cost: Option<Micros>) -> String {
+    match (billing, cost) {
+        (Some(Billing::ChatGptPlan), Some(0)) => "on your ChatGPT plan".into(),
+        (Some(Billing::ChatGptPlan), Some(c)) => format!("{} API credit, the rest on your ChatGPT plan", format_usd(c)),
+        (Some(Billing::ChatGptPlan), None) => "API credit unknown, the rest on your ChatGPT plan".into(),
+        (Some(Billing::OwnServer), Some(0)) => "$0 (your server)".into(),
+        (_, Some(c)) => format_usd(c),
+        (_, None) => "cost unknown".into(),
+    }
+}
+
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push('\u{202f}');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use juttusihti_core::estimate::Scenario;
+    use juttusihti_core::search::SearchQuery;
+
+    use super::*;
+
+    #[test]
+    fn places_note_only_when_lookups_are_on() {
+        assert_eq!(places_note(false), None);
+        assert_eq!(
+            places_note(true),
+            Some(
+                "Place names found are then looked up on Wikidata to put them on the map; only the names, a language code and the IDs of the items found are sent."
+            )
+        );
+    }
+
+    fn server(url: &str, home: bool) -> Server {
+        Server { id: 1, name: "Spark".into(), base_url: url.into(), home }
+    }
+
+    #[tokio::test]
+    async fn server_endpoint_checks_the_address_again() {
+        let e =
+            server_endpoint(Some(server("http://192.168.1.50:11434", true)), Billing::OwnServer, None).await.unwrap();
+        assert_eq!(e.provider, Provider::OpenaiCompatible);
+        assert_eq!(e.billing(), Billing::OwnServer);
+        // Plain http to a public address is refused even if it was saved as a home address.
+        let err =
+            server_endpoint(Some(server("http://8.8.8.8:11434", true)), Billing::OwnServer, None).await.unwrap_err();
+        assert!(err.contains("https"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn own_server_billing_needs_a_home_address() {
+        let err = server_endpoint(Some(server("https://8.8.8.8", false)), Billing::OwnServer, None).await.unwrap_err();
+        assert_eq!(
+            err,
+            "Spark is no longer on your home network, so it can't run as a free server. Check its address under AI setup."
+        );
+        // Paid as an API key, a public server is fine.
+        let e =
+            server_endpoint(Some(server("https://8.8.8.8", false)), Billing::ApiKey, Some("k".into())).await.unwrap();
+        assert_eq!(e.billing(), Billing::ApiKey);
+    }
+
+    #[tokio::test]
+    async fn a_server_saved_as_paid_stays_paid_on_a_home_address() {
+        // Saved while public (billed to its key); the address now checks as home.
+        let e = server_endpoint(Some(server("http://192.168.1.50:11434", false)), Billing::ApiKey, Some("k".into()))
+            .await
+            .unwrap();
+        assert_eq!(e.billing(), Billing::ApiKey, "the endpoint bills as the approved session does");
+    }
+
+    #[tokio::test]
+    async fn missing_server_is_named() {
+        let err = server_endpoint(None, Billing::OwnServer, None).await.unwrap_err();
+        assert_eq!(err, "The server chosen in AI setup no longer exists. Pick one under AI setup.");
+    }
+
+    #[test]
+    fn no_empty_model_is_ever_sent() {
+        assert_eq!(model_to_send("  "), Err(juttusihti_core::ai_defaults::NO_MODEL.to_string()));
+        assert_eq!(model_to_send(" m1 "), Ok("m1".to_string()));
+    }
+
+    #[test]
+    fn a_run_without_a_known_cost_starts_unknown() {
+        let store = juttusihti_core::store::Store::open_in_memory().unwrap();
+        let d = juttusihti_core::ai_defaults::AiDefaults::default();
+        let config = d.quick_config(SearchQuery::default(), "All", &[Task::Headlines].into_iter().collect()).unwrap();
+        let scope = store.analysis_scope(&config).unwrap();
+        let mut e =
+            juttusihti_core::estimate::estimate(&config, &scope, 0, &Catalog::builtin(), "2026-12-19".parse().unwrap());
+        assert_eq!(starting_cost(Some(&e)), Some(0));
+        e.scenarios.get_mut(&Scenario::Expected).unwrap().cost = None;
+        assert_eq!(starting_cost(Some(&e)), None, "never $0.00 while the first call of an unpriced run runs");
+        assert_eq!(starting_cost(None), Some(0));
+    }
+
+    #[test]
+    fn cost_text_separates_api_credit_from_the_plan() {
+        assert_eq!(cost_text(Some(Billing::ChatGptPlan), Some(0)), "on your ChatGPT plan");
+        assert_eq!(
+            cost_text(Some(Billing::ChatGptPlan), Some(1_200)),
+            "$0.0012 API credit, the rest on your ChatGPT plan"
+        );
+        assert_eq!(cost_text(Some(Billing::ChatGptPlan), None), "API credit unknown, the rest on your ChatGPT plan");
+        assert_eq!(cost_text(Some(Billing::ApiKey), Some(1_200)), "$0.0012");
+        assert_eq!(cost_text(Some(Billing::ApiKey), None), "cost unknown");
+        assert_eq!(cost_text(Some(Billing::OwnServer), Some(0)), "$0 (your server)");
+    }
+
+    #[test]
+    fn groups_thousands() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(1234567), "1\u{202f}234\u{202f}567");
+    }
+}

@@ -16,13 +16,13 @@ use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage}
 use juttusihti_core::servers::ServerId;
 use juttusihti_core::store::Store;
 
+use crate::ai_run::{cost_text, thousands};
 use crate::db::Db;
 use crate::icons::{Icon, icon};
 use crate::organise::Msg;
 use crate::organise_compare::{limit_line, over_limit, run_limits, unknown_note};
-use crate::research::{cost_text, thousands};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
-use crate::{ai_setup, research};
+use crate::{ai_run, ai_setup};
 
 /// Why Simplify cannot start while a comparison is pending or running.
 pub const FINISH_COMPARE: &str = "Finish or cancel the comparison first.";
@@ -148,8 +148,8 @@ pub(crate) fn keep(s: &Store, draft: &SimplifyDraft, provider: Provider, model: 
 
 /// Sends the consented request and saves the validated answer as the pending draft.
 pub async fn run(db: Db, plan: SimplifyPlan) -> Result<(i64, SimplifyDraft), String> {
-    let model = research::model_to_send(&plan.model)?;
-    let client = research::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
+    let model = ai_run::model_to_send(&plan.model)?;
+    let client = ai_run::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
     let draft = simplify::propose(&client, &model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
         .await
         .map_err(|e| client.describe_error(&model, &e))?;

@@ -24,12 +24,12 @@ use juttusihti_core::estimate::unknown_price_note;
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage, format_usd};
 use juttusihti_core::servers::ServerId;
 
+use crate::ai_run::{cost_text, thousands};
 use crate::db::Db;
 use crate::icons::{Icon, icon};
 use crate::organise::{Msg, NAME_ID};
-use crate::research::{cost_text, thousands};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
-use crate::{ai_setup, research};
+use crate::{ai_run, ai_setup};
 
 // ---- consent -------------------------------------------------------------
 
@@ -210,8 +210,8 @@ pub struct Proposed {
 
 /// Sends the consented request and saves the validated answer as the pending draft.
 pub async fn run(db: Db, plan: ComparePlan) -> Result<Proposed, String> {
-    let model = research::model_to_send(&plan.model)?;
-    let client = research::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
+    let model = ai_run::model_to_send(&plan.model)?;
+    let client = ai_run::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
     let proposal = categorize::propose(&client, &model, &plan.input, plan.price.as_ref(), plan.limits, db.shared())
         .await
         .map_err(|e| client.describe_error(&model, &e))?;

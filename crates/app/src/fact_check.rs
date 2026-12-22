@@ -19,11 +19,11 @@ use juttusihti_core::factcheck::{
 use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, format_usd};
 use juttusihti_core::store::Store;
 
+use crate::ai_run::cost_text;
 use crate::db::Db;
 use crate::icons::{Icon, icon};
-use crate::research::cost_text;
 use crate::style::{self, SEMIBOLD, SIZE_BODY, SIZE_SMALL, SPACE};
-use crate::{ai_setup, format, research, secrets};
+use crate::{ai_run, ai_setup, format, secrets};
 
 /// Shortest article text worth checking, in characters.
 pub const MIN_CHECK_CHARS: usize = 300;
@@ -410,9 +410,9 @@ async fn check(
     out: &mut iced::futures::channel::mpsc::Sender<Msg>,
 ) -> Result<FactCheck, Stopped> {
     use iced::futures::SinkExt;
-    research::model_to_send(&job.model).map_err(Stopped::Failed)?;
+    ai_run::model_to_send(&job.model).map_err(Stopped::Failed)?;
     // A fact check never runs on a self-hosted server, so there is none to name.
-    let client = research::client(provider, billing, None, &db).await.map_err(Stopped::Failed)?;
+    let client = ai_run::client(provider, billing, None, &db).await.map_err(Stopped::Failed)?;
     let key = blocking(secrets::google_factcheck_key).await?.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not read the Google Fact Check key; checking without it");
         None

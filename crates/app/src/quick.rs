@@ -14,10 +14,10 @@ use juttusihti_core::estimate::{Estimate, unknown_price_note};
 use juttusihti_core::pricing::{Billing, Catalog, Provider};
 use juttusihti_core::search::SearchQuery;
 
+use crate::ai_run::{RunEvent, cost_text, places_note, run_session, thousands};
 use crate::ai_setup;
 use crate::db::Db;
 use crate::icons::{Icon, icon};
-use crate::research::{RunEvent, cost_text, places_note, run_session, thousands};
 use crate::style::{self, SIZE_BODY, SIZE_SMALL, SPACE};
 
 /// Tasks offered in the panel; relevance needs a topic and lives in the
@@ -152,7 +152,7 @@ impl State {
                 let ready = ai_setup::readiness(&db, &d).await;
                 let servers = db.call(|s| s.servers()).await?;
                 let name = ai_setup::server_ref(d.server, &servers).map(|s| s.name);
-                let places = db.call(|s| -> Result<bool, String> { Ok(crate::research::place_lookups_on(s)) }).await?;
+                let places = db.call(|s| -> Result<bool, String> { Ok(crate::ai_run::place_lookups_on(s)) }).await?;
                 Ok(Box::new((d, ready, name, places)))
             },
             Msg::Loaded,
@@ -257,7 +257,7 @@ impl State {
                     done: 0,
                     total: 0,
                     tokens: 0,
-                    cost: crate::research::starting_cost(Some(estimate)),
+                    cost: crate::ai_run::starting_cost(Some(estimate)),
                 });
                 let stream = run_session(self.db.shared(), self.catalog.clone(), id, config, control);
                 return Cmd::run(stream, Msg::Run);

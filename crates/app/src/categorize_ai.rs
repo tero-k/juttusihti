@@ -14,12 +14,12 @@ use juttusihti_core::pricing::{Billing, Catalog, Micros, Price, Provider, Usage}
 use juttusihti_core::servers::ServerId;
 use juttusihti_core::store::ListFilter;
 
+use crate::ai_run::{cost_text, thousands};
 use crate::category_sidebar::Msg;
 use crate::db::Db;
 use crate::organise_compare::{limit_line, over_limit, run_limits, unknown_note};
-use crate::research::{cost_text, thousands};
 use crate::style::{self, SIZE_SMALL, SPACE};
-use crate::{ai_setup, research};
+use crate::{ai_run, ai_setup};
 
 /// What a run would send and cost, worked out when the panel opens.
 #[derive(Debug, Clone)]
@@ -133,8 +133,8 @@ pub async fn plan(db: Db, catalog: Catalog, filter: ListFilter) -> Result<Box<Pl
 
 /// Sends the consented request, saves what came back and returns the summary line.
 pub async fn run(db: Db, plan: Plan) -> Result<String, String> {
-    let model = research::model_to_send(&plan.model)?;
-    let client = research::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
+    let model = ai_run::model_to_send(&plan.model)?;
+    let client = ai_run::client(plan.provider, plan.billing, plan.server, &db.shared()).await?;
     let result = categorize_articles::categorize(
         &client,
         &model,

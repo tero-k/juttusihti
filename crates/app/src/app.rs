@@ -1618,9 +1618,9 @@ impl App {
                 // The clickbait check changes nothing shown, so it does not reload the list.
                 let refresh = matches!(
                     msg,
-                    crate::quick::Msg::Run(crate::research::RunEvent::Progress(juttusihti_ai::Progress::Call { stage, .. }))
+                    crate::quick::Msg::Run(crate::ai_run::RunEvent::Progress(juttusihti_ai::Progress::Call { stage, .. }))
                         if stage != "clickbait_check"
-                ) || matches!(msg, crate::quick::Msg::Run(crate::research::RunEvent::Finished(_)));
+                ) || matches!(msg, crate::quick::Msg::Run(crate::ai_run::RunEvent::Finished(_)));
                 let task = self.quick.update(msg).map(Message::Quick);
                 // A run that finished while the popover was closed reports in the status bar.
                 if let Some((line, session, failed)) = self.quick.take_finished() {
@@ -3767,7 +3767,7 @@ mod tests {
         let (mut app, _) = app_with_feed();
         app.quick.start_test_run(7);
         assert!(!app.quick.open);
-        let finished = crate::research::RunEvent::Finished(Ok(juttusihti_ai::RunSummary::default()));
+        let finished = crate::ai_run::RunEvent::Finished(Ok(juttusihti_ai::RunSummary::default()));
         let _ = app.update(Message::Quick(crate::quick::Msg::Run(finished)));
         assert_eq!(
             app.status.as_deref(),

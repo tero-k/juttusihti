@@ -150,7 +150,7 @@ pub async fn models_for(db: &Db, provider: Provider, server: Option<ServerId>, f
 }
 
 async fn fetch(db: &Db, provider: Provider, billing: Billing, server: Option<ServerId>) -> Result<Vec<String>, String> {
-    let client = crate::research::client(provider, billing, server, &db.shared()).await?;
+    let client = crate::ai_run::client(provider, billing, server, &db.shared()).await?;
     let models = client.list_models().await.map_err(|e| e.to_string())?;
     Ok(models.into_iter().map(|m| m.id).collect())
 }
