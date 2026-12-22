@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use juttusihti_analytics::{Analytics, Bucket, Limits, Window};
 use juttusihti_core::analysis::{AnalysisConfig, Depth, Task};
-use juttusihti_core::graph::{GraphQuery, NodeRef};
 use juttusihti_core::pricing::{Catalog, Provider};
 use juttusihti_core::search::SearchQuery;
 use juttusihti_core::store::{ListFilter, Store};
+use juttusihti_core::stories::StoryFilter;
 use juttusihti_core::timeline::{TimelineFilter, TimelineRow};
 use juttusihti_core::timeline_period::{Period, PeriodKind};
 use juttusihti_core::{EntityKind, NewArticle, NewFeed, NewTerm, Origin, Page, RelationshipKind, View};
@@ -364,28 +364,15 @@ fn main() {
     res.time("Timeline: one day's headlines", || {
         store.timeline_square(&everything, &month, TimelineRow::All, 29).unwrap();
     });
-    let linked = ids[2];
-    let mut graph = None;
-    res.time("Graph: 2 hops around a linked article", || {
-        graph = Some(
-            store
-                .graph(&GraphQuery {
-                    seeds: vec![NodeRef::Article(linked)],
-                    hops: 2,
-                    max_nodes: 150,
-                    ..Default::default()
-                })
-                .unwrap(),
-        );
+    let map = |from: Option<i64>| {
+        let map = store.story_map(&StoryFilter { from, ..Default::default() }).unwrap();
+        map.stories.iter().map(|s| s.cards().len()).sum::<usize>()
+    };
+    res.time("Relationship map: 30 days", || {
+        map(Some(month.edges[0]));
     });
-    let g = graph.unwrap();
-    let edges: Vec<(usize, usize)> = g.edges.iter().map(|e| (e.a, e.b)).collect();
-    res.time(&format!("Graph layout ({} nodes)", g.nodes.len()), || {
-        juttusihti_core::graph::layout(g.nodes.len(), &edges, 300);
-    });
-    let full: Vec<(usize, usize)> = (0..150).flat_map(|i| [(i, (i + 1) % 150), (i, (i * 7 + 3) % 150)]).collect();
-    res.time("Graph layout (150 nodes, cap)", || {
-        juttusihti_core::graph::layout(150, &full, 300);
+    res.time("Relationship map: all time", || {
+        map(None);
     });
 
     // ---- DuckDB -----------------------------------------------------------------------
