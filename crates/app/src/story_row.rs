@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use iced::widget::canvas::{self, LineDash, Path, Stroke};
-use iced::widget::{Space, button, canvas as canvas_widget, column, container, row, text, tooltip};
+use iced::widget::{Space, button, canvas as canvas_widget, column, container, row, scrollable, text, tooltip};
 use iced::{Border, Center, Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse};
 use juttusihti_core::stories::{Card, StoryLink};
 use juttusihti_core::{ArticleId, FeedId, Status};
@@ -11,7 +11,7 @@ use juttusihti_core::{ArticleId, FeedId, Status};
 use crate::feeds_menu::shorten;
 use crate::format;
 use crate::review::kind_label;
-use crate::story_view::{Msg, Row};
+use crate::story_view::{Msg, Row, Why};
 use crate::style::{self, SIZE_SMALL, SPACE};
 use crate::timeline_view::article_count;
 
@@ -126,11 +126,50 @@ impl canvas::Program<Msg> for Line {
 }
 
 /// How two neighbouring cards are linked, and how much later the second one came.
-fn view_line<'a>(link: Option<&StoryLink>, later: Option<String>) -> Element<'a, Msg> {
+/// A click on a link shows why it is there.
+fn view_line<'a>(r: &Row, links: &[&StoryLink], later: Option<String>) -> Element<'a, Msg> {
+    let link = links.first();
     let kind = link.map_or("", |l| kind_label(l.kind));
     let line = canvas_widget(Line { status: link.map(|l| l.status) }).width(Fill).height(8.0);
     let content = column![style::note(kind), line, style::note(later.unwrap_or_default())].align_x(Center);
-    container(content).width(LINE_WIDTH).height(CARD.height).align_y(Center).into()
+    let content = container(content).width(Fill).height(Fill).align_y(Center);
+    if links.is_empty() {
+        return content.width(LINE_WIDTH).height(CARD.height).into();
+    }
+    let line = button(content).padding(0).width(LINE_WIDTH).height(CARD.height).style(style::row);
+    tooltip(line.on_press(why(r, links)), style::tip("Why are these linked?"), tooltip::Position::Bottom).into()
+}
+
+fn why(r: &Row, links: &[&StoryLink]) -> Msg {
+    Msg::Why(Why { story: r.key(), links: links.iter().map(|l| l.id).collect() })
+}
+
+fn why_button<'a>(r: &Row, links: &[&StoryLink]) -> Element<'a, Msg> {
+    button(text("Why?").size(SIZE_SMALL)).padding([2.0, SPACE[0]]).style(style::quiet).on_press(why(r, links)).into()
+}
+
+/// Why articles are linked, with the decision on each link.
+fn view_reasons<'a>(links: &[&'a StoryLink]) -> Element<'a, Msg> {
+    let mut col = column![].spacing(SPACE[2]).width(Fill);
+    for l in links {
+        let confirmed = l.status == Status::Confirmed;
+        let said = if confirmed { "Confirmed" } else { "AI suggestion" };
+        let correct = (!confirmed).then_some(Msg::Decide(l.id, Status::Confirmed));
+        let quote = l.evidence.as_deref().filter(|e| !e.trim().is_empty());
+        let quote = quote.map_or("The AI gave no quote.".into(), |e| e.replace('\u{ad}', ""));
+        col = col.push(column![
+            row![
+                style::note(format!("{} · {said}", kind_label(l.kind))),
+                style::quiet_button(None, "Correct", style::quiet, correct),
+                style::quiet_button(None, "Wrong", style::quiet, Some(Msg::Decide(l.id, Status::Rejected))),
+            ]
+            .spacing(SPACE[1])
+            .align_y(Center),
+            text(quote).size(SIZE_SMALL).style(style::body),
+        ]);
+    }
+    let panel = container(scrollable(col).height(Fill)).padding(SPACE[2]).width(Fill).height(Fill).style(style::card);
+    container(panel).padding(iced::Padding::ZERO.top(SPACE[1])).height(REASON).into()
 }
 
 /// The colour of a source: its place among the row's sources.
@@ -209,7 +248,13 @@ fn link_button<'a>(label: String, msg: Msg) -> Element<'a, Msg> {
 
 /// A story: its name, its cards with lines between them, and where its other links lead.
 /// [`height`] knows how tall this is; keep the two in step.
-pub fn view_row(r: &Row, width: f32, open: bool, marked: Option<ArticleId>) -> Element<'_, Msg> {
+pub fn view_row<'a>(
+    r: &'a Row,
+    width: f32,
+    open: bool,
+    marked: Option<ArticleId>,
+    reasons: &[&'a StoryLink],
+) -> Element<'a, Msg> {
     let story = &r.story;
     let fit = fit(width);
     let last = story.articles.last().map_or(0, |a| a.at);
@@ -245,9 +290,9 @@ pub fn view_row(r: &Row, width: f32, open: bool, marked: Option<ArticleId>) -> E
                 (Slot::Card(a), Some(Slot::Card(b))) => {
                     let (a, b) = (&cards[*a], &cards[*b]);
                     let later = format::later(story.articles[b[0]].at - story.articles[a[0]].at);
-                    line.push(view_line(story.links_between(a, b).first().copied(), Some(later)))
+                    line.push(view_line(r, &story.links_between(a, b), Some(later)))
                 }
-                _ => line.push(view_line(None, None)),
+                _ => line.push(view_line(r, &[], None)),
             };
         }
         lines = lines.push(line);
@@ -267,7 +312,9 @@ pub fn view_row(r: &Row, width: f32, open: bool, marked: Option<ArticleId>) -> E
                 (format!("{kind}: {title} · {}", line.other.feed_title), Msg::OpenArticle(line.other.id))
             }
         };
-        col = col.push(text_line(link_button(label, msg)));
+        let links: Vec<&StoryLink> = line.links.iter().collect();
+        let line = row![link_button(label, msg), why_button(r, &links)].spacing(SPACE[1]).align_y(Center);
+        col = col.push(text_line(line));
     }
     if more > 0 {
         col = col.push(text_line(link_button(format!("+ {more} more"), Msg::Toggle(r.key()))));
@@ -280,8 +327,12 @@ pub fn view_row(r: &Row, width: f32, open: bool, marked: Option<ArticleId>) -> E
                 shorten(&plain(a.map_or("", |a| &a.title)), LINE_TITLE / 2)
             };
             let label = format!("{}: {} — {}", kind_label(l.kind), title(l.a), title(l.b));
-            col = col.push(text_line(style::note(label)));
+            let line = row![style::note(label), why_button(r, &[l])].spacing(SPACE[1]).align_y(Center);
+            col = col.push(text_line(line));
         }
+    }
+    if !reasons.is_empty() {
+        col = col.push(view_reasons(reasons));
     }
     col.into()
 }

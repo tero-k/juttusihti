@@ -4,9 +4,10 @@ use std::collections::HashSet;
 
 use iced::widget::{Space, column, container, operation, pick_list, row, rule, scrollable, sensor, text, text_input};
 use iced::{Center, Element, Fill, Size, Task as Cmd};
+use juttusihti_core::review::{ReviewTarget, ReviewUndo};
 use juttusihti_core::store::Store;
-use juttusihti_core::stories::{Card, Story, StoryFilter};
-use juttusihti_core::{ArticleId, RelationshipKind};
+use juttusihti_core::stories::{Card, Story, StoryFilter, StoryLink};
+use juttusihti_core::{ArticleId, RelationshipKind, Status};
 
 use crate::db::Db;
 use crate::review::KindChoice;
@@ -102,6 +103,13 @@ impl Row {
     }
 }
 
+/// The links whose reasons are open, under the story that starts with an article.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Why {
+    pub story: ArticleId,
+    pub links: Vec<i64>,
+}
+
 /// What a load found.
 #[derive(Debug, Clone, Default)]
 pub struct Loaded {
@@ -128,6 +136,12 @@ pub enum Msg {
     Toggle(ArticleId),
     /// To the story of an article.
     GoTo(ArticleId),
+    /// Shows why articles are linked; the same again closes it.
+    Why(Why),
+    Decide(i64, Status),
+    Decided(Status, Result<ReviewUndo, String>),
+    Undo,
+    Undone(Result<usize, String>),
     /// Handled by the app.
     OpenArticle(ArticleId),
     /// Handled by the app.
@@ -154,6 +168,9 @@ pub struct State {
     /// The article to go to once the rows and the page's size are known.
     going_to: Option<ArticleId>,
     notice: Option<String>,
+    why: Option<Why>,
+    /// What the last decision did, and how to take it back.
+    done: Option<(String, ReviewUndo)>,
     size: Option<Size>,
     /// Where the page is scrolled to, to return there after reading an article.
     at: f32,
@@ -200,6 +217,8 @@ impl State {
             marked: None,
             going_to: None,
             notice: None,
+            why: None,
+            done: None,
             size: None,
             at: 0.0,
             run: 0,
@@ -223,6 +242,7 @@ impl State {
     /// Loads the stories as the page opens, back where it was.
     pub fn load(&mut self) -> Cmd<Msg> {
         self.notice = None;
+        self.done = None;
         // Read now: the new widgets report that they are at the top before they are scrolled.
         let back = scroll_to(self.at);
         Cmd::batch([self.reload(), back])
@@ -295,6 +315,15 @@ impl State {
         scroll_to(self.at)
     }
 
+    /// The links of a row whose reasons are open.
+    fn reasons<'a>(&self, r: &'a Row) -> Vec<&'a StoryLink> {
+        let Some(why) = self.why.as_ref().filter(|w| r.story.articles.iter().any(|a| a.id == w.story)) else {
+            return Vec::new();
+        };
+        let links = r.story.links.iter().chain(r.story.related.iter().flat_map(|l| &l.links));
+        links.filter(|l| why.links.contains(&l.id)).collect()
+    }
+
     fn shape(&self, r: &Row) -> RowShape {
         let open = self.open.contains(&r.key());
         let (shown, more) = r.related_shown(open);
@@ -303,7 +332,7 @@ impl State {
             cards: if open { r.story.articles.len() } else { r.cards.len() },
             open,
             text_lines: shown + usize::from(more > 0) + others,
-            reason: false,
+            reason: !self.reasons(r).is_empty(),
         }
     }
 
@@ -370,6 +399,33 @@ impl State {
                 return self.go();
             }
             Msg::GoTo(id) => return self.focus_article(id),
+            Msg::Why(why) => self.why = (self.why.as_ref() != Some(&why)).then_some(why),
+            Msg::Decide(id, status) => {
+                let db = self.db.clone();
+                return Cmd::perform(
+                    async move { db.call(move |s| s.decide_review(ReviewTarget::Relationship(id), status)).await },
+                    move |r| Msg::Decided(status, r),
+                );
+            }
+            Msg::Decided(_, Err(e)) | Msg::Undone(Err(e)) => self.error = Some(e),
+            Msg::Decided(status, Ok(undo)) => {
+                // A second click on the same button changes nothing; the first one can still be undone.
+                if !undo.is_empty() {
+                    let word = if status == Status::Rejected { "wrong" } else { "correct" };
+                    self.done = Some((format!("Link marked {word}."), undo));
+                }
+                return self.reload();
+            }
+            Msg::Undo => {
+                let Some((_, undo)) = self.done.take() else { return Cmd::none() };
+                let db = self.db.clone();
+                return Cmd::perform(async move { db.call(move |s| s.undo_review(&undo)).await }, Msg::Undone);
+            }
+            Msg::Undone(Ok(restored)) => {
+                let text = if restored == 0 { "Nothing to undo: it was changed again since." } else { "Undone." };
+                self.done = Some((text.into(), ReviewUndo::default()));
+                return self.reload();
+            }
             Msg::OpenArticle(_) | Msg::OpenAnalysis => {}
         }
         Cmd::none()
@@ -453,7 +509,7 @@ impl State {
         let mut col = column![Space::new().height(above)].width(Fill);
         for i in seen {
             let r = &self.rows[i];
-            let content = view_row(r, self.width(), self.open.contains(&r.key()), self.marked);
+            let content = view_row(r, self.width(), self.open.contains(&r.key()), self.marked, &self.reasons(r));
             let content = container(content).padding([SPACE[2], SPACE[3]]).height(heights[i] - story_row::RULE);
             col = col.push(content.width(Fill).clip(true)).push(rule::horizontal(story_row::RULE));
         }
@@ -473,9 +529,16 @@ impl State {
         };
         let error = self.error.clone().map(|e| text(e).size(SIZE_SMALL).style(style::danger).into());
         let notice = self.notice.clone().map(|n| text(n).size(SIZE_SMALL).style(style::body).into());
+        let done = self.done.as_ref().map(|(what, undo)| {
+            let button = (!undo.is_empty()).then(|| style::quiet_button(None, "Undo", style::quiet, Some(Msg::Undo)));
+            let what = text(what.clone()).size(SIZE_SMALL).style(style::body);
+            row![what].push(button).spacing(SPACE[1]).align_y(Center).into()
+        });
         let list = if self.rows.is_empty() { self.view_empty() } else { self.view_rows() };
         let list = sensor(container(list).width(Fill).height(Fill)).on_show(Msg::Sized).on_resize(Msg::Sized);
-        column![self.view_controls(), line(error), line(notice), rule::horizontal(1), list].height(Fill).into()
+        column![self.view_controls(), line(error), line(notice), line(done), rule::horizontal(1), list]
+            .height(Fill)
+            .into()
     }
 }
 
@@ -716,5 +779,117 @@ mod tests {
         assert_eq!((t.st.shape(&t.st.rows[0]).cards, t.st.shape(&t.st.rows[0]).text_lines), (3, 0));
         t.act(Msg::Toggle(a[0]));
         assert_eq!(t.st.shape(&t.st.rows[0]).text_lines, 1);
+    }
+
+    impl Test {
+        /// Presses Correct or Wrong, and answers as the task does.
+        fn decide(&mut self, id: i64, status: Status) {
+            let _ = self.st.update(Msg::Decide(id, status));
+            let answer = self.store(|s| s.decide_review(ReviewTarget::Relationship(id), status));
+            self.act(Msg::Decided(status, answer.map_err(|e| e.to_string())));
+        }
+
+        fn undo(&mut self) {
+            let undo = self.st.done.as_ref().unwrap().1.clone();
+            let _ = self.st.update(Msg::Undo);
+            let answer = self.store(|s| s.undo_review(&undo)).map_err(|e| e.to_string());
+            self.act(Msg::Undone(answer));
+        }
+
+        fn said(&self) -> Option<&str> {
+            self.st.done.as_ref().map(|d| d.0.as_str())
+        }
+
+        fn reasons(&self) -> Vec<i64> {
+            self.st.rows.iter().flat_map(|r| self.st.reasons(r)).map(|l| l.id).collect()
+        }
+    }
+
+    #[test]
+    fn the_reason_lists_every_link_of_the_pair() {
+        let mut t = test();
+        let (a, b) = (t.add("a", 2, &[]), t.add("b", 1, &[]));
+        let loose = t.link(a, b, RelationshipKind::Related);
+        let strong = t.link(a, b, RelationshipKind::SameEvent);
+        t.load();
+        let why = Why { story: a, links: vec![strong, loose] };
+        t.act(Msg::Why(why.clone()));
+        assert_eq!(t.reasons(), [strong, loose]);
+        assert!(t.st.shape(&t.st.rows[0]).reason);
+        t.decide(strong, Status::Rejected);
+        assert_eq!(t.reasons(), [loose], "the other link still joins them");
+        t.act(Msg::Why(why));
+        assert!(t.reasons().is_empty() && !t.st.shape(&t.st.rows[0]).reason, "a second click closes it");
+    }
+
+    #[test]
+    fn a_related_line_has_its_reason_in_one_row() {
+        let mut t = test();
+        let (new, old) = (t.story("new", 2, 1), t.story("old", 2, 5));
+        let id = t.link(new[0], old[0], RelationshipKind::Related);
+        t.load();
+        t.act(Msg::Why(Why { story: old[0], links: vec![id] }));
+        assert_eq!(t.reasons(), [id]);
+        assert!(!t.st.shape(&t.st.rows[0]).reason && t.st.shape(&t.st.rows[1]).reason);
+    }
+
+    #[test]
+    fn wrong_splits_and_undo_brings_back() {
+        let mut t = test();
+        let a = t.story("a", 2, 1);
+        let b = t.story("b", 2, 2);
+        t.load();
+        let id = t.st.rows[1].story.links[0].id;
+        t.act(Msg::Scrolled(30.0));
+        t.act(Msg::Why(Why { story: b[0], links: vec![id] }));
+        t.decide(id, Status::Rejected);
+        assert_eq!((t.rows(), t.said(), t.st.at), (vec![a[0]], Some("Link marked wrong."), 30.0));
+        t.undo();
+        assert_eq!((t.rows(), t.said()), (vec![a[0], b[0]], Some("Undone.")));
+        assert_eq!(t.reasons(), [id], "the reason is open again");
+    }
+
+    #[test]
+    fn undo_stays_when_no_story_is_left() {
+        let mut t = test();
+        let a = t.story("a", 2, 1);
+        t.load();
+        t.decide(t.st.rows[0].story.links[0].id, Status::Rejected);
+        assert!(t.rows().is_empty());
+        t.undo();
+        assert_eq!(t.rows(), [a[0]]);
+    }
+
+    #[test]
+    fn correct_makes_the_line_solid() {
+        let mut t = test();
+        let a = t.story("a", 2, 1);
+        t.load();
+        let id = t.st.rows[0].story.links[0].id;
+        t.act(Msg::Why(Why { story: a[0], links: vec![id] }));
+        t.decide(id, Status::Confirmed);
+        assert_eq!(t.st.rows[0].story.links[0].status, Status::Confirmed);
+        assert_eq!((t.reasons(), t.said()), (vec![id], Some("Link marked correct.")));
+    }
+
+    #[test]
+    fn a_second_click_keeps_undo() {
+        let mut t = test();
+        t.story("a", 2, 1);
+        t.load();
+        let id = t.st.rows[0].story.links[0].id;
+        t.decide(id, Status::Confirmed);
+        t.decide(id, Status::Confirmed);
+        t.undo();
+        assert_eq!(t.st.rows[0].story.links[0].status, Status::Suggested);
+    }
+
+    #[test]
+    fn a_failed_decision_shows_its_error() {
+        let mut t = test();
+        let a = t.story("a", 2, 1);
+        t.load();
+        let _ = t.st.update(Msg::Decided(Status::Rejected, Err("locked".into())));
+        assert_eq!((t.st.error.as_deref(), t.said(), t.rows()), (Some("locked"), None, vec![a[0]]));
     }
 }
