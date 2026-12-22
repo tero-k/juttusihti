@@ -7,11 +7,11 @@
 # `name` must be set: cargo-packager 0.11.8 otherwise tries to chdir into this file.
 name = "juttusihti"
 productName = "Juttusihti"
-version = "0.8.2"
+version = "0.9.0"
 # Same identifier as the OS secret-store service name used for API keys.
 identifier = "fi.juttusihti.Juttusihti"
 description = "Local-first RSS reader and news research desktop app"
-longDescription = "Juttusihti reads RSS, Atom and JSON feeds offline with fast full-text search, and offers optional, user-approved AI analysis (OpenAI, Anthropic, Gemini) with cost estimates and budgets, DuckDB reports, relationship maps, timelines and maps."
+longDescription = "Juttusihti reads RSS, Atom and JSON feeds offline with fast full-text search, and offers optional, user-approved AI analysis (OpenAI, Anthropic, Gemini, Mistral or your own server) with cost estimates and budgets, DuckDB reports, relationship maps, timelines and maps."
 homepage = "https://github.com/tero-k/juttusihti"
 authors = ["tero-k"]
 publisher = "Juttusihti"

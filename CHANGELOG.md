@@ -9,6 +9,12 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+Ask your news a question and get an answer from the articles you choose. The relationship map now
+shows stories as rows, the timeline shows how much news each category got, and the map shows where
+the news happens. Mistral and your own servers join the AI providers.
+
 ### Added
 
 - Mistral as an AI provider, with costs at list price and a clear message when a plan's API
@@ -40,6 +46,7 @@ The release workflow copies the section for a tag into the GitHub Release notes,
   articles, or always English. Set it under Result language on AI setup, which ✨ follows; changing it on
   the AI analysis page does not change AI setup. A question can still ask for another language.
   Runs saved before this go on as they were.
+- Help and the guide cover all of this, with new pictures made from demo news.
 
 ### Changed
 
@@ -108,6 +115,13 @@ The release workflow copies the section for a tag into the GitHub Release notes,
 - A stored answer or summary that was damaged no longer stops every resume of its run. It is made
   again from its saved parts.
 - A thin bright line no longer shows under the article picture at some window sizes.
+
+### Known issues
+
+- Answers to your own question and the Result language choice are new and have had little testing
+  with real providers. Check important points against the articles they name.
+- A feed date with a time-zone name outside RFC 822, such as `EET`, is read as UTC. Numeric
+  offsets like `+0200` are read correctly.
 
 ## [0.8.2] - 2026-12-19
 
@@ -637,7 +651,8 @@ for Windows and Linux.
 - FTS5 has no Finnish stemmer: search inflected words with a prefix, such as
   `työttömyysturva*`.
 
-[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/tero-k/juttusihti/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/tero-k/juttusihti/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/tero-k/juttusihti/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/tero-k/juttusihti/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/tero-k/juttusihti/compare/v0.7.9...v0.8.0
